@@ -19,7 +19,9 @@ flowchart LR
 
 两层物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id 九个维度。服务、供应商、API Key 等报表从相同基础粒度再次 GROUP BY；不混存重复的总计行。
 
-未知客户、服务或供应商保留 NULL。客户/API Key 报表要求对应 ID 已知；服务/供应商报表按已知服务/供应商 ID 查询，包含客户未知但归属服务已知的请求。名称保留于请求快照，不用最新名称覆盖历史，也不作为汇总键。
+未知客户、服务或供应商保留 NULL。客户/API Key 报表要求对应 ID 已知；服务/供应商报表按已知服务/供应商 ID 查询，包含客户未知但归属服务已知的请求。
+
+两层物化视图同时提供 `service_name`、`customer_name`、`provider_name`。同一 ID 的名称不可修改，日视图从请求快照取 `MAX`，月视图从日结果取 `MAX`；名称不加入汇总键，九个维度及请求数、用量统计口径保持一致。全未知名称保持 NULL，Worker 的月/日对账同时校验名称与指标。
 
 ## 用量资格和指标
 

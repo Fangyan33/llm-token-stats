@@ -715,7 +715,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 **作用：** 日用量异步物化视图；含未知归属，按已结束日期手动刷新。
 
-公共统计含未知客户；客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。
+公共统计含未知客户；客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。同一 ID 的名称不可修改，三个名称从请求快照按 MAX 带出，不参与分组，未知保持 NULL。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -738,6 +738,9 @@ GAP、未生成、过期与已确认零请求分别展示。
 | provider_id | VARCHAR(65533) | 是 | —（派生） | — | 供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求 |
 | api_key_id | VARCHAR(65533) | 是 | —（派生） | — | 稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属 |
 | service_id | VARCHAR(65533) | 是 | —（派生） | — | 服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求 |
+| service_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL |
+| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL |
+| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL |
 | model | STRING | 否 | —（派生） | — | 统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知 |
 | usage_source | STRING | 否 | —（派生） | — | 统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类 |
 | request_count | BIGINT | 否 | —（派生） | — | 该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求 |
@@ -765,7 +768,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 **作用：** 月用量嵌套异步物化视图；直接累加已确认日统计。
 
-直接累加日物化视图；全部未知仍为 NULL，不扫描原始事件。
+直接累加日物化视图；三个名称从日结果按 MAX 带出，不参与分组；全部未知仍为 NULL，不扫描原始事件。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -788,6 +791,9 @@ GAP、未生成、过期与已确认零请求分别展示。
 | provider_id | VARCHAR(65533) | 是 | —（派生） | — | 供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求 |
 | api_key_id | VARCHAR(65533) | 是 | —（派生） | — | 稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属 |
 | service_id | VARCHAR(65533) | 是 | —（派生） | — | 服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求 |
+| service_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL |
+| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL |
+| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL |
 | model | STRING | 否 | —（派生） | — | 统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知 |
 | usage_source | STRING | 否 | —（派生） | — | 统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类 |
 | request_count | BIGINT | 否 | —（派生） | — | 该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求 |

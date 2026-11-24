@@ -88,7 +88,7 @@ HTTP 客户端总超时为 2 秒，拨号（含 DNS 解析）和 TLS 握手各�
 
 HTTP 不读取 `ca_file`，传输保护由部署链路提供；HTTPS 使用镜像自带的系统根证书及可选附加 CA，持续校验证书和主机名，不自动降级为 HTTP。观察取消、超时或 ACK 失败时，已接纳查询继续到完成或原截止时间，保留成功侧的 ID 和名称，未返回侧按缓存规则复核旧值，无法回退时标为 `lookup_timeout`。事件仅定稿一次，保留已校验的 End；迟到结果不改写快照。查询额度直到底层任务真正退出才释放，客户查询返回后清理 token。该行为不改变业务转发和 Kafka 投递边界，也不保证进程退出时查询完成。
 
-名称从接口返回值保存到 Kafka 必填键及 Doris `service_name`、`provider_name`、`customer_name` 可空列，单项非空 UTF-8、最多 512 字节。`requests`、`request_statistics`、`event_details` 和 `usage_effective` 可直接查询名称；同一请求名称不一致按冲突隔离。重命名保留历史快照，名称不参与稳定身份摘要或日/月汇总分组。明细保留期内可按请求 ID 查询：
+名称从接口返回值保存到 Kafka 必填键及 Doris `service_name`、`provider_name`、`customer_name` 可空列，单项非空 UTF-8、最多 512 字节。`requests`、`request_statistics`、`event_details` 和 `usage_effective` 可直接查询名称；同一请求名称不一致按冲突隔离。同一 ID 的名称不可修改，名称不参与稳定身份摘要或日/月汇总分组；`usage_daily_mv` 和 `usage_monthly_mv` 按 `MAX` 带出三个名称，未知保持 NULL。明细保留期内可按请求 ID 查询：
 
 ```sql
 SELECT observation_id, service_id, service_name,
@@ -97,7 +97,7 @@ FROM metering_development.requests
 WHERE observation_id = '<observation_id>' AND has_conflict = 0;
 ```
 
-新库初始化直接包含名称列及最终视图；名称只作为请求快照保存。迁移不再提供补列、重建旧视图或补注释脚本，本地入口要求已有库与当前模型一致，否则应选择隔离空库重新初始化。工具不会自动删除旧开发数据。
+新库初始化直接包含名称列及最终视图；名称作为请求快照保存，并带入日/月汇总。迁移不再提供补列、重建旧视图或补注释脚本，本地入口要求已有库与当前模型一致，否则应选择隔离空库重新初始化。工具不会自动删除旧开发数据。
 
 ## 协议生成与版本
 

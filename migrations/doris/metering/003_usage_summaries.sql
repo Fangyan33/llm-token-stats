@@ -96,6 +96,7 @@ FROM (
 LEFT JOIN metering.request_conflict_ids c ON a.observation_id = c.observation_id;
 
 -- 日用量物化视图：从请求统计投影按日期及九个维度汇总无冲突请求数、有效 token 和质量指标。
+-- 同一 ID 的名称固定，三个名称字段按 MAX 带出，不加入分组；全未知名称保持 NULL。
 -- 由 usage-worker 仅刷新已结束日期；公共统计保留未知归属，客户及 API Key 报表需过滤对应未知 ID。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
     stat_date COMMENT '日统计或重算通知对应的 UTC 请求日期',
@@ -106,6 +107,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
     provider_id COMMENT '供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求',
     api_key_id COMMENT '稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属',
     service_id COMMENT '服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求',
+    service_name COMMENT '分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL',
+    customer_name COMMENT '分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL',
+    provider_name COMMENT '分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL',
     model COMMENT '统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知',
     usage_source COMMENT '统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类',
     request_count COMMENT '该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求',
@@ -139,7 +143,9 @@ PROPERTIES (
     "use_for_rewrite" = "false",
     "refresh_partition_num" = "1"
 ) AS
-SELECT request_date AS stat_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source,
+SELECT request_date AS stat_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
+       MAX(service_name) AS service_name, MAX(customer_name) AS customer_name, MAX(provider_name) AS provider_name,
+       model, usage_source,
        COUNT(*) AS request_count,
        SUM(CASE WHEN start_variants = 1 THEN 1 ELSE 0 END) AS started_request_count,
        SUM(CASE WHEN usage_variants = 1 THEN 1 ELSE 0 END) AS usage_observed_request_count,
@@ -165,6 +171,7 @@ WHERE has_conflict = 0
 GROUP BY request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source;
 
 -- 月用量嵌套物化视图：直接按自然月及相同九个维度累加日物化视图的指标，不重新扫描原始事件。
+-- 三个名称字段继续按 MAX 带出，与日统计使用相同口径，不加入分组。
 -- 由 usage-worker 在相关日统计成功后刷新，当前月累计到昨日；全未知用量保持 NULL，已知零保持 0。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
     stat_month COMMENT '统计月对应的 UTC 自然月首日',
@@ -175,6 +182,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
     provider_id COMMENT '供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求',
     api_key_id COMMENT '稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属',
     service_id COMMENT '服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求',
+    service_name COMMENT '分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL',
+    customer_name COMMENT '分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL',
+    provider_name COMMENT '分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL',
     model COMMENT '统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知',
     usage_source COMMENT '统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类',
     request_count COMMENT '该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求',
@@ -208,7 +218,9 @@ PROPERTIES (
     "use_for_rewrite" = "false",
     "refresh_partition_num" = "1"
 ) AS
-SELECT DATE_TRUNC(stat_date, 'month') AS stat_month, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source,
+SELECT DATE_TRUNC(stat_date, 'month') AS stat_month, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
+       MAX(service_name) AS service_name, MAX(customer_name) AS customer_name, MAX(provider_name) AS provider_name,
+       model, usage_source,
        SUM(request_count) AS request_count,
        SUM(started_request_count) AS started_request_count,
        SUM(usage_observed_request_count) AS usage_observed_request_count,

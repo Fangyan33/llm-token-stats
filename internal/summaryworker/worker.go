@@ -26,7 +26,7 @@ func randomID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
-// Run captures the UTC cutoff once. from/to are optional, left-closed/right-open.
+// Run captures the Beijing cutoff once. from/to are optional, left-closed/right-open.
 func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 	started := time.Now()
 	phase := "validate_range"
@@ -50,7 +50,7 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 	}
 	end := today
 	if start.After(today) {
-		return configdiag.New("collection_start_in_future", "summary_worker.collection_start_date", "date_in_future", "date no later than current UTC day", nil)
+		return configdiag.New("collection_start_in_future", "summary_worker.collection_start_date", "date_in_future", "date no later than current Beijing day", nil)
 	}
 	if from != "" || to != "" {
 		a, e := ParseDate(from)
@@ -62,7 +62,7 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 			return configdiag.Prefix(e, "--backfill-to")
 		}
 		if !b.After(a) || a.Before(start) || b.After(today) {
-			r := configdiag.New("invalid_backfill_range", "--backfill-from", "invalid_date_range", "collection start <= from < to <= current UTC day", nil)
+			r := configdiag.New("invalid_backfill_range", "--backfill-from", "invalid_date_range", "collection start <= from < to <= current Beijing day", nil)
 			r.Issues[0].RelatedField = "--backfill-to"
 			return r
 		}
@@ -72,7 +72,7 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 	if e = w.Guard.Check(ctx); e != nil {
 		return e
 	}
-	logging.Info("summary_run_started", "from", start.Format("2006-01-02"), "to", end.Format("2006-01-02"))
+	logging.Info("summary_run_started", "from", start.Format("2006-01-02"), "to", end.Format("2006-01-02"), "time_zone", statwindow.Zone)
 	phase = "check_definitions"
 	if e = w.checkDefinitions(ctx); e != nil {
 		return e

@@ -1,5 +1,6 @@
 -- Internal examples only. Bind authenticated customer IDs in a future query API.
-SET time_zone = '+00:00';
+SET time_zone = 'Asia/Shanghai';
+-- request_date/stat_date/stat_month are Beijing business dates; Unix milliseconds stay unchanged.
 -- Provider totals, including unknown customers; current day is never included.
 SELECT stat_date, cluster_name, deployment_environment, provider_id,
        SUM(request_count) AS request_count, SUM(total_tokens) AS total_tokens,

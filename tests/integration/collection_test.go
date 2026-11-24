@@ -36,7 +36,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-const dsn = "root@tcp(llm-token-stats-doris:9030)/metering_development?timeout=5s&readTimeout=5s&writeTimeout=5s&interpolateParams=true&time_zone=%27%2B00%3A00%27"
+const dsn = "root@tcp(llm-token-stats-doris:9030)/metering_development?timeout=5s&readTimeout=5s&writeTimeout=5s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27"
 
 func uuid(t *testing.T) string {
 	t.Helper()

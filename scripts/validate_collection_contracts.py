@@ -10,8 +10,11 @@ import ipaddress
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_EVENT_BYTES = 32768
@@ -246,8 +249,8 @@ def validate_event(event, kafka_key=None, now_ms=None, input_size=None):
     started = event["request_started_at_ms"]
     if now_ms is not None:
         require(started <= now_ms + 300000, "future_request_time")
-        start_date = datetime.fromtimestamp(started // 1000, timezone.utc).date()
-        today = datetime.fromtimestamp(now_ms // 1000, timezone.utc).date()
+        start_date = datetime.fromtimestamp(started // 1000, BUSINESS_ZONE).date()
+        today = datetime.fromtimestamp(now_ms // 1000, BUSINESS_ZONE).date()
         require(start_date >= today.replace(year=today.year - 1, day=1), "expired_request_date")
     if event["request_finished_at_ms"] is not None and event["request_finished_at_ms"] < started:
         require("clock_anomaly" in event["anomaly_codes"], "negative_duration_without_clock_anomaly")
@@ -405,7 +408,7 @@ def main():
     parser.add_argument("--release", action="store_true", help="Reject unresolved deployment placeholders; does not prove rollout safety.")
     parser.add_argument("--event", type=Path)
     parser.add_argument("--key", help="Kafka key text, required with --event.")
-    parser.add_argument("--now-ms", type=int, help="Consumer UTC retention/future-time validation clock.")
+    parser.add_argument("--now-ms", type=int, help="Consumer Beijing calendar retention/future-time validation clock.")
     args = parser.parse_args()
     try:
         if args.config:

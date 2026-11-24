@@ -22,14 +22,16 @@ runs/state 的 record_json 保存结构化恢复字段。PENDING/RUNNING/UNCERTA
 make build
 # DORIS_DSN 由环境或 Secret 提供；不得写入仓库。
 dist/usage-worker --config configs/usage-worker.local.json --once
-# 区间左闭右开，结束日期不得超过 UTC 今日。
+# 区间左闭右开，结束日期不得超过北京时间今日。
 dist/usage-worker --config configs/usage-worker.local.json --once \
   --backfill-from 2026-10-01 --backfill-to 2026-10-28
 ```
 
 先将 collection_start_date 设为该库实际采集开始日期；本地示例值不代表所有库的采集起点。默认刷新等待 1800 秒、任务轮询 2 秒、整轮预算 21600 秒。首次回填及停机恢复自动处理尚未成功的已结束日期；缺口不能当作零。
 
-生产入口为 Kubernetes CronJob，每天 01:00 UTC、Forbid、单任务、失败重试。现有 Kubernetes 版本未使用 spec.timeZone，部署时必须核对控制面为 UTC。离线包渲染 `k8s/50-usage-worker.yaml`，可直接 apply；已有环境使用打包参数 --collection-start-date 固定真实起点。
+生产入口为 Kubernetes CronJob，每天北京时间 01:00（UTC 控制面 cron 为 `0 17 * * *`）、Forbid、单任务、失败重试。现有 Kubernetes 版本未使用 spec.timeZone，部署时必须核对控制面为 UTC。离线包渲染 `k8s/50-usage-worker.yaml`，可直接 apply；已有环境使用打包参数 --collection-start-date 固定真实起点。
+
+`collection_start_date` 和回填参数均表示北京时间日期。每天先刷新昨日，再更新该日期所属月份；每月 1 日北京时间 01:00 会完成上月最后一天和上月汇总。仅设置 Worker 容器的 `TZ` 不能改变 Kubernetes 控制面的 CronJob 触发时刻。
 
 ## 并发与接管
 
@@ -50,5 +52,7 @@ Worker 提交前记录既有任务 ID 基线，只匹配新出现且目标完全
 当前模型按 001_init.sql、002_consumer_coordination.sql、003_usage_summaries.sql 初始化。001 定义原始事实及明细诊断，002 定义通知、消费凭据和恢复事实，003 定义统一 request_statistics 投影、日/月物化视图与刷新状态。全部采用最终定义，不再创建旧汇总表，也不执行历史补丁。
 
 旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Consumer、Observer，最后开启汇总任务及历史回填。
+
+本次日期口径切换同样要求空库：已有 UTC 分区不能通过 `CREATE TABLE IF NOT EXISTS` 转成北京时间。初始化工具会拒绝动态分区时区不为 `Asia/Shanghai` 的旧表，禁止混写两个日期口径。标准 Unix 毫秒和 Lease RFC3339 时间保持原定义，日志时间戳仍可使用 UTC；数据库审计时间与业务日期固定使用北京时间。
 
 查询示例见 scripts/sql/query_usage_mv.sql，状态查询见 scripts/sql/summary_mv_status.sql。监控至少检查最后成功统计日期、最老未完成日期、失败/不确定任务、待更新月份和 GAP；K8s 任务退出非零应告警。

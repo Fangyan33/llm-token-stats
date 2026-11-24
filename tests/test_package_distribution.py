@@ -1,4 +1,5 @@
 import argparse
+from datetime import datetime, timezone
 import json
 import re
 from pathlib import Path
@@ -130,7 +131,7 @@ class DistributionTests(unittest.TestCase):
         objects = {r['kind']: r for r in bundle.summary_resources(args, self.images())}
         cron = objects['CronJob']
         self.assertEqual(cron['apiVersion'], 'batch/v1')
-        self.assertEqual(cron['spec']['schedule'], '0 1 * * *')
+        self.assertEqual(cron['spec']['schedule'], '0 17 * * *')
         self.assertEqual(cron['spec']['concurrencyPolicy'], 'Forbid')
         self.assertNotIn('timeZone', cron['spec'])
         pod = cron['spec']['jobTemplate']['spec']['template']['spec']
@@ -145,6 +146,21 @@ class DistributionTests(unittest.TestCase):
         args.collection_start_date = '2026-02-30'
         with self.assertRaises(ValueError):
             bundle.summary_resources(args, self.images())
+
+    def test_start_date_default_and_validation_follow_beijing_midnight(self):
+        instant = datetime(2026, 11, 30, 17, tzinfo=timezone.utc)
+        with patch.object(bundle, 'datetime') as clock:
+            clock.now.side_effect = lambda zone: instant.astimezone(zone)
+            args = self.args()
+            self.assertEqual(args.collection_start_date, '2026-12-01')
+            bundle.summary_resources(args, self.images())
+            args.collection_start_date = '2026-12-02'
+            with self.assertRaises(ValueError):
+                bundle.summary_resources(args, self.images())
+        static = (ROOT / 'deploy/usage-worker/usage-worker.yaml').read_text()
+        cron = next(obj for obj in (decode_yaml(doc) for doc in static.split('\n---\n'))
+                    if obj['kind'] == 'CronJob')
+        self.assertEqual(cron['spec']['schedule'], '0 17 * * *')
 
     def test_yaml_scalars_preserve_booleans_numeric_strings_and_multiline(self):
         text = bundle.yaml_text({'data': {'empty': '', 'bool': 'false', 'number': '9092',

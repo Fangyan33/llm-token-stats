@@ -251,9 +251,10 @@ class CollectionContractsTest(unittest.TestCase):
         self.assertEqual(contracts.go_json(["你好<&>\u2028\u2029"]), b'["\xe4\xbd\xa0\xe5\xa5\xbd\\u003c\\u0026\\u003e\\u2028\\u2029"]')
         contracts.validate_event(json.loads(contracts.canonical_event(self.event)))
 
-    def test_utc_retention_and_future_clock_boundaries(self):
+    def test_beijing_retention_and_future_clock_boundaries(self):
         now = int(datetime(2026, 10, 13, tzinfo=timezone.utc).timestamp() * 1000)
-        for offset, allowed in ((int((datetime(2025, 10, 1, tzinfo=timezone.utc) - datetime(2026, 10, 13, tzinfo=timezone.utc)).total_seconds() * 1000), True), (int((datetime(2025, 9, 30, 23, 59, 59, tzinfo=timezone.utc) - datetime(2026, 10, 13, tzinfo=timezone.utc)).total_seconds() * 1000), False), (300000, True), (300001, False)):
+        cutoff = int(datetime(2025, 9, 30, 16, tzinfo=timezone.utc).timestamp() * 1000)
+        for offset, allowed in ((cutoff - now, True), (cutoff - now - 1, False), (300000, True), (300001, False)):
             event = copy.deepcopy(self.event)
             event.update(request_started_at_ms=now + offset, request_finished_at_ms=now + offset + 1)
             with self.subTest(offset=offset):

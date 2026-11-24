@@ -17,8 +17,8 @@ import (
 func run() error {
 	path := flag.String("config", "configs/usage-worker.local.json", "配置文件")
 	once := flag.Bool("once", false, "执行一轮后退出")
-	from := flag.String("backfill-from", "", "回填起始 UTC 日期，包含")
-	to := flag.String("backfill-to", "", "回填结束 UTC 日期，不包含")
+	from := flag.String("backfill-from", "", "回填起始北京时间日期，包含")
+	to := flag.String("backfill-to", "", "回填结束北京时间日期，不包含")
 	flag.Parse()
 	if !*once {
 		return configdiag.Source(configdiag.New("once_required", "--once", "required", "--once=true", nil), "command_line")

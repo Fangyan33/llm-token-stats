@@ -1,8 +1,9 @@
-// Package summaryworker refreshes ended UTC dates and their nested monthly MVs.
+// Package summaryworker refreshes ended Beijing dates and their nested monthly MVs.
 package summaryworker
 
 import (
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
+	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
 	"os"
 	"time"
 
@@ -49,7 +50,7 @@ func (c *Config) Defaults() error {
 	r.Check(config.DatabaseName(c.Doris.Database), "summary_database", "doris.database", "invalid_identifier", "ASCII letter followed by up to 63 letters, digits or underscores")
 	r.Check(c.Doris.DSNEnv != "", "summary_database", "doris.dsn_env", "required", "environment variable containing Doris DSN")
 	_, dateErr := ParseDate(w.CollectionStartDate)
-	r.Check(dateErr == nil, "collection_start_date_required", "summary_worker.collection_start_date", "invalid_date", "valid UTC date in YYYY-MM-DD format")
+	r.Check(dateErr == nil, "collection_start_date_required", "summary_worker.collection_start_date", "invalid_date", "valid Beijing date in YYYY-MM-DD format")
 	if w.RefreshTimeoutSeconds == 0 {
 		w.RefreshTimeoutSeconds = 1800
 	}
@@ -73,9 +74,9 @@ func (c *Config) Defaults() error {
 }
 
 func ParseDate(s string) (time.Time, error) {
-	t, e := time.Parse("2006-01-02", s)
+	t, e := statwindow.ParseDate(s)
 	if e != nil || t.Format("2006-01-02") != s {
-		return time.Time{}, configdiag.New("invalid_date", "$", "invalid_date", "valid UTC date in YYYY-MM-DD format", nil)
+		return time.Time{}, configdiag.New("invalid_date", "$", "invalid_date", "valid Beijing date in YYYY-MM-DD format", nil)
 	}
 	return t, nil
 }

@@ -111,10 +111,12 @@ def infra_up():
  else:raise RuntimeError('Doris readiness timeout')
  database=database_name(json.loads((ROOT/'deploy/local/consumer.json').read_text())['doris']['database'])
  # Existing databases must already match the final model; initialization never upgrades or drops them.
- from doris_schema import live_columns,schema,validate_live
+ from doris_schema import live_calendar,live_columns,schema,validate_live
  existing=live_columns(database)
  if existing:
-  try:validate_live(schema(),existing)
+  try:
+   validate_live(schema(),existing)
+   live_calendar(database)
   except ValueError as error:
    raise RuntimeError('Existing Doris schema differs from the current model; initialize an isolated empty database') from error
  for name in MIGRATIONS:

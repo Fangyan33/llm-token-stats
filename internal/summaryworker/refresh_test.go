@@ -59,6 +59,10 @@ func TestSummarySettingsRequireExplicitCollectionAndLock(t *testing.T) {
 	if _, e := ParseDate("2026-02-30"); e == nil {
 		t.Fatal("accepted invalid date")
 	}
+	date, e := ParseDate("2026-12-01")
+	if e != nil || date.UTC().Format(time.RFC3339) != "2026-11-30T16:00:00Z" {
+		t.Fatalf("date was not parsed as Beijing midnight: %v %v", date, e)
+	}
 }
 
 func TestLeaseGuardRejectsStaleOrLostOwnership(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"github.com/Fangyan33/llm-token-stats/internal/consumer"
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
+	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
 	"github.com/go-sql-driver/mysql"
 	"io"
 	"net/http"
@@ -42,7 +43,7 @@ func New(c config.Doris) (*Store, error) {
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(4)
 	db.SetConnMaxLifetime(time.Minute)
-	logging.Info("doris_client_configured", "database", c.Database)
+	logging.Info("doris_client_configured", "database", c.Database, "time_zone", statwindow.Zone)
 	// Freeze the same credentials for SQL and HTTP for this Store's lifetime.
 	s := &Store{DB: db, Cfg: c, username: parsed.User, password: parsed.Passwd}
 	s.HTTP = &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
@@ -169,7 +170,7 @@ func (s *Store) Load(ctx context.Context, table, label string, body []byte, rows
 		return logging.WithFields("doris_request", err, "phase", "create_stream_load_request")
 	}
 	r.SetBasicAuth(s.username, s.password)
-	for k, v := range map[string]string{"label": label, "Expect": "100-continue", "format": "json", "read_json_by_line": "true", "max_filter_ratio": "0", "timezone": "+00:00", "strict_mode": "true", "timeout": "10"} {
+	for k, v := range map[string]string{"label": label, "Expect": "100-continue", "format": "json", "read_json_by_line": "true", "max_filter_ratio": "0", "timezone": statwindow.Zone, "strict_mode": "true", "timeout": "10"} {
 		r.Header.Set(k, v)
 	}
 	res, err := s.HTTP.Do(r)

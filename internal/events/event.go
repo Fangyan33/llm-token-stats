@@ -70,7 +70,7 @@ func Decode(b, key []byte, now time.Time) (*Event, error) {
 		return nil, errors.New("event_id")
 	}
 	if !now.IsZero() {
-		date := time.UnixMilli(e.RequestStartedAtMs).UTC().Format("2006-01-02")
+		date := statwindow.Date(time.UnixMilli(e.RequestStartedAtMs))
 		if e.RequestStartedAtMs > now.UnixMilli()+300000 || date < statwindow.Start(now).Format("2006-01-02") {
 			return nil, errors.New("event_time")
 		}

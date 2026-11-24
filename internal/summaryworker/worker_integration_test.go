@@ -239,6 +239,40 @@ func TestDorisNestedSummaries(t *testing.T) {
 	if requests != 4 || eligible != 3 || !tokens.Valid || tokens.Int64 != 1500 {
 		t.Fatalf("totals requests=%d eligible=%d tokens=%+v", requests, eligible, tokens)
 	}
+	for _, query := range []struct{ table, column string }{
+		{"events_raw", "request_date"}, {"requests", "request_date"}, {"usage_daily_mv", "stat_date"},
+	} {
+		rows, err := store.DB.QueryContext(ctx, "EXPLAIN SELECT * FROM "+store.table(query.table)+" WHERE "+query.column+"=?", yesterday.Format("2006-01-02"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan.WriteString(line + "\n")
+			if strings.Contains(line, "partitions=") {
+				t.Logf("%s: %s", query.table, strings.TrimSpace(line))
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if query.table != "requests" && !strings.Contains(plan.String(), "partitions=1/") {
+			t.Fatalf("%s did not prune to a single Beijing date partition: %s", query.table, plan.String())
+		}
+		if err := os.MkdirAll("../../dist", 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("../../dist/beijing-explain-"+query.table+".txt", []byte(plan.String()), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Fixed names survive both aggregation levels without splitting a stable ID group.
 	// Unknown customers retain known service/provider names; all-unknown names stay NULL.
 	for _, period := range []struct{ view, column, date string }{
@@ -390,10 +424,20 @@ func TestDorisNestedSummaries(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	insert("usage-known", previous, true)
-	insert("usage-known", last, true)
+	// Adjacent milliseconds on the same UTC date fall into different Beijing days.
+	beforeMidnight := insert("usage-known", last.Add(-time.Minute-time.Millisecond), true)
+	atMidnight := insert("usage-known", last.Add(-time.Minute), true)
+	for _, boundary := range []struct{ id, date string }{
+		{beforeMidnight, previous.Format("2006-01-02")},
+		{atMidnight, last.Format("2006-01-02")},
+	} {
+		var actual string
+		if e = store.DB.QueryRowContext(ctx, "SELECT CAST(request_date AS STRING) FROM "+store.table("events_raw")+" WHERE observation_id=?", boundary.id).Scan(&actual); e != nil || actual != boundary.date {
+			t.Fatalf("Beijing boundary date: got=%s want=%s err=%v", actual, boundary.date, e)
+		}
+	}
 	worker.Config.CollectionStartDate = previous.Format("2006-01-02")
-	worker.Now = func() time.Time { return first }
+	worker.Now = func() time.Time { return first.Add(time.Hour).UTC() } // Beijing 01:00, still the previous UTC month.
 	if e = worker.Run(ctx, "", ""); e != nil {
 		t.Fatal(e)
 	}

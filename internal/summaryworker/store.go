@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Fangyan33/llm-token-stats/internal/config"
+	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
 )
 
 var identifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,62}$`)
@@ -30,11 +31,6 @@ func Open(c config.Doris) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.Params == nil {
-		d.Params = map[string]string{}
-	}
-	d.Params["time_zone"] = "'+00:00'"
-	d.Loc = time.UTC
 	d.InterpolateParams = true
 	d.ReadTimeout = 30 * time.Second
 	d.WriteTimeout = 30 * time.Second
@@ -241,7 +237,7 @@ func (s *Store) inputs(ctx context.Context, r Run, ids []string) error {
 	}
 	return nil
 }
-func stamp() string { return time.Now().UTC().Format("2006-01-02 15:04:05.000") }
+func stamp() string { return statwindow.Stamp(time.Now()) }
 
 func (s *Store) dynamic(ctx context.Context, table string, enabled bool) error {
 	_, e := s.exec(ctx, "ALTER TABLE "+s.table(table)+" SET (\"dynamic_partition.enable\"=\""+fmt.Sprint(enabled)+"\")")

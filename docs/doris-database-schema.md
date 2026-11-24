@@ -11,7 +11,7 @@
 - Observer 支持 HTTP/HTTPS 归属查询，环境仅接受 prd/stg/dev；ID 与服务、供应商和客户名称作为请求快照保存。默认缓存成功结果 30 分钟，瞬时故障最多再沿用 15 分钟并保持 mapped；明确错误作废旧值。名称可能来自缓存，历史记录不补写；空 URI 或无可用结果侧为 NULL。
 - 采集范围由 Wasm 的 accepted_request_hosts 统一筛选；无效或不匹配的 Host 不产生观察事件，Observer / Consumer 不做服务或 Host 白名单过滤，历史诊断仍按原契约保存。
 - 观察取消后保留已完成的单侧归属，未返回侧在原查询截止时间复核旧值回退资格；无法回退时标为 lookup_timeout，快照冻结后不接受迟到回写。
-- 绝对时间按 UTC；*_at_ms 为 Unix 毫秒，*_elapsed_us 为相对网关请求头的微秒耗时，ttft_ms/tpot_ms 是视图派生毫秒值；DATETIME(3) 是 UTC 审计时间。offset 仅在同一 topic/分区比较，first/last 包含，next 不包含。
+- 业务日期按北京时间；*_at_ms 为标准 Unix 毫秒，数值不作时区偏移，*_elapsed_us 为相对网关请求头的微秒耗时，ttft_ms/tpot_ms 是视图派生毫秒值；DATETIME(3) 是北京时间审计时间。offset 仅在同一 topic/分区比较，first/last 包含，next 不包含。
 - Unique Key 是 Doris 幂等键。下述关系是应用逻辑关联，没有声明数据库外键。协调表不是数据库锁，也不使 Kafka/Doris 成为分布式事务。
 - usage-worker 已实现 T+1 日/月物化视图刷新、恢复及自然月清理；统计 HTTP API 尚未实现。本地测试不代表生产验收。
 
@@ -33,7 +33,7 @@
 | [event_details](#event_details) | 逻辑视图 | 事件业务字段明细投影 | 已实现 |
 | [requests](#requests) | 逻辑视图 | 跨在线日期合并开始与结果事件的请求级诊断投影 | 已实现 |
 | [usage_effective](#usage_effective) | 逻辑视图 | 无请求冲突的有效统计候选用量明细 | 已实现 |
-| [request_statistics](#request_statistics) | 逻辑视图 | 按 UTC 请求日期组织的日汇总输入投影 | 已实现 |
+| [request_statistics](#request_statistics) | 逻辑视图 | 按北京时间请求日期组织的日汇总输入投影 | 已实现 |
 | [usage_daily_mv](#usage_daily_mv) | 异步物化视图 | 日用量异步物化视图；含未知归属，按已结束日期手动刷新 | 已实现，生产验收待完成 |
 | [usage_monthly_mv](#usage_monthly_mv) | 异步物化视图 | 月用量嵌套异步物化视图；直接累加已确认日统计 | 已实现，生产验收待完成 |
 
@@ -81,13 +81,13 @@ flowchart TD
 | 读取者 | 冲突核验、明细视图、统计投影 |
 | 数据粒度 | 一条规范事件内容变体 |
 | 唯一键 | request_date, observation_id, event_id, payload_hash |
-| 分区、分桶及保留 | UTC 请求日期动态分区，保留前 12 个完整月加当月，由 Worker 按月首清理；按观察 ID 分 16 桶 |
+| 分区、分桶及保留 | 北京时间请求日期动态分区，保留前 12 个完整月加当月，由 Worker 按月首清理；按观察 ID 分 16 桶 |
 | 实现状态 | 已实现 |
 | 定义来源 | [001_init.sql](../migrations/doris/metering/001_init.sql) |
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| request_date | DATE | 否 | 未声明 | 唯一键 | UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
+| request_date | DATE | 否 | 未声明 | 唯一键 | 北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
 | observation_id | VARCHAR(36) | 否 | 未声明 | 唯一键 | Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key |
 | event_id | VARCHAR(42) | 否 | 未声明 | 唯一键 | 事件标识，观察 ID 加 :start 或 :usage；同 ID 不同内容属于冲突 |
 | payload_hash | CHAR(64) | 否 | 未声明 | 唯一键 | 当前规范事件 JSON 的 SHA-256；与事件 ID 共同保留内容变体并实现幂等 |
@@ -120,7 +120,7 @@ flowchart TD
 | provider_id | VARCHAR(128) | 是 | 未声明 | — | 服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方 |
 | identity_status | VARCHAR(16) | 否 | 未声明 | — | 客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定 |
 | identity_hash | CHAR(64) | 否 | 未声明 | — | 固定十七项归属与部署及用户快照元组的规范 SHA-256，不含原始密钥或诊断路由 |
-| request_started_at_ms | BIGINT | 否 | 未声明 | — | 网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期 |
+| request_started_at_ms | BIGINT | 否 | 未声明 | — | 网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期 |
 | response_streaming | BOOLEAN | 是 | 未声明 | — | 响应是否流式；未知为 NULL |
 | first_output_elapsed_us | BIGINT | 是 | 未声明 | — | 首个有效生成内容相对请求头的微秒耗时；未知为 NULL |
 | last_output_elapsed_us | BIGINT | 是 | 未声明 | — | 最后观测的有效生成内容相对请求头的微秒耗时；未知为 NULL |
@@ -157,7 +157,7 @@ flowchart TD
 | kafka_topic | VARCHAR(249) | 否 | 未声明 | — | 事件或处理证据所属的 Kafka topic 名称 |
 | kafka_partition | INT | 否 | 未声明 | — | Kafka 分区编号，offset 只在同一 topic 和分区内比较 |
 | kafka_offset | BIGINT | 否 | 未声明 | — | 消息在 Kafka 分区内的 offset，0 是有效位置 |
-| ingested_at | DATETIME(3) | 否 | 未声明 | — | Consumer 冻结批次的入库审计时间，UTC，不作为请求统计日期 |
+| ingested_at | DATETIME(3) | 否 | 未声明 | — | Consumer 冻结批次的入库审计时间，北京时间，不作为请求统计日期 |
 
 ## request_conflict_ids
 
@@ -179,7 +179,7 @@ flowchart TD
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | observation_id | VARCHAR(36) | 否 | 未声明 | 唯一键 | Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key |
-| detected_at | DATETIME(3) | 否 | 未声明 | — | Consumer 发现冲突或消费缺口的 UTC 时间 |
+| detected_at | DATETIME(3) | 否 | 未声明 | — | Consumer 发现冲突或消费缺口的 北京时间 时间 |
 
 ## ingest_rejections
 
@@ -194,20 +194,20 @@ flowchart TD
 | 读取者 | 运维诊断及消费核验 |
 | 数据粒度 | 一个 Kafka 坐标和原始内容摘要 |
 | 唯一键 | kafka_record_date, kafka_topic, kafka_partition, kafka_offset, payload_hash |
-| 分区、分桶及保留 | UTC Kafka 消息日期动态分区，保留前 12 个完整月加当月；按 topic/分区分 8 桶 |
+| 分区、分桶及保留 | 北京时间 Kafka 消息日期动态分区，保留前 12 个完整月加当月；按 topic/分区分 8 桶 |
 | 实现状态 | 已实现 |
 | 定义来源 | [001_init.sql](../migrations/doris/metering/001_init.sql) |
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| kafka_record_date | DATE | 否 | 未声明 | 唯一键 | Kafka 消息时间戳对应的 UTC 日期，用于拒收诊断分区及保留 |
+| kafka_record_date | DATE | 否 | 未声明 | 唯一键 | Kafka 消息时间戳对应的 北京时间 日期，用于拒收诊断分区及保留 |
 | kafka_topic | VARCHAR(249) | 否 | 未声明 | 唯一键 | 事件或处理证据所属的 Kafka topic 名称 |
 | kafka_partition | INT | 否 | 未声明 | 唯一键 | Kafka 分区编号，offset 只在同一 topic 和分区内比较 |
 | kafka_offset | BIGINT | 否 | 未声明 | 唯一键 | 消息在 Kafka 分区内的 offset，0 是有效位置 |
 | payload_hash | CHAR(64) | 否 | 未声明 | 唯一键 | 被拒收的原始 Kafka value 字节的 SHA-256，仅保存摘要而不保存原始消息 |
 | reason | VARCHAR(64) | 否 | 未声明 | — | 固定原因码，不包含原始消息、密钥或任意错误文本 |
-| kafka_record_at | DATETIME(3) | 否 | 未声明 | — | Kafka 消息时间戳对应的 UTC 时间，不替代请求开始时间 |
-| ingested_at | DATETIME(3) | 否 | 未声明 | — | Consumer 冻结批次的入库审计时间，UTC，不作为请求统计日期 |
+| kafka_record_at | DATETIME(3) | 否 | 未声明 | — | Kafka 消息时间戳对应的 北京时间 时间，不替代请求开始时间 |
+| ingested_at | DATETIME(3) | 否 | 未声明 | — | Consumer 冻结批次的入库审计时间，北京时间，不作为请求统计日期 |
 
 ## summary_dirty_notifications
 
@@ -228,7 +228,7 @@ flowchart TD
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| stat_date | DATE | 否 | 未声明 | 唯一键 | 日统计或重算通知对应的 UTC 请求日期 |
+| stat_date | DATE | 否 | 未声明 | 唯一键 | 日统计或重算通知对应的 北京时间 请求日期 |
 | notification_id | CHAR(64) | 否 | 未声明 | 唯一键 | 版本化日期、原因、来源及证据元组的规范 SHA-256，实现重算通知幂等 |
 | reason | VARCHAR(32) | 否 | 未声明 | — | 日期通知原因：INGEST、CONFLICT、INITIALIZE 或 REPAIR，不使用任意错误文本 |
 | source_id | VARCHAR(512) | 否 | 未声明 | — | 通知来源标识；INGEST 为冻结批次 batch_id，其他原因按各自稳定来源定义 |
@@ -237,7 +237,7 @@ flowchart TD
 | kafka_partition | INT | 是 | 未声明 | — | Kafka 分区编号，offset 只在同一 topic 和分区内比较 |
 | first_offset | BIGINT | 是 | 未声明 | — | 所记录 Kafka 分区区间的起始 offset，包含该位置 |
 | last_offset | BIGINT | 是 | 未声明 | — | 所记录 Kafka 分区批次的最后 offset，包含该位置 |
-| created_at | DATETIME(3) | 否 | 未声明 | — | 本条恢复事实或通知的 UTC 创建审计时间，不参与稳定标识生成 |
+| created_at | DATETIME(3) | 否 | 未声明 | — | 本条恢复事实或通知的 北京时间 创建审计时间，不参与稳定标识生成 |
 
 ## consumer_batch_receipts
 
@@ -266,7 +266,7 @@ flowchart TD
 | next_offset | BIGINT | 否 | 未声明 | — | 本批最后 offset 加 1；凭据确认可领先于 Kafka 提交，不能直接当连续已提交水位 |
 | notification_count | BIGINT | 否 | 未声明 | — | 该批次实际登记并确认可见的日期通知集合大小，可以为 0 |
 | notification_digest | CHAR(64) | 否 | 未声明 | — | 该批次已确认通知集合按日期和通知 ID 排序后的规范 SHA-256 |
-| confirmed_at | DATETIME(3) | 否 | 未声明 | — | 批次冻结时记录的 UTC 审计时间，重试沿用；不代表写入确认完成或 Kafka offset 提交的时间 |
+| confirmed_at | DATETIME(3) | 否 | 未声明 | — | 批次冻结时记录的 北京时间 审计时间，重试沿用；不代表写入确认完成或 Kafka offset 提交的时间 |
 
 ## consumer_partition_origins
 
@@ -292,7 +292,7 @@ flowchart TD
 | kafka_partition | INT | 否 | 未声明 | 唯一键 | Kafka 分区编号，offset 只在同一 topic 和分区内比较 |
 | origin_id | CHAR(64) | 否 | 未声明 | 唯一键 | 消费组、topic、分区及可信起点等固定事实的规范 SHA-256 |
 | initial_offset | BIGINT | 否 | 未声明 | — | 本消费组分区的可信初始 offset，新组取最早可用位置，已有组需显式接管 |
-| created_at | DATETIME(3) | 否 | 未声明 | — | 本条恢复事实或通知的 UTC 创建审计时间，不参与稳定标识生成 |
+| created_at | DATETIME(3) | 否 | 未声明 | — | 本条恢复事实或通知的 北京时间 创建审计时间，不参与稳定标识生成 |
 
 ## consumer_partition_gaps
 
@@ -320,7 +320,7 @@ flowchart TD
 | first_offset | BIGINT | 否 | 未声明 | — | 所记录 Kafka 分区区间的起始 offset，包含该位置 |
 | next_offset | BIGINT | 否 | 未声明 | — | 缺口区间的下一 offset，不包含该位置；与 first_offset 组成左闭右开区间 |
 | reason | VARCHAR(64) | 否 | 未声明 | — | 消费缺口固定原因码；恢复新流量不清除此事实或将历史覆盖变为可信 |
-| detected_at | DATETIME(3) | 否 | 未声明 | — | Consumer 发现冲突或消费缺口的 UTC 时间 |
+| detected_at | DATETIME(3) | 否 | 未声明 | — | Consumer 发现冲突或消费缺口的 北京时间 时间 |
 
 ## summary_mv_refresh_runs
 
@@ -342,11 +342,11 @@ flowchart TD
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | period_type | VARCHAR(8) | 否 | 未声明 | 唯一键 | 统计期类型 DAY 或 MONTH |
-| period_start | DATE | 否 | 未声明 | 唯一键 | UTC 统计期起点 |
+| period_start | DATE | 否 | 未声明 | 唯一键 | 北京时间 统计期起点 |
 | refresh_id | VARCHAR(36) | 否 | 未声明 | 唯一键 | 本次刷新 UUID |
 | status | VARCHAR(16) | 否 | 未声明 | — | PENDING、RUNNING、SUCCEEDED、FAILED 或 UNCERTAIN |
 | record_json | STRING | 否 | 未声明 | — | 任务输入摘要、分区、Doris 任务 ID 及恢复信息，不含正文或密钥 |
-| updated_at | DATETIME(3) | 否 | 未声明 | — | UTC 最近状态变更时间 |
+| updated_at | DATETIME(3) | 否 | 未声明 | — | 北京时间 最近状态变更时间 |
 
 ## summary_mv_refresh_inputs
 
@@ -367,7 +367,7 @@ flowchart TD
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| stat_date | DATE | 否 | 未声明 | 唯一键 | UTC 请求日期 |
+| stat_date | DATE | 否 | 未声明 | 唯一键 | 北京时间 请求日期 |
 | refresh_id | VARCHAR(36) | 否 | 未声明 | 唯一键 | 捕获通知的日刷新 UUID |
 | notification_id | CHAR(64) | 否 | 未声明 | 唯一键 | 精确捕获的不可变通知 ID |
 
@@ -391,10 +391,10 @@ GAP、未生成、过期与已确认零请求分别展示。
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | period_type | VARCHAR(8) | 否 | 未声明 | 唯一键 | 统计期类型 DAY 或 MONTH |
-| period_start | DATE | 否 | 未声明 | 唯一键 | UTC 统计期起点 |
+| period_start | DATE | 否 | 未声明 | 唯一键 | 北京时间 统计期起点 |
 | status | VARCHAR(16) | 否 | 未声明 | — | PENDING、RUNNING、UNCERTAIN、FAILED、SUCCEEDED、GAP 或 EXPIRED |
 | record_json | STRING | 否 | 未声明 | — | 最新成功版本、覆盖、活动任务及月依赖的日版本集合 |
-| updated_at | DATETIME(3) | 否 | 未声明 | — | UTC 最近状态变更时间 |
+| updated_at | DATETIME(3) | 否 | 未声明 | — | 北京时间 最近状态变更时间 |
 
 ## event_conflicts
 
@@ -439,7 +439,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| request_date | DATE | 否 | —（派生） | — | UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
+| request_date | DATE | 否 | —（派生） | — | 北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
 | observation_id | VARCHAR(36) | 否 | —（派生） | — | Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key |
 | event_id | VARCHAR(42) | 否 | —（派生） | — | 事件标识，观察 ID 加 :start 或 :usage；同 ID 不同内容属于冲突 |
 | payload_hash | CHAR(64) | 否 | —（派生） | — | 当前规范事件 JSON 的 SHA-256；与事件 ID 共同保留内容变体并实现幂等 |
@@ -471,7 +471,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 | customer_id | VARCHAR(128) | 是 | —（派生） | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
 | provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方 |
 | identity_status | VARCHAR(16) | 否 | —（派生） | — | 客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定 |
-| request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期 |
+| request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期 |
 | response_streaming | BOOLEAN | 是 | —（派生） | — | 响应是否流式；未知为 NULL |
 | first_output_elapsed_us | BIGINT | 是 | —（派生） | — | 首个有效生成内容相对请求头的微秒耗时；未知为 NULL |
 | last_output_elapsed_us | BIGINT | 是 | —（派生） | — | 最后观测的有效生成内容相对请求头的微秒耗时；未知为 NULL |
@@ -526,7 +526,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| request_date | DATE | 否 | —（派生） | — | UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
+| request_date | DATE | 否 | —（派生） | — | 北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
 | observation_id | VARCHAR(36) | 否 | —（派生） | — | Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key |
 | logical_request_id | VARCHAR(128) | 是 | —（派生） | — | Wasm 按配置提取的客户端请求 ID；可空、可重复，不用于内部去重 |
 | user_id | VARCHAR(512) | 是 | —（派生） | — | 按有序候选头提取的用户 ID；客户端上报的统计维度，未知为 NULL |
@@ -534,7 +534,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 | request_headers | MAP<STRING,STRING> | 否 | —（派生） | — | 白名单请求头的小写名称与字符串值；无有效项为空 Map |
 | start_variants | BIGINT | 否 | —（派生） | — | 该观察的开始事件内容变体数；大于 1 表示冲突，不是调用次数 |
 | usage_variants | BIGINT | 否 | —（派生） | — | 该观察的结果事件内容变体数；0 表示未观察结果，大于 1 表示冲突 |
-| request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期 |
+| request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期 |
 | x_request_id | VARCHAR(128) | 是 | —（派生） | — | 网关可见的 X-Request-Id，仅辅助关联；可空、可重复，不用于授权或去重 |
 | customer_id | VARCHAR(128) | 是 | —（派生） | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
 | service_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务 ID；未实现或失败为 NULL，不使用默认服务补值 |
@@ -580,7 +580,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| request_date | DATE | 否 | —（派生） | — | UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
+| request_date | DATE | 否 | —（派生） | — | 北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
 | observation_id | VARCHAR(36) | 否 | —（派生） | — | Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key |
 | event_id | VARCHAR(42) | 否 | —（派生） | — | 事件标识，观察 ID 加 :start 或 :usage；同 ID 不同内容属于冲突 |
 | payload_hash | CHAR(64) | 否 | —（派生） | — | 当前规范事件 JSON 的 SHA-256；与事件 ID 共同保留内容变体并实现幂等 |
@@ -612,7 +612,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 | customer_id | VARCHAR(128) | 是 | —（派生） | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
 | provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方 |
 | identity_status | VARCHAR(16) | 否 | —（派生） | — | 客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定 |
-| request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期 |
+| request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期 |
 | response_streaming | BOOLEAN | 是 | —（派生） | — | 响应是否流式；未知为 NULL |
 | first_output_elapsed_us | BIGINT | 是 | —（派生） | — | 首个有效生成内容相对请求头的微秒耗时；未知为 NULL |
 | last_output_elapsed_us | BIGINT | 是 | —（派生） | — | 最后观测的有效生成内容相对请求头的微秒耗时；未知为 NULL |
@@ -650,7 +650,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 ## request_statistics
 
-**作用：** 按 UTC 请求日期组织的日汇总输入投影。
+**作用：** 按北京时间请求日期组织的日汇总输入投影。
 
 保留未知归属，按质量重算历史 statistics_usage_eligible，不修改原始事件。
 
@@ -667,7 +667,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| request_date | DATE | 否 | —（派生） | — | UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
+| request_date | DATE | 否 | —（派生） | — | 北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导 |
 | observation_id | VARCHAR(36) | 否 | —（派生） | — | Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key |
 | logical_request_id | VARCHAR(128) | 是 | —（派生） | — | Wasm 按配置提取的客户端请求 ID；可空、可重复，不用于内部去重 |
 | user_id | VARCHAR(512) | 是 | —（派生） | — | 按有序候选头提取的用户 ID；客户端上报的统计维度，未知为 NULL |
@@ -722,15 +722,15 @@ GAP、未生成、过期与已确认零请求分别展示。
 | 类型 | 异步物化视图，手动分区刷新 |
 | 写入者 | usage-worker 显式刷新 |
 | 读取者 | 日统计查询、usage_monthly_mv |
-| 数据粒度 | UTC 日期加九个统计维度 |
+| 数据粒度 | 北京时间日期加九个统计维度 |
 | 唯一键 | 无独立唯一键 |
-| 分区、分桶及保留 | 按日分区，保留前 12 个完整 UTC 月加当月；仅计算已结束日期 |
+| 分区、分桶及保留 | 按日分区，保留前 12 个完整北京时间月加当月；仅计算已结束日期 |
 | 实现状态 | 已实现，生产验收待完成 |
 | 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| stat_date | DATE | 否 | —（派生） | — | 日统计或重算通知对应的 UTC 请求日期 |
+| stat_date | DATE | 否 | —（派生） | — | 日统计或重算通知对应的 北京时间 请求日期 |
 | cluster_name | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置固定的集群名称，业务请求不能覆盖 |
 | deployment_environment | VARCHAR(65533) | 否 | —（派生） | — | Observer 固定部署环境：prd、stg 或 dev |
 | user_id | VARCHAR(65533) | 是 | —（派生） | — | 客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户 |
@@ -775,7 +775,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 | 类型 | 异步物化视图，手动分区刷新 |
 | 写入者 | usage-worker 在日成功后刷新 |
 | 读取者 | 月统计查询 |
-| 数据粒度 | UTC 月首加九个统计维度 |
+| 数据粒度 | 北京时间月首加九个统计维度 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 按自然月分区，随日视图同步过期，当前月累计到昨日 |
 | 实现状态 | 已实现，生产验收待完成 |
@@ -783,7 +783,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| stat_month | DATE | 否 | —（派生） | — | 统计月对应的 UTC 自然月首日 |
+| stat_month | DATE | 否 | —（派生） | — | 统计月对应的 北京时间 自然月首日 |
 | cluster_name | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置固定的集群名称，业务请求不能覆盖 |
 | deployment_environment | VARCHAR(65533) | 否 | —（派生） | — | Observer 固定部署环境：prd、stg 或 dev |
 | user_id | VARCHAR(65533) | 是 | —（派生） | — | 客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户 |

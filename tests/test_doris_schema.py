@@ -143,6 +143,17 @@ COMMENT '测试表';
                 schema.live_columns("metering'; DROP DATABASE metering")
         command.assert_not_called()
 
+    def test_calendar_rejects_old_utc_tables_even_when_columns_match(self):
+        ddl = '"dynamic_partition.time_zone" = "Asia/Shanghai"'
+        tables = {'events_raw': ddl, 'ingest_rejections': ddl}
+        schema.validate_calendar(tables)
+        for table in tables:
+            for wrong in ('UTC', '+00:00', ''):
+                with self.subTest(table=table, zone=wrong):
+                    bad = dict(tables, **{table: ddl.replace('Asia/Shanghai', wrong)})
+                    with self.assertRaises(ValueError):
+                        schema.validate_calendar(bad)
+
     def test_document_cli_reads_explicit_database(self):
         _, live = self.document_metadata()
         output = io.StringIO()

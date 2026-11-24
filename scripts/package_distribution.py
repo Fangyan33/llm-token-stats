@@ -2,7 +2,7 @@
 import argparse
 import base64
 import copy
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -17,6 +17,9 @@ from gateway_workload import DEFAULT_FILTER_NAME, filter_name, label, selector
 from render_doris_sql import MIGRATIONS, database_name, render_sql
 from wasm_artifact import checksum
 from validate_collection_contracts import load, normalize_request_host_pattern, validate_config
+from zoneinfo import ZoneInfo
+
+BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_IMAGES = {'kafka': 'apache/kafka:3.9.2', 'doris': 'apache/doris:all-in-one-4.1.3',
@@ -149,7 +152,7 @@ def configurations(args):
     credentials = {
         'DORIS_DSN': (f'root@tcp(llm-token-stats-doris.{ns}.svc.cluster.local:9030)/{args.database}'
                       '?timeout=5s&readTimeout=30s&writeTimeout=10s&interpolateParams=true'
-                      '&time_zone=%27%2B00%3A00%27'),
+                      '&time_zone=%27Asia%2FShanghai%27'),
     }
     resources = [resource('ConfigMap', 'llm-token-stats-' + name, ns,
                           data={name + '.json': json.dumps(config, ensure_ascii=False, indent=2) + '\n'})
@@ -189,9 +192,18 @@ if [ -n "$columns" ] && [ "$columns" != '{expected}' ]; then
   echo 'Existing Doris schema differs from the final model; initialize an isolated empty database' >&2
   exit 1
 fi
+if [ -n "$columns" ]; then
+  for table in events_raw ingest_rejections; do
+    ddl=$(sql -N -r -e "SHOW CREATE TABLE {args.database}.$table;")
+    if ! printf '%s\\n' "$ddl" | grep -Eq '"dynamic_partition[.]time_zone"[[:space:]]*=[[:space:]]*"Asia/Shanghai"'; then
+      echo 'Existing Doris calendar differs from Asia/Shanghai; initialize an isolated empty database' >&2
+      exit 1
+    fi
+  done
+fi
 sql -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
 '''
-    doris_command += ''.join('sql --init-command="SET time_zone = \'+00:00\'" < /migrations/' + name + '\n'
+    doris_command += ''.join('sql --init-command="SET time_zone = \'Asia/Shanghai\'" < /migrations/' + name + '\n'
                              for name in MIGRATIONS)
     resources = []
     for name, command in (('kafka', kafka_command), ('doris', doris_command)):
@@ -254,8 +266,8 @@ def summary_resources(args, images):
     # The controller schedule is UTC on the supported Kubernetes 1.22 setup.
     from datetime import date
     start = date.fromisoformat(args.collection_start_date)
-    if start.isoformat() != args.collection_start_date or start > datetime.now(timezone.utc).date():
-        raise ValueError('collection-start-date 必须为不晚于今日的 ISO UTC 日期')
+    if start.isoformat() != args.collection_start_date or start > datetime.now(BUSINESS_ZONE).date():
+        raise ValueError('collection-start-date 必须为不晚于北京时间今日的 ISO 日期')
     ns = args.namespace
     settings = {'doris': {'database': args.database, 'dsn_env': 'DORIS_DSN'},
                 'summary_worker': {'collection_start_date': args.collection_start_date,
@@ -287,7 +299,7 @@ def summary_resources(args, images):
                      subjects=[{'kind': 'ServiceAccount', 'name': 'llm-token-stats-usage-worker', 'namespace': ns}],
                      roleRef={'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'Role', 'name': 'llm-token-stats-usage-worker'}),
             resource('CronJob', 'llm-token-stats-usage-worker', ns, apiVersion='batch/v1', spec={
-                'schedule': '0 1 * * *', 'concurrencyPolicy': 'Forbid',
+                'schedule': '0 17 * * *', 'concurrencyPolicy': 'Forbid',
                 'successfulJobsHistoryLimit': 2, 'failedJobsHistoryLimit': 3,
                 'jobTemplate': {'spec': {'backoffLimit': 2, 'activeDeadlineSeconds': 21600,
                                          'template': template}}})]
@@ -534,7 +546,7 @@ kubectl --context CONTEXT -n {args.gateway_namespace} rollout status deployment/
 metering_gateway_identity_unavailable_total，业务继续放行，不回退到固定值或截断名称。
 envoyfilter.yaml 与 gateway/disabled/ 内容相同，选择其中一个入口即可。
 gateway 目录中全部为最终 YAML，不含待替换字段；不要递归同时 apply disabled 和 enabled。
-usage-worker 由 k8s/50-usage-worker.yaml 每天 01:00 UTC 调度，部署前核对控制面时区。
+usage-worker 由 k8s/50-usage-worker.yaml 每天北京时间 01:00 调度；Kubernetes 1.22 使用 UTC 控制面和 cron `0 17 * * *`。
 已有数据环境须通过 --collection-start-date 指定真实采集起点，不能把包生成日期当作历史覆盖起点。
 初始化 Job 只处理本包的单节点 Kafka / Doris；已有旧事件表会拒绝初始化，请使用隔离命名空间 / 数据卷。
 数据库只执行 001_init.sql、002_consumer_coordination.sql、003_usage_summaries.sql，
@@ -558,8 +570,8 @@ def parser():
     p.add_argument('--database', type=database_name, default='metering')
     p.add_argument('--topic', default='llm-metering-events')
     p.add_argument('--group', default='llm-metering-doris-v1')
-    p.add_argument('--collection-start-date', default=datetime.now(timezone.utc).date().isoformat(),
-                   help='实际开始采集的 UTC 日期；已有环境必须显式指定，不能从空分区推断')
+    p.add_argument('--collection-start-date', default=datetime.now(BUSINESS_ZONE).date().isoformat(),
+                   help='实际开始采集的北京时间日期；已有环境必须显式指定，不能从空分区推断')
     p.add_argument('--platform', choices=['linux/amd64', 'linux/arm64'], default='linux/amd64')
     p.add_argument('--include-dependency-images', action='store_true',
                    help='同时归档 Kafka、Doris、Istio proxyv2 镜像；默认归档 Observer、Consumer、usage-worker')

@@ -59,11 +59,24 @@ class LocalCollectionTests(unittest.TestCase):
         with patch.object(local, 'external_host'), patch.object(local, 'migrate_storage'), \
                 patch.object(local, 'run', return_value=result()) as commands, \
                 patch.object(local.subprocess, 'run', return_value=result('BackendId\tAlive\n1\ttrue\n')), \
-                patch.object(schema, 'live_columns', return_value=existing):
+                patch.object(schema, 'live_columns', return_value=existing), \
+                patch.object(schema, 'live_calendar') as calendar:
             local.infra_up()
+        calendar.assert_called_once_with('metering_development')
         statements = [c.kwargs['input'] for c in commands.call_args_list if c.kwargs.get('input')]
         self.assertEqual(len(statements), 3)
         self.assertTrue(all('DROP ' not in s and 'ALTER ' not in s and 'CREATE OR REPLACE' not in s for s in statements))
+
+    def test_old_calendar_is_rejected_before_migrations(self):
+        existing = {name: relation['columns'] for name, relation in schema.schema().items()}
+        with patch.object(local, 'external_host'), patch.object(local, 'migrate_storage'), \
+                patch.object(local, 'run', return_value=result()) as commands, \
+                patch.object(local.subprocess, 'run', return_value=result('BackendId\tAlive\n1\ttrue\n')), \
+                patch.object(schema, 'live_columns', return_value=existing), \
+                patch.object(schema, 'live_calendar', side_effect=ValueError('old UTC calendar')):
+            with self.assertRaisesRegex(RuntimeError, 'Existing Doris schema differs'):
+                local.infra_up()
+        self.assertFalse(any(c.kwargs.get('input') for c in commands.call_args_list))
 
     def test_gateway_render_replaces_local_source_and_refreshes_checksum(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(local, 'ROOT', Path(temp)):

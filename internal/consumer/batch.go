@@ -29,8 +29,8 @@ type Batch struct {
 	Loads         map[string][]byte
 }
 
-func date(ms int64) string     { return time.UnixMilli(ms).UTC().Format("2006-01-02") }
-func Stamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05.000") }
+func date(ms int64) string     { return statwindow.Date(time.UnixMilli(ms)) }
+func Stamp(t time.Time) string { return statwindow.Stamp(t) }
 func Freeze(rs []*kgo.Record, c config.Consumer, now time.Time) (*Batch, error) {
 	return FreezeContext(context.Background(), rs, c, now)
 }
@@ -69,7 +69,7 @@ func FreezeContext(ctx context.Context, rs []*kgo.Record, c config.Consumer, now
 			if r.Timestamp.IsZero() || r.Timestamp.UnixMilli() < 1 || r.Topic == "" || r.Partition < 0 {
 				return nil, ErrPause
 			}
-			d := r.Timestamp.UTC().Format("2006-01-02")
+			d := statwindow.Date(r.Timestamp)
 			if d < statwindow.Start(now).Format("2006-01-02") || r.Timestamp.After(now.Add(5*time.Minute)) {
 				return nil, ErrPause
 			}

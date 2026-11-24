@@ -18,6 +18,7 @@ import (
 
 	"github.com/Fangyan33/llm-token-stats/internal/events"
 	"github.com/Fangyan33/llm-token-stats/internal/summaryworker"
+	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
 )
 
 func TestRequestHeadersThroughGatewayToDoris(t *testing.T) {
@@ -128,7 +129,7 @@ func TestUserDailyMonthlySummaries(t *testing.T) {
 	cl := kafka(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	today := time.Now().UTC().Truncate(24 * time.Hour)
+	today := statwindow.Day(time.Now())
 	yesterday := today.AddDate(0, 0, -1)
 	date := yesterday.Format("2006-01-02")
 	if _, err := db.Exec(`ALTER TABLE metering_development.events_raw SET ("dynamic_partition.enable"="false")`); err != nil {

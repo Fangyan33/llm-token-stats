@@ -114,6 +114,9 @@ func TestLoadUsesDSNCredentials(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				if r.Header.Get("timezone") != "Asia/Shanghai" {
+					t.Error("Stream Load did not use the Beijing business time zone")
+				}
 				user, pass, ok := r.BasicAuth()
 				if !ok || user != "synthetic-user" || pass != password {
 					t.Error("HTTP credentials differ from DSN")

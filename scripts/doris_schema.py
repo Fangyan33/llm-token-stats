@@ -21,13 +21,13 @@ SQL_STRING = r"'((?:''|\\.|[^'\\])*)'"
 # dependencies and current implementation status without inventing DB FKs.
 NOTES = {
     'events_raw': ('Consumer', '冲突核验、明细视图、统计投影', '一条规范事件内容变体',
-                   'UTC 请求日期动态分区，保留前 12 个完整月加当月，由 Worker 按月首清理；按观察 ID 分 16 桶',
+                   '北京时间请求日期动态分区，保留前 12 个完整月加当月，由 Worker 按月首清理；按观察 ID 分 16 桶',
                    '已实现', '开始事件与结果事件是同一请求的两个事实，不能计为两次调用。Unique Key 使同内容重放幂等，payload_hash 使不同内容保留。'),
     'request_conflict_ids': ('Consumer 批次处理及补偿巡检', 'requests、request_statistics', '一个存在冲突的观察请求',
                              '按观察 ID 分 16 桶；长期保留，当前不自动清理', '已实现',
                              '原始冲突证据过期后仍隔离请求，防止剩余变体重新进入有效统计。'),
     'ingest_rejections': ('Consumer', '运维诊断及消费核验', '一个 Kafka 坐标和原始内容摘要',
-                         'UTC Kafka 消息日期动态分区，保留前 12 个完整月加当月；按 topic/分区分 8 桶', '已实现',
+                         '北京时间 Kafka 消息日期动态分区，保留前 12 个完整月加当月；按 topic/分区分 8 桶', '已实现',
                          '永久非法消息确认诊断写入后才能越过；未知 schema 会暂停分区，不按普通拒收跳过。原始消息不落库。'),
     'summary_dirty_notifications': ('Consumer；初始化任务', 'usage-worker', '某日期的一条幂等重算通知',
                                     '按日期/通知 ID 分 4 桶；独立于原始分区保留，当前不自动清理', '已实现',
@@ -54,8 +54,8 @@ NOTES = {
                         '无物理存储，继承基础表在线范围', '已实现',
                         '连接 event_details 与 requests，按当前质量口径重算资格并排除 has_conflict=1 的事件，包含历史客户未知但用量有效的请求；统计候选不是收费资格。'),
     'request_statistics': ('逻辑投影', 'usage_daily_mv', '日期加观察请求 ID', '继承原始日分区范围', '已实现', '保留未知归属，按质量重算历史 statistics_usage_eligible，不修改原始事件。'),
-    'usage_daily_mv': ('usage-worker 显式刷新', '日统计查询、usage_monthly_mv', 'UTC 日期加九个统计维度', '按日分区，保留前 12 个完整 UTC 月加当月；仅计算已结束日期', '已实现，生产验收待完成', '公共统计含未知客户；客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。同一 ID 的名称不可修改，三个名称从请求快照按 MAX 带出，不参与分组，未知保持 NULL。'),
-    'usage_monthly_mv': ('usage-worker 在日成功后刷新', '月统计查询', 'UTC 月首加九个统计维度', '按自然月分区，随日视图同步过期，当前月累计到昨日', '已实现，生产验收待完成', '直接累加日物化视图；三个名称从日结果按 MAX 带出，不参与分组；全部未知仍为 NULL，不扫描原始事件。'),
+    'usage_daily_mv': ('usage-worker 显式刷新', '日统计查询、usage_monthly_mv', '北京时间日期加九个统计维度', '按日分区，保留前 12 个完整北京时间月加当月；仅计算已结束日期', '已实现，生产验收待完成', '公共统计含未知客户；客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。同一 ID 的名称不可修改，三个名称从请求快照按 MAX 带出，不参与分组，未知保持 NULL。'),
+    'usage_monthly_mv': ('usage-worker 在日成功后刷新', '月统计查询', '北京时间月首加九个统计维度', '按自然月分区，随日视图同步过期，当前月累计到昨日', '已实现，生产验收待完成', '直接累加日物化视图；三个名称从日结果按 MAX 带出，不参与分组；全部未知仍为 NULL，不扫描原始事件。'),
     'summary_mv_refresh_runs': ('usage-worker', '任务恢复及通知确认', '统计期加刷新 UUID', '独立保存，不随原始分区删除', '已实现', '提交前持久化恢复信息，成功须匹配 Doris 任务 ID 及完成分区。'),
     'summary_mv_refresh_inputs': ('usage-worker', '通知确认', '日期加刷新 UUID 加通知 ID', '独立保存，不随原始分区删除', '已实现', '仅关联 SUCCEEDED 任务的精确输入得到确认；新通知留给下轮。'),
     'summary_mv_refresh_state': ('usage-worker', '查询覆盖和任务状态', '统计期', '保留最新成功版本及覆盖、月依赖向量', '已实现', 'GAP、未生成、过期与已确认零请求分别展示。')
@@ -66,7 +66,7 @@ VIEW_PURPOSES = {
     'event_details': '事件业务字段明细投影',
     'requests': '跨在线日期合并开始与结果事件的请求级诊断投影',
     'usage_effective': '无请求冲突的有效统计候选用量明细',
-    'request_statistics': '按 UTC 请求日期组织的日汇总输入投影',
+    'request_statistics': '按北京时间请求日期组织的日汇总输入投影',
 }
 
 
@@ -190,6 +190,23 @@ def normal_type(typ):
     return re.sub(r'\s+', '', typ)
 
 
+def validate_calendar(ddls):
+    for table in ('events_raw', 'ingest_rejections'):
+        if not re.search(r'"dynamic_partition\.time_zone"\s*=\s*"Asia/Shanghai"', ddls.get(table, '')):
+            raise ValueError('live business calendar differs from Asia/Shanghai: ' + table)
+
+
+def live_calendar(database):
+    database = database_name(database)
+    ddls = {}
+    for table in ('events_raw', 'ingest_rejections'):
+        command = ['docker', 'compose', '-f', str(ROOT / 'deploy/local/compose.yaml'), 'exec', '-T',
+                   'doris', 'mysql', '-uroot', '-h127.0.0.1', '-P9030', '--batch', '--raw',
+                   '--skip-column-names', '-e', 'SHOW CREATE TABLE ' + database + '.' + table + ';']
+        ddls[table] = subprocess.check_output(command, text=True, cwd=ROOT)
+    validate_calendar(ddls)
+
+
 def validate_live(relations, live):
     if set(relations) != set(live):
         raise ValueError('live relation inventory does not match current model')
@@ -222,7 +239,7 @@ def document(relations, live):
            '- Observer 支持 HTTP/HTTPS 归属查询，环境仅接受 prd/stg/dev；ID 与服务、供应商和客户名称作为请求快照保存。默认缓存成功结果 30 分钟，瞬时故障最多再沿用 15 分钟并保持 mapped；明确错误作废旧值。名称可能来自缓存，历史记录不补写；空 URI 或无可用结果侧为 NULL。',
            '- 采集范围由 Wasm 的 accepted_request_hosts 统一筛选；无效或不匹配的 Host 不产生观察事件，Observer / Consumer 不做服务或 Host 白名单过滤，历史诊断仍按原契约保存。',
            '- 观察取消后保留已完成的单侧归属，未返回侧在原查询截止时间复核旧值回退资格；无法回退时标为 lookup_timeout，快照冻结后不接受迟到回写。',
-           '- 绝对时间按 UTC；*_at_ms 为 Unix 毫秒，*_elapsed_us 为相对网关请求头的微秒耗时，ttft_ms/tpot_ms 是视图派生毫秒值；DATETIME(3) 是 UTC 审计时间。offset 仅在同一 topic/分区比较，first/last 包含，next 不包含。',
+           '- 业务日期按北京时间；*_at_ms 为标准 Unix 毫秒，数值不作时区偏移，*_elapsed_us 为相对网关请求头的微秒耗时，ttft_ms/tpot_ms 是视图派生毫秒值；DATETIME(3) 是北京时间审计时间。offset 仅在同一 topic/分区比较，first/last 包含，next 不包含。',
            '- Unique Key 是 Doris 幂等键。下述关系是应用逻辑关联，没有声明数据库外键。协调表不是数据库锁，也不使 Kafka/Doris 成为分布式事务。',
            '- usage-worker 已实现 T+1 日/月物化视图刷新、恢复及自然月清理；统计 HTTP API 尚未实现。本地测试不代表生产验收。', '',
            '## 表与视图总览', '', '| 名称 | 类型 | 作用 | 实现状态 |', '| --- | --- | --- | --- |']

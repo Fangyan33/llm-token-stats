@@ -78,7 +78,8 @@
   "name": "llm-token-stats-usage-worker"
   "namespace": "metering"
 "spec":
-  "schedule": "0 1 * * *"
+  # Kubernetes 1.22: UTC controller 17:00 = next day 01:00 Asia/Shanghai.
+  "schedule": "0 17 * * *"
   "concurrencyPolicy": "Forbid"
   "successfulJobsHistoryLimit": 2
   "failedJobsHistoryLimit": 3

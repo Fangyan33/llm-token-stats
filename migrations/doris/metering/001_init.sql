@@ -1,15 +1,15 @@
 -- Current collection facts and diagnostic views for Apache Doris 4.1.3.
 
--- Fresh databases only; UTC calendar retention is enforced by usage-worker.
+-- Fresh databases only; Beijing calendar retention is enforced by usage-worker.
 
 -- Single-BE development defaults: review replicas and buckets for production.
 
-SET time_zone = '+00:00';
+SET time_zone = 'Asia/Shanghai';
 
 CREATE DATABASE IF NOT EXISTS metering;
 
 CREATE TABLE IF NOT EXISTS metering.events_raw (
-    request_date DATE NOT NULL COMMENT 'UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
+    request_date DATE NOT NULL COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
     observation_id VARCHAR(36) NOT NULL COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
     event_id VARCHAR(42) NOT NULL COMMENT '事件标识，观察 ID 加 :start 或 :usage；同 ID 不同内容属于冲突',
     payload_hash CHAR(64) NOT NULL COMMENT '当前规范事件 JSON 的 SHA-256；与事件 ID 共同保留内容变体并实现幂等',
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS metering.events_raw (
     provider_id VARCHAR(128) NULL COMMENT '服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方',
     identity_status VARCHAR(16) NOT NULL COMMENT '客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定',
     identity_hash CHAR(64) NOT NULL COMMENT '固定十七项归属与部署及用户快照元组的规范 SHA-256，不含原始密钥或诊断路由',
-    request_started_at_ms BIGINT NOT NULL COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期',
+    request_started_at_ms BIGINT NOT NULL COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期',
     response_streaming BOOLEAN NULL COMMENT '响应是否流式；未知为 NULL',
     first_output_elapsed_us BIGINT NULL COMMENT '首个有效生成内容相对请求头的微秒耗时；未知为 NULL',
     last_output_elapsed_us BIGINT NULL COMMENT '最后观测的有效生成内容相对请求头的微秒耗时；未知为 NULL',
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS metering.events_raw (
     kafka_topic VARCHAR(249) NOT NULL COMMENT '事件或处理证据所属的 Kafka topic 名称',
     kafka_partition INT NOT NULL COMMENT 'Kafka 分区编号，offset 只在同一 topic 和分区内比较',
     kafka_offset BIGINT NOT NULL COMMENT '消息在 Kafka 分区内的 offset，0 是有效位置',
-    ingested_at DATETIME(3) NOT NULL COMMENT 'Consumer 冻结批次的入库审计时间，UTC，不作为请求统计日期'
+    ingested_at DATETIME(3) NOT NULL COMMENT 'Consumer 冻结批次的入库审计时间，北京时间，不作为请求统计日期'
 )
 UNIQUE KEY(request_date, observation_id, event_id, payload_hash)
 COMMENT '规范计量事件事实表；保留同事件不同内容的变体，支撑明细、重放与冲突核验'
@@ -95,12 +95,12 @@ PROPERTIES (
     "dynamic_partition.prefix" = "p",
     "dynamic_partition.buckets" = "16",
     "dynamic_partition.create_history_partition" = "false",
-    "dynamic_partition.time_zone" = "UTC"
+    "dynamic_partition.time_zone" = "Asia/Shanghai"
 );
 
 CREATE TABLE IF NOT EXISTS metering.request_conflict_ids (
     observation_id VARCHAR(36) NOT NULL COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
-    detected_at DATETIME(3) NOT NULL COMMENT 'Consumer 发现冲突或消费缺口的 UTC 时间'
+    detected_at DATETIME(3) NOT NULL COMMENT 'Consumer 发现冲突或消费缺口的 北京时间 时间'
 )
 UNIQUE KEY(observation_id)
 COMMENT '请求级持久冲突标记表；证据过期后仍阻止冲突请求重新进入有效统计'
@@ -108,14 +108,14 @@ DISTRIBUTED BY HASH(observation_id) BUCKETS 16
 PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.ingest_rejections (
-    kafka_record_date DATE NOT NULL COMMENT 'Kafka 消息时间戳对应的 UTC 日期，用于拒收诊断分区及保留',
+    kafka_record_date DATE NOT NULL COMMENT 'Kafka 消息时间戳对应的 北京时间 日期，用于拒收诊断分区及保留',
     kafka_topic VARCHAR(249) NOT NULL COMMENT '事件或处理证据所属的 Kafka topic 名称',
     kafka_partition INT NOT NULL COMMENT 'Kafka 分区编号，offset 只在同一 topic 和分区内比较',
     kafka_offset BIGINT NOT NULL COMMENT '消息在 Kafka 分区内的 offset，0 是有效位置',
     payload_hash CHAR(64) NOT NULL COMMENT '被拒收的原始 Kafka value 字节的 SHA-256，仅保存摘要而不保存原始消息',
     reason VARCHAR(64) NOT NULL COMMENT '固定原因码，不包含原始消息、密钥或任意错误文本',
-    kafka_record_at DATETIME(3) NOT NULL COMMENT 'Kafka 消息时间戳对应的 UTC 时间，不替代请求开始时间',
-    ingested_at DATETIME(3) NOT NULL COMMENT 'Consumer 冻结批次的入库审计时间，UTC，不作为请求统计日期'
+    kafka_record_at DATETIME(3) NOT NULL COMMENT 'Kafka 消息时间戳对应的 北京时间 时间，不替代请求开始时间',
+    ingested_at DATETIME(3) NOT NULL COMMENT 'Consumer 冻结批次的入库审计时间，北京时间，不作为请求统计日期'
 )
 UNIQUE KEY(kafka_record_date, kafka_topic, kafka_partition, kafka_offset, payload_hash)
 COMMENT 'Kafka 消息拒收诊断表；仅保存来源坐标、摘要及固定原因，不保存原始消息'
@@ -131,7 +131,7 @@ PROPERTIES (
     "dynamic_partition.prefix" = "p",
     "dynamic_partition.buckets" = "8",
     "dynamic_partition.create_history_partition" = "false",
-    "dynamic_partition.time_zone" = "UTC"
+    "dynamic_partition.time_zone" = "Asia/Shanghai"
 );
 
 -- 事件内容冲突诊断视图：从原始事件跨全部在线日期分区按观察请求和事件 ID 聚合，
@@ -151,7 +151,7 @@ HAVING COUNT(*) > 1;
 -- 事件业务明细视图：直接读取原始事件，排除同一事件 ID 的内容冲突并保留请求时的归属和名称快照。
 -- 此处仅过滤事件级内容冲突；请求级时间、归属等冲突还需结合 requests.has_conflict 判断。
 CREATE VIEW IF NOT EXISTS metering.event_details (
-    request_date COMMENT 'UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
+    request_date COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
     observation_id COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
     event_id COMMENT '事件标识，观察 ID 加 :start 或 :usage；同 ID 不同内容属于冲突',
     payload_hash COMMENT '当前规范事件 JSON 的 SHA-256；与事件 ID 共同保留内容变体并实现幂等',
@@ -183,7 +183,7 @@ CREATE VIEW IF NOT EXISTS metering.event_details (
     customer_id COMMENT '与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID',
     provider_id COMMENT '服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方',
     identity_status COMMENT '客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定',
-    request_started_at_ms COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期',
+    request_started_at_ms COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期',
     response_streaming COMMENT '响应是否流式；未知为 NULL',
     first_output_elapsed_us COMMENT '首个有效生成内容相对请求头的微秒耗时；未知为 NULL',
     last_output_elapsed_us COMMENT '最后观测的有效生成内容相对请求头的微秒耗时；未知为 NULL',
@@ -244,7 +244,7 @@ WHERE c.event_id IS NULL;
 -- 请求诊断视图：跨全部在线日期合并同一观察的开始与结果事件，一个请求一行。
 -- 检查事件变体、开始时间、日期、身份及名称快照和持久冲突标记；冲突请求保留并以 has_conflict 标识。
 CREATE VIEW IF NOT EXISTS metering.requests (
-    request_date COMMENT 'UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
+    request_date COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
     observation_id COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
     logical_request_id COMMENT 'Wasm 按配置提取的客户端请求 ID；可空、可重复，不用于内部去重',
     user_id COMMENT '按有序候选头提取的用户 ID；客户端上报的统计维度，未知为 NULL',
@@ -252,7 +252,7 @@ CREATE VIEW IF NOT EXISTS metering.requests (
     request_headers COMMENT '白名单请求头的小写名称与字符串值；无有效项为空 Map',
     start_variants COMMENT '该观察的开始事件内容变体数；大于 1 表示冲突，不是调用次数',
     usage_variants COMMENT '该观察的结果事件内容变体数；0 表示未观察结果，大于 1 表示冲突',
-    request_started_at_ms COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期',
+    request_started_at_ms COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期',
     x_request_id COMMENT '网关可见的 X-Request-Id，仅辅助关联；可空、可重复，不用于授权或去重',
     customer_id COMMENT '与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID',
     service_id COMMENT '服务接口返回的服务 ID；未实现或失败为 NULL，不使用默认服务补值',
@@ -330,7 +330,7 @@ LEFT JOIN metering.event_details d ON a.observation_id = d.observation_id AND d.
 -- 有效用量明细视图：连接事件明细和请求诊断，筛选观察完整、终态有效、输入输出已知且无请求冲突的结果事件。
 -- 按当前质量规则判断统计资格，允许客户未知但用量有效的请求；原始未知值保持 NULL，统计资格不表示收费资格。
 CREATE VIEW IF NOT EXISTS metering.usage_effective (
-    request_date COMMENT 'UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
+    request_date COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
     observation_id COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
     event_id COMMENT '事件标识，观察 ID 加 :start 或 :usage；同 ID 不同内容属于冲突',
     payload_hash COMMENT '当前规范事件 JSON 的 SHA-256；与事件 ID 共同保留内容变体并实现幂等',
@@ -362,7 +362,7 @@ CREATE VIEW IF NOT EXISTS metering.usage_effective (
     customer_id COMMENT '与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID',
     provider_id COMMENT '服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方',
     identity_status COMMENT '客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定',
-    request_started_at_ms COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 UTC 统计日期',
+    request_started_at_ms COMMENT '网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期',
     response_streaming COMMENT '响应是否流式；未知为 NULL',
     first_output_elapsed_us COMMENT '首个有效生成内容相对请求头的微秒耗时；未知为 NULL',
     last_output_elapsed_us COMMENT '最后观测的有效生成内容相对请求头的微秒耗时；未知为 NULL',

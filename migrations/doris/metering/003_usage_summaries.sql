@@ -2,12 +2,12 @@
 
 -- BUILD DEFERRED: usage-worker refreshes ended dates and then their month.
 
-SET time_zone = '+00:00';
+SET time_zone = 'Asia/Shanghai';
 
--- 日统计输入视图：按 UTC 请求日期和观察 ID 合并开始与结果事件，派生模型、用量来源及统计资格。
+-- 日统计输入视图：按 北京时间 请求日期和观察 ID 合并开始与结果事件，派生模型、用量来源及统计资格。
 -- 保留未知归属和冲突标识，供日物化视图排除冲突后按九个维度聚合；资格判断不修改原始事件。
 CREATE VIEW IF NOT EXISTS metering.request_statistics (
-    request_date COMMENT 'UTC 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
+    request_date COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
     observation_id COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
     logical_request_id COMMENT 'Wasm 按配置提取的客户端请求 ID；可空、可重复，不用于内部去重',
     user_id COMMENT '按有序候选头提取的用户 ID；客户端上报的统计维度，未知为 NULL',
@@ -99,7 +99,7 @@ LEFT JOIN metering.request_conflict_ids c ON a.observation_id = c.observation_id
 -- 同一 ID 的名称固定，三个名称字段按 MAX 带出，不加入分组；全未知名称保持 NULL。
 -- 由 usage-worker 仅刷新已结束日期；公共统计保留未知归属，客户及 API Key 报表需过滤对应未知 ID。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
-    stat_date COMMENT '日统计或重算通知对应的 UTC 请求日期',
+    stat_date COMMENT '日统计或重算通知对应的 北京时间 请求日期',
     cluster_name COMMENT 'Observer 配置固定的集群名称，业务请求不能覆盖',
     deployment_environment COMMENT 'Observer 固定部署环境：prd、stg 或 dev',
     user_id COMMENT '客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户',
@@ -174,7 +174,7 @@ GROUP BY request_date, cluster_name, deployment_environment, user_id, customer_i
 -- 三个名称字段继续按 MAX 带出，与日统计使用相同口径，不加入分组。
 -- 由 usage-worker 在相关日统计成功后刷新，当前月累计到昨日；全未知用量保持 NULL，已知零保持 0。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
-    stat_month COMMENT '统计月对应的 UTC 自然月首日',
+    stat_month COMMENT '统计月对应的 北京时间 自然月首日',
     cluster_name COMMENT 'Observer 配置固定的集群名称，业务请求不能覆盖',
     deployment_environment COMMENT 'Observer 固定部署环境：prd、stg 或 dev',
     user_id COMMENT '客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户',
@@ -246,11 +246,11 @@ GROUP BY DATE_TRUNC(stat_date, 'month'), cluster_name, deployment_environment, u
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_runs (
     period_type VARCHAR(8) NOT NULL COMMENT '统计期类型 DAY 或 MONTH',
-    period_start DATE NOT NULL COMMENT 'UTC 统计期起点',
+    period_start DATE NOT NULL COMMENT '北京时间 统计期起点',
     refresh_id VARCHAR(36) NOT NULL COMMENT '本次刷新 UUID',
     status VARCHAR(16) NOT NULL COMMENT 'PENDING、RUNNING、SUCCEEDED、FAILED 或 UNCERTAIN',
     record_json STRING NOT NULL COMMENT '任务输入摘要、分区、Doris 任务 ID 及恢复信息，不含正文或密钥',
-    updated_at DATETIME(3) NOT NULL COMMENT 'UTC 最近状态变更时间'
+    updated_at DATETIME(3) NOT NULL COMMENT '北京时间 最近状态变更时间'
 )
 UNIQUE KEY(period_type, period_start, refresh_id)
 COMMENT '物化视图刷新任务审计与恢复'
@@ -258,7 +258,7 @@ DISTRIBUTED BY HASH(period_type) BUCKETS 4
 PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_inputs (
-    stat_date DATE NOT NULL COMMENT 'UTC 请求日期',
+    stat_date DATE NOT NULL COMMENT '北京时间 请求日期',
     refresh_id VARCHAR(36) NOT NULL COMMENT '捕获通知的日刷新 UUID',
     notification_id CHAR(64) NOT NULL COMMENT '精确捕获的不可变通知 ID'
 )
@@ -269,10 +269,10 @@ PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true"
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_state (
     period_type VARCHAR(8) NOT NULL COMMENT '统计期类型 DAY 或 MONTH',
-    period_start DATE NOT NULL COMMENT 'UTC 统计期起点',
+    period_start DATE NOT NULL COMMENT '北京时间 统计期起点',
     status VARCHAR(16) NOT NULL COMMENT 'PENDING、RUNNING、UNCERTAIN、FAILED、SUCCEEDED、GAP 或 EXPIRED',
     record_json STRING NOT NULL COMMENT '最新成功版本、覆盖、活动任务及月依赖的日版本集合',
-    updated_at DATETIME(3) NOT NULL COMMENT 'UTC 最近状态变更时间'
+    updated_at DATETIME(3) NOT NULL COMMENT '北京时间 最近状态变更时间'
 )
 UNIQUE KEY(period_type, period_start)
 COMMENT '日月物化视图覆盖与最近成功状态'

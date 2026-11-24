@@ -44,11 +44,11 @@ Observer 是唯一的请求 ID 生成方。网关 Wasm 只在请求头回调记�
 
 ID 与一个 gRPC 观察流绑定一次，Observer 在有效 Start ACK 中回传；后续 ACK、`request_started` 与 `usage_observed` 复用它。Kafka key 是该 `observation_id` 的 UTF-8 字节，`event_id` 分别追加 `:start` 和 `:usage`。Kafka 发送失败、End 缺失或消息重放都不重新生成 ID；客户端重新发起请求得到新观察流和新 UUID。
 
-UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事件字段，Consumer 从该字段计算 UTC `request_date`；不得从 UUID 推导日期。相同 UUID 的开始和结果事件应携带相同开始时间；不一致时按请求冲突处理。采集插件不再注入 `X-Metering-Request-Id` 响应头。`logical_request_id` 来自 Wasm 配置的客户端请求头，未命中为 `null`；`x_request_id` 保持网关可见值。下游按事件 ID 去重，不以 `x_request_id` 重新构造请求 ID。具体协议、跨日期冲突和查询方式见[采集开发方案](gateway-request-collection-implementation.md#22-请求标识及时间)。
+UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事件字段，Consumer 从该字段计算北京时间`request_date`；不得从 UUID 推导日期。相同 UUID 的开始和结果事件应携带相同开始时间；不一致时按请求冲突处理。采集插件不再注入 `X-Metering-Request-Id` 响应头。`logical_request_id` 来自 Wasm 配置的客户端请求头，未命中为 `null`；`x_request_id` 保持网关可见值。下游按事件 ID 去重，不以 `x_request_id` 重新构造请求 ID。具体协议、跨日期冲突和查询方式见[采集开发方案](gateway-request-collection-implementation.md#22-请求标识及时间)。
 
 ## 2. Kafka value 字段字典
 
-表中的“可空”指 JSON 值可以为 `null`；可空字段仍应出现在规范事件中。所有 `*_at_ms` 均为 Unix 毫秒，绝对时间按 UTC 理解。字符串 `"0"` 与数字 `0` 不等价，未知 token 用 `null` 表示。
+表中的“可空”指 JSON 值可以为 `null`；可空字段仍应出现在规范事件中。所有 `*_at_ms` 均为标准 Unix 毫秒，数值不作时区偏移；派生日期采用北京时间。字符串 `"0"` 与数字 `0` 不等价，未知 token 用 `null` 表示。
 
 ### 2.1 顶层字段
 
@@ -79,7 +79,7 @@ UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事�
 | `provider_name` | 字符串 / 是 | 请求发生时的供应商名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |
 | `customer_name` | 字符串 / 是 | 请求发生时的客户名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |
 | `identity_status` | 字符串 / 否 | 客户接口完整成功时 known，否则 invalid；不表示鉴权判定，invalid 不进入有效客户汇总。 |
-| `request_started_at_ms` | 整数 / 否 | 网关观察到请求头的开始时间，也是统计归属和 UTC `request_date` 的来源；与 UUIDv4 独立，同一请求的两种事件必须一致。 |
+| `request_started_at_ms` | 整数 / 否 | 网关观察到请求头的开始时间，也是统计归属和北京时间`request_date` 的来源；与 UUIDv4 独立，同一请求的两种事件必须一致。 |
 | `response_streaming` | 布尔值 / 是 | 响应类型：SSE 为 true、JSON 为 false，未知类型为 null；start 为 null。 |
 | `first_output_elapsed_us` | 整数 / 是 | 首有效生成内容距网关请求头的微秒耗时；start、非流式或未知为 null。 |
 | `last_output_elapsed_us` | 整数 / 是 | 最后观测的有效生成内容距网关请求头的微秒耗时；不表示响应已完整，未知为 null。 |

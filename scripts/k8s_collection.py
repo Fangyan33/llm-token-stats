@@ -114,7 +114,7 @@ def cluster_configs(topic, group, database="metering_development"):
     consumer['doris']['allowed_load_hosts'] = ['llm-token-stats-doris:8040']
     credentials = {
         'DORIS_DSN': ('root@tcp(llm-token-stats-doris:9030)/' + database + '?timeout=5s&readTimeout=30s'
-                      '&writeTimeout=10s&interpolateParams=true&time_zone=%27%2B00%3A00%27'),
+                      '&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'),
     }
     return observer, consumer, credentials
 
@@ -593,7 +593,9 @@ class Harness:
                 require(digest == self.sha, 'Observer 副本内 Wasm 摘要不一致')
         # 从有 sidecar 的 fixture 经 STRICT mTLS 下载，验证 Service 实际提供的内容。
         fixture = self.pods('llm-token-stats-collection-fixture')[0]['metadata']['name']
-        url = 'http://llm-token-stats-observer.' + self.namespace + '.svc.cluster.local:9093/wasm/gateway-observer-v1.wasm'
+        # Same-namespace probe: avoid wget's ndots/search lookups reaching an
+        # unavailable external DNS server. Envoy keeps its full Service URI.
+        url = 'http://llm-token-stats-observer:9093/wasm/gateway-observer-v1.wasm'
         # 二进制结果不经文本解码，避免改变校验内容。
         data = subprocess.run([*self.kube, '-n', self.namespace, 'exec', fixture, '-c', 'fixture', '--',
                                'wget', '-qO-', url], cwd=ROOT, check=True, capture_output=True, timeout=15).stdout

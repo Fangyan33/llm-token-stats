@@ -215,13 +215,15 @@ Kafka、Doris 使用基础设施镜像；Fixture 由本地 Compose 挂载编译�
 
 ## 开发环境一键启动与测试
 
-工具安装完成，且本地 kind 集群已安装 Kubernetes 1.22.17、Istio 1.13.5 后，执行：
+开发时执行完整单元与契约测试，再按改动选择相关 E2E。工具安装完成，且本地 kind 集群已安装 Kubernetes 1.22.17、Istio 1.13.5 后，例如：
 
 ```sh
-make test k8s-test
+make test
+python3 scripts/k8s_collection.py test --list-tests
+make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd'
 ```
 
-该命令完成代码检查、编译和 Wasm ABI 验证，将 Kafka、Doris、Fixture、Observer、Consumer、Envoy 及测试 Job 部署到隔离命名空间，执行真实链路及故障回归。E2E 统一使用 `make k8s-test`，已移除 `make local-test`。详细依赖和断言见[测试说明](docs/kubernetes-collection-test.md)。
+`make k8s-test` 完成编译和 Wasm ABI 验证，在隔离命名空间内执行所选真实链路及故障场景。`--test` 可重复指定 Go 顶层用例，运行其全部子用例；`--group deployment`、`--group ecds` 分别选择部署与扩容、ECDS 故障恢复专项，`--group integration` 选择全部 Go 集成用例，组和用例可组合。只选择 Go 用例时不运行部署、扩容和 ECDS 专项。不传筛选参数仍运行全量 E2E，日常开发无需每次全量执行。E2E 统一使用该入口，已移除 `make local-test`。详细依赖和断言见[测试说明](docs/kubernetes-collection-test.md)。
 
 以下 Compose 命令仅用于手工联调，E2E 不依赖这些服务。
 
@@ -274,7 +276,9 @@ docker compose -f deploy/local/compose.yaml logs --tail=100 observer consumer ga
 
 # 修改代码后重新构建；local-up 重算下载摘要并重启相关进程
 make build wasm local-up
-make k8s-test
+make test
+# 按当前改动选择相关 E2E，此处以普通 JSON / SSE 采集为例
+make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd'
 
 # 停止全部联调组件，保留数据
 python3 scripts/local_collection.py stop

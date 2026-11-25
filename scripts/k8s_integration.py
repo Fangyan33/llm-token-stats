@@ -8,6 +8,13 @@ import time
 IMAGES = ('apache/kafka:3.9.2', 'apache/doris:all-in-one-4.1.3', 'istio/proxyv2:1.14.6')
 
 
+def discover_tests(root):
+    names = set()
+    for path in (root / 'tests/integration').glob('*_test.go'):
+        names.update(re.findall(r'^func (Test\w+)\(t \*testing.T\)', path.read_text(), re.M))
+    return names
+
+
 def resource(kind, name, namespace, **fields):
     return {'apiVersion': 'v1', 'kind': kind,
             'metadata': {'name': name, 'namespace': namespace}, **fields}
@@ -148,7 +155,12 @@ def suite_resources(root, namespace, images, proxy_image=IMAGES[2]):
     return {'apiVersion': 'v1', 'kind': 'List', 'items': items}
 
 
-def job_resources(namespace, image, consumer_image, proxy_image=IMAGES[2]):
+def job_resources(namespace, image, consumer_image, proxy_image=IMAGES[2], test_names=None):
+    args = []
+    if test_names is not None:
+        if not test_names:
+            raise ValueError('Go 集成测试用例不能为空')
+        args = ['-test.run', '^(' + '|'.join(re.escape(name) for name in sorted(set(test_names))) + ')$']
     name = 'llm-token-stats-collection-integration'
     account = resource('ServiceAccount', name, namespace)
     role = resource('Role', name, namespace, rules=[
@@ -164,6 +176,7 @@ def job_resources(namespace, image, consumer_image, proxy_image=IMAGES[2]):
                     'template': {'metadata': {'annotations': {'sidecar.istio.io/inject': 'false'}},
                                  'spec': {'serviceAccountName': name, 'restartPolicy': 'Never',
                                           'containers': [{'name': 'tests', 'image': image, 'imagePullPolicy': 'IfNotPresent',
+                                                          'args': args,
                                                           'env': [{'name': 'METERING_TEST_NAMESPACE', 'value': namespace},
                                                                   {'name': 'METERING_TEST_IMAGE', 'value': image},
                                                                   {'name': 'METERING_CONSUMER_IMAGE', 'value': consumer_image},
@@ -174,7 +187,10 @@ def job_resources(namespace, image, consumer_image, proxy_image=IMAGES[2]):
     return {'apiVersion': 'v1', 'kind': 'List', 'items': [account, role, binding, job]}
 
 
-def run_suite(harness, root, migrations, render_sql):
+def run_suite(harness, root, migrations, render_sql, test_names=None):
+    expected = discover_tests(root) if test_names is None else set(test_names)
+    if not expected:
+        raise ValueError('Go 集成测试用例不能为空')
     # Separate database/topic from the mesh deployment assertions, but in the
     # same disposable namespace and the same Kubernetes Kafka/Doris instances.
     for name in migrations:
@@ -191,7 +207,8 @@ def run_suite(harness, root, migrations, render_sql):
         harness.kubectl('-n', harness.namespace, 'rollout', 'status', 'deployment/' + name, '--timeout=180s', timeout=195)
     harness.apply(gateway)
     harness.kubectl('-n', harness.namespace, 'wait', '--for=condition=Ready', 'pod/llm-token-stats-e2e-gateway', '--timeout=120s', timeout=135)
-    manifest = job_resources(harness.namespace, harness.images['integration'], harness.images['consumer'], harness.proxy_image)
+    manifest = job_resources(harness.namespace, harness.images['integration'], harness.images['consumer'],
+                             harness.proxy_image, expected)
     (harness.output / 'integration-job.json').write_text(json.dumps(manifest, indent=2))
     harness.apply(manifest)
     deadline = time.monotonic() + 1950
@@ -204,9 +221,6 @@ def run_suite(harness, root, migrations, render_sql):
             print(logs, flush=True)
             if not status.get('succeeded'):
                 raise RuntimeError('Kubernetes 集成测试失败，见 integration.log')
-            expected = set()
-            for path in (root / 'tests/integration').glob('*_test.go'):
-                expected.update(re.findall(r'^func (Test\w+)\(t \*testing.T\)', path.read_text(), re.M))
             passed = validate_test_log(logs, expected)
             return {'status': 'passed', 'job': 'llm-token-stats-collection-integration', 'log': 'integration.log',
                     'passed_tests': len(passed), 'test_names': sorted(passed)}
@@ -216,6 +230,7 @@ def run_suite(harness, root, migrations, render_sql):
 
 def validate_test_log(logs, expected):
     passed = set(re.findall(r'^--- PASS: (Test\w+) ', logs, re.M))
-    if not expected or passed != expected or re.search(r'--- (?:SKIP|FAIL):', logs):
-        raise RuntimeError('Kubernetes 集成测试未完整执行或包含跳过/失败场景')
+    started = set(re.findall(r'^=== RUN\s+(Test\w+)(?:/|\s|$)', logs, re.M))
+    if not expected or passed != expected or started - expected or re.search(r'--- (?:SKIP|FAIL):', logs):
+        raise RuntimeError('Kubernetes 集成测试与所选用例不一致，或包含跳过/失败场景')
     return passed

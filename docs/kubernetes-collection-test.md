@@ -1,6 +1,6 @@
 # Kubernetes 采集端到端测试
 
-统一入口为 `make k8s-test`，环境固定为 Kubernetes 1.22.17 + Istio 1.13.5 控制面，测试数据面默认 1.14.6，可通过 `--proxy-version 1.13.5` 回测当前集群版本。该入口依次执行原 K8S-WASM-001 部署验收和原本地 Go 集成测试；`make local-test` 已移除。测试全部使用合成流量，不代表生产 G0–G5 验收。
+统一入口为 `make k8s-test`，环境固定为 Kubernetes 1.22.17 + Istio 1.13.5 控制面，测试数据面默认 1.14.6，可通过 `--proxy-version 1.13.5` 回测当前集群版本。入口支持选择 Go 顶层用例、部署与扩容专项和 ECDS 故障专项；不传筛选参数时按原顺序运行全量。日常开发执行完整 `make test`，再执行与改动相关的 E2E，无需每次全量执行；`make local-test` 已移除。测试全部使用合成流量，不代表生产 G0–G5 验收。
 
 ## 环境与拓扑
 
@@ -25,14 +25,36 @@ Kafka、Doris 也在本次命名空间内启动，不连接宿主机端口，不
 ## 执行
 
 ```sh
-make test k8s-test
+make test
+# 只列出名称，不构建或连接集群
+python3 scripts/k8s_collection.py test --list-tests
+# 选择一个或多个 Go 顶层用例，运行其全部子用例
+make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd --test TestRequestInputTokensThroughGatewayToDoris'
+# 专项组可独立执行，也可与 --test 组合
+make k8s-test K8S_TEST_ARGS='--context kind-kind --group deployment'
+make k8s-test K8S_TEST_ARGS='--context kind-kind --group ecds'
+# 明确需要全量时不传筛选参数
+make k8s-test
 # 在当前 1.13.5 集群中回测相同版本的数据面：
 make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-ecds-1135 --proxy-version 1.13.5'
 # 使用另一个已安装相同版本 Istio 的 kind 集群：
 make k8s-test K8S_TEST_ARGS='--context kind-dev --kind-cluster dev --namespace metering-wasm-dev'
 ```
 
-脚本编译服务、Wasm 和 Go 测试二进制，构建 Observer、Consumer、fixture、integration 四个测试镜像，将这些镜像及 Kafka、Doris、Istio proxyv2 导入 kind，再启动测试环境。镜像版本取当前 HEAD 的 Git tag，无 tag 时取至少 12 位 commit 短 hash；相同提交的本地修改会重新构建并导入。
+`make k8s-test` 编译服务、Wasm 和 Go 测试二进制，并进行 Wasm ABI 及 SDK 缓冲区所有权检查；它不依赖 `make test`。脚本构建 Observer、Consumer、fixture 镜像，选中 Go 用例时额外准备 integration 镜像，将需要的镜像及 Kafka、Doris、Istio proxyv2 导入 kind，再启动环境。镜像版本取当前 HEAD 的 Git tag，无 tag 时取至少 12 位 commit 短 hash；相同提交的本地修改会重新构建并导入。
+
+筛选参数均通过 `K8S_TEST_ARGS` 传入：
+
+| 参数 | 覆盖范围 |
+| --- | --- |
+| `--test TestXxx` | 精确匹配一个 Go 顶层用例，可重复指定；执行其全部子用例，不支持正则或子用例路径 |
+| `--group integration` | 全部 Go 集成用例 |
+| `--group deployment` | Istio 部署、选择器与工作负载隔离、正常 JSON / SSE / unknown 采集、非白名单请求、Consumer 恢复及网关扩容 |
+| `--group ecds` | 现有 7 类 ECDS 故障、透传、原地恢复及关闭态验收 |
+
+多个选择取并集并去重，未知名称在连接集群前报错。只选 Go 用例时不创建外层 Istio 测试业务栈，也不执行部署、扩容或 ECDS 专项。ECDS 单组仅准备必要的 Istio 测试栈，使用一个网关副本；只有部署专项执行扩容。所有执行都保留基础设施检查和既有网关前后对照。涉及加载、传输或 fail-open 的改动必须选择对应故障场景，汇总逻辑改动另运行需要 Doris 的 `make summary-test`。
+
+列举用例时直接调用上述 Python 命令；通过 `make k8s-test` 传入 `--list-tests` 仍会先执行 Makefile 的构建依赖。
 
 `--proxy-version` 同时约束隔离 Istio 网关、集成网关和 Go 测试创建的所有临时 Envoy。测试器仅在其拥有的隔离 EnvoyFilter 中覆盖版本匹配，使 1.13.5 实际运行 ECDS；生产模板的版本限制保持原值。结果记录指定镜像，并检查实际 Pod 镜像、加载指标、SSE 改写及事件入库，避免把插件未加载时的业务 200 判为验收通过。
 
@@ -63,7 +85,9 @@ Istio 部署验收使用独立的 `llm-metering-k8s-<run-id>` topic / 消费组�
 
 ## 结果与检查
 
-结果在 `.tmp/k8s-collection/<context>/<namespace>/<run-id>/`，包含版本、镜像、实际清单、config_dump、请求、Doris 回执、消费位点、网关扩容结果、`integration.log` 和最终 `result.json`。只有部署验收与 Go Job 都通过才写整体 `status=passed`；Job 不自动重试，失败返回非零并保留诊断。
+结果在 `.tmp/k8s-collection/<context>/<namespace>/<run-id>/`，保留所选场景的版本、镜像、实际清单、config_dump、请求、Doris 回执、消费位点、网关扩容结果和 `integration.log`。`result.json` 在成功和失败时均记录 `scope`（`full` / `selected`）、`selected_groups`、`selected_tests`，并用 `groups` 记录各组状态；未选择的组为 `not_selected`。所选场景及公共检查全部通过才写整体 `status=passed`，定向通过不代表全量通过。
+
+Go Job 的 `integration.test_names` 和 `passed_tests` 记录实际通过的顶层用例。日志必须与所选顶层用例集合一致，任何缺失、额外执行、子用例跳过或失败均使验收失败。Job 不自动重试，失败返回非零并保留诊断。
 
 2026-11-02 在 `kind-kind` / `metering-wasm-verify` 完成全量验证：部署验收及 18 项顶层 Go 集成测试全部通过，含子测试共 61 个通过条目，无跳过；Kafka、Doris 均为零重启，原网关未变化。HTTP/1、HTTP/2 正文超时分别在约 461 ms、454 ms 恢复原始前缀转发。结果目录为 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/d98fef6deb49/`。
 
@@ -93,7 +117,7 @@ python3 scripts/cleanup_k8s_collection.py
 make k8s-clean K8S_TEST_ARGS='--context kind-dev --kind-cluster dev --namespace metering-wasm-dev'
 ```
 
-清理校验命名空间前缀、归属标签和本地状态，删除整个测试命名空间，包括 Kafka、Doris、Job、临时 Envoy 和全部测试数据。其他命名空间、既有 Compose 环境及本地诊断文件保留。脚本创建的端口转发在成功、失败或中断时关闭，手工 port-forward 由调用终端停止。
+清理只传相同的集群、命名空间参数，不传 `--test`、`--group` 或 `--list-tests`。清理校验命名空间前缀、归属标签和本地状态，删除整个测试命名空间，包括 Kafka、Doris、Job、临时 Envoy 和全部测试数据。其他命名空间、既有 Compose 环境及本地诊断文件保留。脚本创建的端口转发在成功、失败或中断时关闭，手工 port-forward 由调用终端停止。
 
 VM / Envoy 自身崩溃、节点故障、生产第三方归属服务、生产容量和长期稳定性不在本组本地合成测试的验收范围内。
 

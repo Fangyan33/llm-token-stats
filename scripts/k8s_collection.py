@@ -1,4 +1,4 @@
-"""Kubernetes 1.22.17 + Istio 1.13.5 完整部署与故障回归测试。"""
+"""Kubernetes 1.22.17 + Istio 1.13.5 全量或定向部署与故障回归测试。"""
 import argparse
 import contextlib
 import copy
@@ -23,6 +23,26 @@ ROOT = Path(__file__).resolve().parents[1]
 OWNER_KEY = 'app.kubernetes.io/part-of'
 OWNER = 'llm-token-stats-verification'
 RUN_KEY = 'llm-token-stats/test-run-id'
+TEST_GROUPS = ('deployment', 'ecds', 'integration')
+
+
+def select_tests(available, tests=(), groups=()):
+    tests, groups = set(tests or ()), set(groups or ())
+    unknown = tests - available
+    if unknown:
+        raise ValueError('未知 Go 顶层用例：' + ', '.join(sorted(unknown)) + '；使用 --list-tests 查看')
+    if groups - set(TEST_GROUPS):
+        raise ValueError('未知测试专项组：' + ', '.join(sorted(groups - set(TEST_GROUPS))))
+    full = not tests and not groups
+    selected_groups = set(TEST_GROUPS) if full else groups.copy()
+    selected_tests = available if full or 'integration' in groups else tests
+    if selected_tests:
+        selected_groups.add('integration')
+    if 'integration' in selected_groups and not selected_tests:
+        raise ValueError('没有发现 Go 集成测试用例')
+    return {'scope': 'full' if full else 'selected',
+            'selected_groups': [group for group in TEST_GROUPS if group in selected_groups],
+            'selected_tests': sorted(selected_tests)}
 
 
 def run(command, *, input=None, timeout=45, check=True, capture=True):
@@ -167,6 +187,10 @@ def offsets_caught_up(raw, topic, expected_events=6):
 class Harness:
     def __init__(self, args):
         self.args = args
+        self.selection = None
+        if getattr(args, 'action', 'test') == 'test':
+            self.selection = select_tests(k8s_integration.discover_tests(ROOT),
+                                          getattr(args, 'tests', ()), getattr(args, 'groups', ()))
         self.namespace = args.namespace
         self.proxy_version = getattr(args, 'proxy_version', '1.14.6')
         self.proxy_image = 'istio/proxyv2:' + self.proxy_version
@@ -229,7 +253,10 @@ class Harness:
                 '本用例固定验证 Istio 1.13.5')
         write_json(self.output / 'versions.json', {'nodes': nodes, 'istio': versions,
                                                   'test_proxy_image': self.proxy_image})
-        for name in ('observer', 'consumer', 'fixture', 'integration.test', 'gateway-observer-v1.wasm'):
+        names = ['observer', 'consumer', 'fixture', 'gateway-observer-v1.wasm']
+        if 'integration' in self.selection['selected_groups']:
+            names.append('integration.test')
+        for name in names:
             require((ROOT / 'dist' / name).is_file(), '请先执行 make build wasm k8s-test-build')
 
     def start_infrastructure(self):
@@ -256,10 +283,13 @@ class Harness:
 
     def build_images(self):
         self.image_tag = resolve_image_tag(ROOT)
+        components = ['observer', 'consumer', 'fixture']
+        if 'integration' in self.selection['selected_groups']:
+            components.append('integration')
+            k8s_integration.prepare_suite(ROOT, self.namespace)
         self.images = {name: 'llm-token-stats-' + name + ':' + self.image_tag
-                       for name in ('observer', 'consumer', 'fixture', 'integration')}
+                       for name in components}
         write_json(self.output / 'images.json', {'image_tag': self.image_tag, 'images': self.images})
-        k8s_integration.prepare_suite(ROOT, self.namespace)
         for name, image in self.images.items():
             print('构建测试镜像：' + image, flush=True)
             dockerfile = ROOT / ('deploy/k8s-test/' + (name + '.Dockerfile' if name in ('fixture', 'integration') else 'binary.Dockerfile'))
@@ -623,72 +653,114 @@ class Harness:
                 (self.output / (name + '.log')).write_text(self.kubectl(
                     '-n', self.namespace, 'logs', 'deployment/' + name, '--all-containers=true', '--tail=100'))
 
+    def prepare_mesh(self):
+        self.topic, self.group = isolated_names(self.run_id)
+        self.kafka('topics', '--create', '--topic', self.topic, '--partitions', '3', '--replication-factor', '1',
+                   '--config', 'retention.ms=86400000')
+        for name in MIGRATIONS:
+            self.sql((ROOT / 'migrations/doris/metering' / name).read_text())
+        manifest = self.manifest()
+        write_json(self.output / 'resources.json', manifest)
+        self.apply(manifest)
+        for name in ('llm-token-stats-observer', 'llm-token-stats-consumer', 'llm-token-stats-collection-fixture', 'llm-token-stats-wasm-gateway'):
+            print('等待 Kubernetes Deployment 就绪：' + name, flush=True)
+            self.kubectl('-n', self.namespace, 'rollout', 'status', 'deployment/' + name,
+                          '--timeout=180s', timeout=195)
+        resource = self.render_filter()
+        self.wait_wasm()
+        return resource
+
+    def check_deployment(self, resource):
+        with self.forwarding():
+            self.check_match(resource)
+            self.check_workload_isolation(resource)
+            results = self.requests()
+            ignored = self.ignored_requests()
+        consumer = self.check_consumer()
+        print('验证同一 EnvoyFilter 自动覆盖扩容后的网关副本', flush=True)
+        gateway_scaling = self.check_gateway_scale()
+        return {'consumer': consumer, 'requests': results, 'ignored_requests': ignored,
+                'gateway_scaling': gateway_scaling}
+
+    def run_group(self, summary, group, check):
+        summary['groups'][group] = 'running'
+        if group == 'integration':
+            summary['integration']['status'] = 'running'
+        write_json(self.output / 'result.json', summary)
+        try:
+            summary.update(check())
+        except BaseException:
+            summary['groups'][group] = 'failed'
+            if group == 'integration':
+                summary['integration']['status'] = 'failed'
+            raise
+        summary['groups'][group] = 'passed'
+        write_json(self.output / 'result.json', summary)
+
+    def run_selected_groups(self, summary):
+        groups = self.selection['selected_groups']
+        if 'deployment' in groups or 'ecds' in groups:
+            resource = self.prepare_mesh()
+            summary.update(kafka_topic=self.topic, doris_database=self.database)
+            if 'deployment' in groups:
+                self.run_group(summary, 'deployment', lambda: self.check_deployment(resource))
+            if 'ecds' in groups:
+                from k8s_ecds import checks
+                self.run_group(summary, 'ecds', lambda: {'ecds_faults': checks(self, resource)})
+            self.verify_pods(gateway_replicas=2 if 'deployment' in groups else 1)
+        if 'integration' in groups:
+            self.run_group(summary, 'integration', lambda: {'integration': k8s_integration.run_suite(
+                self, ROOT, MIGRATIONS, render_sql, self.selection['selected_tests'])})
+
     def test(self):
         self.run_id = uuid.uuid4().hex[:12]
         self.database = 'metering_k8s_' + self.run_id
         self.credential = 'synthetic-' + uuid.uuid4().hex
         self.output = self.base / self.run_id
         self.output.mkdir(parents=True)
-        print('本地 Kubernetes / Istio 部署用例；诊断目录：' + str(self.output), flush=True)
-        self.preflight()
-        self.build_images()
-        self.cleanup()
-        self.topic, self.group = isolated_names(self.run_id)
-        before = self.gateway_snapshot()
-        write_json(self.output / 'existing-gateway-before.json', before)
-        self.apply({'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {
-            'name': self.namespace, 'labels': {'istio-injection': 'enabled', OWNER_KEY: OWNER},
-            'annotations': {RUN_KEY: self.run_id}}})
-        write_json(self.state_file, {'context': self.args.context, 'namespace': self.namespace,
-                                     'run_id': self.run_id})
+        summary = {'status': 'running', 'context': self.args.context, 'namespace': self.namespace,
+                   'test_proxy_image': self.proxy_image, **self.selection,
+                   'groups': {group: 'pending' if group in self.selection['selected_groups'] else 'not_selected'
+                              for group in TEST_GROUPS},
+                   'integration': {'status': 'pending' if 'integration' in self.selection['selected_groups']
+                                   else 'not_selected'}}
+        write_json(self.output / 'result.json', summary)
+        print('本地 Kubernetes / Istio 测试；诊断目录：' + str(self.output), flush=True)
+        print('执行范围：' + json.dumps(self.selection, ensure_ascii=False), flush=True)
+        namespace_created = False
         try:
-            self.start_infrastructure()
-            self.kafka('topics', '--create', '--topic', self.topic, '--partitions', '3', '--replication-factor', '1',
-                       '--config', 'retention.ms=86400000')
-            for name in MIGRATIONS:
-                self.sql((ROOT / 'migrations/doris/metering' / name).read_text())
-            manifest = self.manifest()
-            write_json(self.output / 'resources.json', manifest)
-            self.apply(manifest)
-            for name in ('llm-token-stats-observer', 'llm-token-stats-consumer', 'llm-token-stats-collection-fixture', 'llm-token-stats-wasm-gateway'):
-                print('等待 Kubernetes Deployment 就绪：' + name, flush=True)
-                self.kubectl('-n', self.namespace, 'rollout', 'status', 'deployment/' + name,
-                              '--timeout=180s', timeout=195)
+            self.preflight()
+            self.build_images()
             self.sha = hashlib.sha256((ROOT / 'dist/gateway-observer-v1.wasm').read_bytes()).hexdigest()
-            resource = self.render_filter()
-            self.wait_wasm()
-            with self.forwarding():
-                self.check_match(resource)
-                self.check_workload_isolation(resource)
-                results = self.requests()
-                ignored = self.ignored_requests()
-            consumer = self.check_consumer()
-            print('验证同一 EnvoyFilter 自动覆盖扩容后的网关副本', flush=True)
-            gateway_scaling = self.check_gateway_scale()
-            from k8s_ecds import checks
-            ecds_faults = checks(self, resource)
-            self.verify_pods(gateway_replicas=2)
-            integration = k8s_integration.run_suite(self, ROOT, MIGRATIONS, render_sql)
+            summary.update(image_tag=self.image_tag, images=self.images, wasm_sha256=self.sha,
+                           cluster_name=self.args.kind_cluster, deployment_environment='stg',
+                           lookup_implementation='synthetic')
+            self.cleanup()
+            before = self.gateway_snapshot()
+            write_json(self.output / 'existing-gateway-before.json', before)
+            self.apply({'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {
+                'name': self.namespace, 'labels': {'istio-injection': 'enabled', OWNER_KEY: OWNER},
+                'annotations': {RUN_KEY: self.run_id}}})
+            namespace_created = True
+            write_json(self.state_file, {'context': self.args.context, 'namespace': self.namespace,
+                                         'run_id': self.run_id})
+            self.start_infrastructure()
+            self.run_selected_groups(summary)
             self.verify_infrastructure()
             after = self.gateway_snapshot()
             write_json(self.output / 'existing-gateway-after.json', after)
             require(before == after, '既有 istio-system 网关身份或重启次数发生变化')
-            summary = {'status': 'passed', 'context': self.args.context, 'namespace': self.namespace,
-                       'test_proxy_image': self.proxy_image,
-                       'image_tag': self.image_tag, 'images': self.images,
-                       'wasm_sha256': self.sha, 'kafka_topic': self.topic, 'doris_database': self.database,
-                       'cluster_name':self.args.kind_cluster,'deployment_environment':'stg',
-                       'lookup_implementation':'synthetic','consumer': consumer, 'integration': integration,
-                       'requests': results, 'ignored_requests': ignored, 'gateway_scaling': gateway_scaling,
-                       'existing_gateway_unchanged': True, 'ecds_faults': ecds_faults}
+            summary.update(status='passed', existing_gateway_unchanged=True)
             write_json(self.output / 'result.json', summary)
             print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-            print('PASS：Kubernetes 部署验收与 Go 集成故障回归全部通过', flush=True)
+            print('PASS：' + ('全量 E2E' if self.selection['scope'] == 'full' else '所选 E2E') + ' 全部通过', flush=True)
             print('测试资源已保留；清理：make k8s-clean', flush=True)
         except BaseException:
-            self.diagnostics()
-            write_json(self.output / 'result.json', {'status': 'failed', 'namespace': self.namespace})
-            print('FAIL：资源及诊断已保留，修复后可重跑或执行 make k8s-clean', file=sys.stderr)
+            if namespace_created:
+                self.diagnostics()
+            summary['status'] = 'failed'
+            write_json(self.output / 'result.json', summary)
+            print('FAIL：诊断已保留，修复后可重跑或执行 make k8s-clean', file=sys.stderr)
             raise
 
 
@@ -703,10 +775,28 @@ def main(argv=None, *, action=None):
     parser.add_argument('--namespace', type=namespace_name, default='metering-wasm-verify')
     parser.add_argument('--proxy-version', choices=['1.13.5', '1.14.6'], default='1.14.6',
                         help='仅指定隔离测试的数据平面版本，不修改控制面和既有网关')
+    parser.add_argument('--test', dest='tests', action='append', default=[], metavar='TestXxx',
+                        help='精确选择 Go 顶层用例，可重复指定；运行其全部子用例')
+    parser.add_argument('--group', dest='groups', action='append', default=[], choices=TEST_GROUPS,
+                        help='选择专项组，可重复指定；integration 表示全部 Go 集成用例')
+    parser.add_argument('--list-tests', action='store_true', help='仅列出 Go 顶层用例和专项组，不构建或连接集群')
     args = parser.parse_args(argv)
+    if args.action != 'test' and (args.tests or args.groups or args.list_tests):
+        parser.error('筛选和列举参数仅用于 test，清理只需指定相同的集群与命名空间')
+    if args.list_tests:
+        if args.tests or args.groups:
+            parser.error('--list-tests 不与 --test 或 --group 同用')
+        print('专项组：' + ', '.join(TEST_GROUPS))
+        print('Go 顶层用例：')
+        for name in sorted(k8s_integration.discover_tests(ROOT)):
+            print('  ' + name)
+        return 0
     if not re.fullmatch(r'[a-zA-Z0-9_-]+', args.kind_cluster) or args.context != 'kind-' + args.kind_cluster:
         parser.error('本用例只操作指定 kind 集群，--context 必须为 kind-<kind-cluster>')
-    harness = Harness(args)
+    try:
+        harness = Harness(args)
+    except ValueError as error:
+        parser.error(str(error))
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)

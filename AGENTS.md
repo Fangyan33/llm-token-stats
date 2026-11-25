@@ -18,7 +18,8 @@
 | `make wasm` | 构建 Wasm 并检查 ABI |
 | `make test` | 契约校验、Python 测试及主模块和插件的 Go 竞态测试 |
 | `make local-up` | 构建完成后启动 Envoy、Kafka、Doris 联调栈 |
-| `make k8s-test` | 在隔离 Kubernetes 命名空间执行部署验收和完整 E2E 故障回归 |
+| `make k8s-test` | 在隔离 Kubernetes 命名空间执行 E2E；通过 `K8S_TEST_ARGS` 筛选用例或专项组，不传筛选参数时执行全量 |
+| `make summary-test` | 独立验证 Doris 日／月汇总，需要可用的 Doris |
 | `make k8s-clean` | 清理测试命名空间及其中的 Kafka、Doris 和临时数据，保留本地诊断 |
 | `make generate` | 从 Protobuf 重新生成 Go 代码 |
 | `python3 scripts/local_collection.py stop` | 停止联调栈并保留数据 |
@@ -38,7 +39,11 @@ Go 使用 `gofmt` 和标准 Tab 缩进，包名保持小写。新 Python 文件�
 
 ## 测试要求
 
-Go 使用标准 `testing`，文件命名为 `*_test.go`、函数命名为 `TestXxx`；Python 使用 `unittest`。根目录 `go test ./...` 不覆盖独立插件模块，优先运行 `make test`。当前没有固定覆盖率门槛；行为变更应覆盖对应边界、故障或重放场景。协议变更同步更新 Schema、配置、迁移、合成样例及相关文档。网关链路变更另运行 `make wasm` 和 `make k8s-test`；本地通过不代表生产 G0–G5 验收完成。
+Go 使用标准 `testing`，文件命名为 `*_test.go`、函数命名为 `TestXxx`；Python 使用 `unittest`。根目录 `go test ./...` 不覆盖独立插件模块。后续开发执行完整 `make test`，并根据当前改动的影响选择相关 E2E，无需每次执行全量端到端测试。当前没有固定覆盖率门槛；行为变更应覆盖对应边界、故障或重放场景。协议变更同步更新 Schema、配置、迁移、合成样例及相关文档。
+
+使用 `python3 scripts/k8s_collection.py test --list-tests` 查看 Go 顶层用例和专项组；通过 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestXxx'` 运行指定用例，`--test` 可重复指定并运行其全部子用例。`--group deployment` 运行部署与扩容验收，`--group ecds` 运行 ECDS 故障与恢复，`--group integration` 运行全部 Go 集成用例；组和用例可组合。不传筛选参数时保留全量入口，仅在明确需要时使用。清理只传相同的集群与命名空间参数，不带筛选参数。
+
+网关链路变更保留 `make wasm` 的构建和 ABI 检查（`make k8s-test` 已包含）；涉及加载、传输或 fail-open 的改动必须选择对应故障场景。汇总逻辑改动另执行相关 `make summary-test`。验证报告应列出实际运行的组和用例，所选用例必须全部通过，禁止将定向通过称为全量通过；本地通过不代表生产 G0–G5 验收完成。
 
 ## 提交与 Pull Request
 

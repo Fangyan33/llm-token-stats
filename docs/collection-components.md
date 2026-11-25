@@ -12,14 +12,18 @@
 
 需要 Go 1.25.0、TinyGo 0.40.1、Python 3.10+、Docker、kind、kubectl、istioctl。插件使用独立模块及仓库内 SDK v0.24.0 扩展副本，依赖由 go.mod/go.sum 锁定。
 
-已安装 Kubernetes 1.22.17 / Istio 1.13.5 的 kind 环境执行 `make k8s-test`：Kafka、Doris、Observer、Consumer、fixture、测试网关及集成测试 Job 全部在隔离命名空间内运行。原有本地 E2E 的下载故障、正文透传 fail-open、批量/rebalance、写入确认丢失、请求 ID、归属和名称缓存场景均由该入口执行。前置条件和断言见[本地 Kubernetes 测试用例](kubernetes-collection-test.md)。
+日常开发执行完整 `make test`，再选择与改动相关的 E2E，无需每次运行全量。已安装 Kubernetes 1.22.17 / Istio 1.13.5 的 kind 环境执行 `make k8s-test`：所选场景需要的 Kafka、Doris、Observer、Consumer、fixture、测试网关及集成测试 Job 在隔离命名空间内运行。下载故障、正文透传 fail-open、批量/rebalance、写入确认丢失、请求 ID、归属和名称缓存场景均由该入口提供。前置条件和断言见[本地 Kubernetes 测试用例](kubernetes-collection-test.md)。
 
 ```sh
-make test k8s-test
+make test
+python3 scripts/k8s_collection.py test --list-tests
+make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd'
 make manifest
 # 删除隔离测试环境及临时数据，保留本地诊断：
 make k8s-clean
 ```
+
+`--test` 可重复指定 Go 顶层用例并运行其全部子用例。`--group deployment`、`--group ecds`、`--group integration` 分别运行部署与扩容、7 类 ECDS 故障恢复、全部 Go 集成用例；多个选择取并集。只选 Go 用例不运行另外两个专项，不传筛选参数时执行全量。`make k8s-test` 包含构建、Wasm ABI 和 SDK 缓冲区所有权检查，不依赖 `make test`；涉及加载、传输或 fail-open 的改动需选择相应故障场景，汇总逻辑改动另运行 `make summary-test`。
 
 Compose 的 `make local-up` 仅保留手工联调用途，原 `make local-test` 已移除。
 产物在 `dist/`：`observer`、`consumer`、`fixture`、`gateway-observer-v1.wasm` 和摘要清单。构建与发布工作流仅在推送 `v*` tag 时触发，普通分支推送与 PR 不触发，也不配置手动启动入口。CI 运行契约检查、Go 竞态测试、服务构建及固定 TinyGo 镜像构建/ABI 检查；E2E 需在准备好的本地 kind 集群另行执行 `make k8s-test`。

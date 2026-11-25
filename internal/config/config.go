@@ -141,10 +141,9 @@ type WasmDownload struct {
 	File   string `json:"file"`
 }
 type Doris struct {
-	FE           string   `json:"fe_url"`
-	AllowedHosts []string `json:"allowed_load_hosts"`
-	DSNEnv       string   `json:"dsn_env"`
-	Database     string   `json:"database"`
+	FE       string `json:"fe_url"`
+	DSNEnv   string `json:"dsn_env"`
+	Database string `json:"database"`
 }
 type Position struct {
 	Partition int32 `json:"partition"`
@@ -293,7 +292,6 @@ func (c *Config) ConsumerDefaults() error {
 	r.Number(int64(c.Consumer.FlushMS), 1, 600000, "config_consumer", "consumer.flush_interval_ms")
 	r.Check(DatabaseName(c.Doris.Database), "config_consumer", "doris.database", "invalid_identifier", "ASCII letter followed by up to 63 letters, digits or underscores")
 	validateStrings(r, c.Consumer.AcceptedConfigs, 1, 1024, "config_consumer", "consumer.accepted_config_versions")
-	r.Check(len(c.Doris.AllowedHosts) > 0, "config_consumer", "doris.allowed_load_hosts", "empty_list", "at least one allowed load host")
 	validateStrings(r, c.Consumer.Flags, 0, 128, "config_consumer", "consumer.response_flags_allowlist")
 	validateStrings(r, c.Consumer.Details, 0, 128, "config_consumer", "consumer.response_code_details_allowlist")
 	for j, ps := range [][]Position{c.Consumer.Initial, c.Consumer.Resume} {

@@ -383,7 +383,7 @@ class Harness:
         cfg = {'kafka': {'bootstrap_servers': [f"127.0.0.1:{p['kafka']}"], 'topic': self.topic},
                'consumer': {'health_listen': f"127.0.0.1:{p['consumer']}", 'group_id': self.topic,
                             'accepted_config_versions': ['collection-v1'], 'flush_interval_ms': 1000},
-               'doris': {'fe_url': f"http://127.0.0.1:{p['be']}", 'allowed_load_hosts': [f"127.0.0.1:{p['be']}"],
+               'doris': {'fe_url': f"http://127.0.0.1:{p['be']}",
                          'database': self.database, 'dsn_env': 'DORIS_DSN'}}
         write(self.output / 'consumer.json', cfg)
         env = {**os.environ, 'LOG_LEVEL': 'warn', 'DORIS_DSN': f"root@tcp(127.0.0.1:{p['doris']})/{self.database}?timeout=10s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27"}

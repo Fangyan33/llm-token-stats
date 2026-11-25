@@ -6,11 +6,12 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -89,12 +90,12 @@ func TestTransactionAbsenceDoesNotLogAnOutage(t *testing.T) {
 	}
 }
 
-func testStore(t *testing.T, target string, hosts []string, password string) *Store {
+func testStore(t *testing.T, target string, password string) *Store {
 	t.Helper()
 	t.Setenv("DORIS_USER", "obsolete-user")
 	t.Setenv("DORIS_PASSWORD", "obsolete-password")
 	t.Setenv("TEST_DORIS_DSN", "synthetic-user:"+password+"@tcp(127.0.0.1:9030)/metering")
-	s, err := New(config.Doris{Database: "metering", DSNEnv: "TEST_DORIS_DSN", FE: target, AllowedHosts: hosts})
+	s, err := New(config.Doris{Database: "metering", DSNEnv: "TEST_DORIS_DSN", FE: target})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,8 +106,6 @@ func testStore(t *testing.T, target string, hosts []string, password string) *St
 	t.Setenv("TEST_DORIS_DSN", "changed:changed@tcp(127.0.0.1:9030)/metering")
 	return s
 }
-
-func host(raw string) string { u, _ := url.Parse(raw); return u.Host }
 
 func TestLoadUsesDSNCredentials(t *testing.T) {
 	for _, password := range []string{"synthetic-password", "", "special:@/?#%+中文"} {
@@ -128,7 +127,7 @@ func TestLoadUsesDSNCredentials(t *testing.T) {
 				io.WriteString(w, `{"Status":"Fail"}`)
 			}))
 			defer server.Close()
-			s := testStore(t, server.URL, []string{host(server.URL)}, password)
+			s := testStore(t, server.URL, password)
 			if s.HTTP.Timeout != 60*time.Second {
 				t.Fatal("HTTP timeout must allow the 30-second load plus transport overhead")
 			}
@@ -142,72 +141,174 @@ func TestLoadUsesDSNCredentials(t *testing.T) {
 	}
 }
 
-func TestLoadRedirectCredentialsAndAllowlist(t *testing.T) {
-	for _, allowed := range []bool{true, false} {
-		t.Run(map[bool]string{true: "allowed", false: "denied"}[allowed], func(t *testing.T) {
-			var redirected atomic.Int32
-			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				redirected.Add(1)
+func TestLoadCrossOriginRedirectReplaysBatch(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			const password = "redirect-password"
+			body := strings.Repeat("{}\n", 4096)
+			var calls atomic.Int32
+			check := func(r *http.Request) {
+				calls.Add(1)
 				user, pass, ok := r.BasicAuth()
-				if !ok || user != "synthetic-user" || pass != "redirect-password" {
-					t.Error("redirect lost DSN credentials")
+				if !ok || user != "synthetic-user" || pass != password {
+					t.Error("request lost DSN credentials")
 				}
 				if r.Method != http.MethodPut {
 					t.Error("redirect changed method")
 				}
-				io.Copy(io.Discard, r.Body)
+				for key, want := range map[string]string{
+					"label": "redirect_test", "Expect": "100-continue", "format": "json",
+					"read_json_by_line": "true", "max_filter_ratio": "0",
+					"timezone": "Asia/Shanghai", "strict_mode": "true", "timeout": "30",
+				} {
+					if r.Header.Get(key) != want {
+						t.Errorf("request lost header %s", key)
+					}
+				}
+				got, err := io.ReadAll(r.Body)
+				if err != nil || string(got) != body {
+					t.Error("redirect lost batch body")
+				}
+			}
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				check(r)
 				io.WriteString(w, `{"Status":"Fail"}`)
 			}))
 			defer backend.Close()
-			// A different host forces net/http to strip the original Authorization.
-			destination := strings.Replace(backend.URL, "127.0.0.1", "localhost", 1)
+			middle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				check(r)
+				http.Redirect(w, r, backend.URL+r.URL.RequestURI(), status)
+			}))
+			defer middle.Close()
+			// Cross hostname boundaries on both hops so net/http strips Authorization.
+			destination := strings.Replace(middle.URL, "127.0.0.1", "localhost", 1)
 			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				user, pass, ok := r.BasicAuth()
-				if !ok || user != "synthetic-user" || pass != "redirect-password" {
-					t.Error("initial request lost DSN credentials")
-				}
-				io.Copy(io.Discard, r.Body)
-				http.Redirect(w, r, destination+r.URL.Path, http.StatusTemporaryRedirect)
+				check(r)
+				http.Redirect(w, r, destination+r.URL.RequestURI(), status)
 			}))
 			defer frontend.Close()
-			hosts := []string{host(frontend.URL)}
-			if allowed {
-				hosts = append(hosts, host(destination))
+			s := testStore(t, frontend.URL, password)
+			if err := s.Load(t.Context(), "consumer_partition_origins", "redirect_test", []byte(body), nil); err == nil || err.Error() != "doris_load" {
+				t.Fatalf("expected deliberate HTTP rejection, got %v", err)
 			}
-			s := testStore(t, frontend.URL, hosts, "redirect-password")
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			err := s.Load(ctx, "consumer_partition_origins", "test", []byte("{}\n"), nil)
-			if err == nil {
-				t.Fatal("deliberately unsuccessful load succeeded")
-			}
-			want := int32(0)
-			if allowed {
-				want = 1
-			}
-			if redirected.Load() != want {
-				t.Fatal("redirect allowlist was not respected")
+			if calls.Load() != 3 {
+				t.Fatal("expected requests to frontend, middle and backend")
 			}
 		})
 	}
 }
 
 func TestRedirectRejectsUnsafeTargets(t *testing.T) {
-	s := testStore(t, "https://fe.test:8030", []string{"fe.test:8030", "be.test:8040"}, "password")
-	initial, _ := http.NewRequest(http.MethodPut, "https://fe.test:8030/api/load", nil)
-	for _, target := range []string{"http://be.test:8040/api/load", "https://other.test:8040/api/load", "https://user:password@be.test:8040/api/load"} {
+	s := testStore(t, "https://fe.test:8030", "password")
+	initial, _ := http.NewRequest(http.MethodPut, "http://fe.test:8030/api/load", nil)
+	secure, _ := http.NewRequest(http.MethodPut, "https://be.test:8040/api/load", nil)
+	for _, target := range []string{
+		"http://be.test:8040/api/load", "ftp://be.test:8040/api/load",
+		"https://user:password@be.test:8040/api/load", "https:///api/load",
+	} {
 		r, _ := http.NewRequest(http.MethodPut, target, nil)
-		if err := s.HTTP.CheckRedirect(r, []*http.Request{initial}); err == nil {
+		// Also reject HTTP -> HTTPS -> HTTP downgrades.
+		if err := s.HTTP.CheckRedirect(r, []*http.Request{initial, secure}); err == nil {
 			t.Fatal("unsafe redirect accepted")
 		}
 	}
 	r, _ := http.NewRequest(http.MethodGet, "https://be.test:8040/api/load", nil)
-	if err := s.HTTP.CheckRedirect(r, []*http.Request{initial}); err == nil {
+	if err := s.HTTP.CheckRedirect(r, []*http.Request{secure}); err == nil {
 		t.Fatal("non-PUT redirect accepted")
 	}
 	r.Method = http.MethodPut
 	if err := s.HTTP.CheckRedirect(r, []*http.Request{initial, initial, initial, initial}); err == nil {
 		t.Fatal("redirect limit ignored")
+	}
+	if err := s.HTTP.CheckRedirect(r, []*http.Request{initial}); err != nil {
+		t.Fatal("HTTP to HTTPS upgrade rejected", err)
+	}
+	if err := s.HTTP.CheckRedirect(r, []*http.Request{secure}); err != nil {
+		t.Fatal("cross-origin HTTPS redirect rejected", err)
+	}
+}
+
+func TestRedirectRejectedBeforeSendingToTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		tls    bool
+	}{
+		{"embedded_credentials", http.StatusTemporaryRedirect, false},
+		{"unsupported_scheme", http.StatusTemporaryRedirect, false},
+		{"https_downgrade", http.StatusTemporaryRedirect, true},
+		{"method_301", http.StatusMovedPermanently, false},
+		{"method_302", http.StatusFound, false},
+		{"method_303", http.StatusSeeOther, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+			}))
+			defer backend.Close()
+			target := backend.URL + "/api/load"
+			if tc.name == "embedded_credentials" {
+				target = strings.Replace(target, "http://", "http://user:password@", 1)
+			}
+			if tc.name == "unsupported_scheme" {
+				target = strings.Replace(target, "http://", "ftp://", 1)
+			}
+			frontend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target, tc.status)
+			}))
+			if tc.tls {
+				frontend.StartTLS()
+			} else {
+				frontend.Start()
+			}
+			defer frontend.Close()
+			s := testStore(t, frontend.URL, "password")
+			s.HTTP.Transport = frontend.Client().Transport
+			r, _ := http.NewRequest(http.MethodPut, frontend.URL, strings.NewReader("{}\n"))
+			r.SetBasicAuth(s.username, s.password)
+			res, err := s.HTTP.Do(r)
+			if res != nil {
+				res.Body.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "doris_redirect") {
+				t.Fatalf("expected redirect rejection, got %v", err)
+			}
+			if calls.Load() != 0 {
+				t.Fatal("rejected target received a request")
+			}
+		})
+	}
+}
+
+func TestRedirectLimit(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		http.Redirect(w, r, "/hop/"+strconv.Itoa(int(n)), http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	s := testStore(t, server.URL, "password")
+	r, _ := http.NewRequest(http.MethodPut, server.URL, strings.NewReader("{}\n"))
+	res, err := s.HTTP.Do(r)
+	if res != nil {
+		res.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "doris_redirect") || calls.Load() != 4 {
+		t.Fatalf("expected initial request plus three redirects, calls=%d, error=%v", calls.Load(), err)
+	}
+}
+
+func TestNewRejectsInvalidLoadURL(t *testing.T) {
+	t.Setenv("TEST_DORIS_DSN", "synthetic-user:password@tcp(127.0.0.1:9030)/metering")
+	for _, target := range []string{
+		"", "relative/path", "ftp://fe.test:8030", "http:///api/load", "http://:8030",
+		"http://private-user:private-password@fe.test:8030", "http://fe.test:badport",
+	} {
+		_, err := New(config.Doris{Database: "metering", DSNEnv: "TEST_DORIS_DSN", FE: target})
+		if err == nil || err.Error() != "doris_target" || strings.Contains(fmt.Sprintf("%+v", err), "private-password") {
+			t.Fatalf("expected credential-free target validation error, got %v", err)
+		}
 	}
 }
 

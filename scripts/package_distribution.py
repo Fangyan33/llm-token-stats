@@ -146,8 +146,7 @@ def configurations(args):
     consumer = json.loads((ROOT / 'configs/consumer.production.example.json').read_text())
     consumer['kafka'] = copy.deepcopy(kafka)
     consumer['consumer']['group_id'] = args.group
-    consumer['doris'].update(database=args.database, fe_url=f'http://llm-token-stats-doris.{ns}.svc.cluster.local:8040',
-                             allowed_load_hosts=[f'llm-token-stats-doris.{ns}.svc.cluster.local:8040'])
+    consumer['doris'].update(database=args.database, fe_url=f'http://llm-token-stats-doris.{ns}.svc.cluster.local:8040')
     # all-in-one 的 FE 会重定向到容器回环地址，因此直接访问 BE 的 Stream Load 端口。
     credentials = {
         'DORIS_DSN': (f'root@tcp(llm-token-stats-doris.{ns}.svc.cluster.local:9030)/{args.database}'

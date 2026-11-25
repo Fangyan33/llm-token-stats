@@ -369,10 +369,10 @@ cp configs/gateway-observer.example.json "$DEPLOY_DIR/gateway-observer.json"
 | 配置 | 必须确认的内容 |
 | --- | --- |
 | Observer | Kafka Broker、CA 和认证环境变量名；`accepted_config_versions`、`accepted_adapter_ids`；固定 `cluster_name`、`deployment_environment`（prd/stg/dev）及两个查询 URI；资源预算；`wasm_download` 的镜像内路径与下载端口 |
-| Consumer | 同一 Kafka topic、稳定的 `group_id`、历史配置版本登记；Doris `fe_url`、`allowed_load_hosts`；攒批大小与时间 |
+| Consumer | 同一 Kafka topic、稳定的 `group_id`、历史配置版本登记；Doris Stream Load 入口 `fe_url`；攒批大小与时间 |
 | Wasm | `accepted_request_hosts`；规则 `route_name`（当前为 `*`，忽略路由名）、方法、精确路径、`adapter_id`、`config_version`、Observer cluster；保持默认关闭，通过渲染器显式启用 |
 
-`allowed_load_hosts` 必须包含实际 FE 和所有可能接收重定向的 BE 地址及端口，Consumer 也必须能访问这些地址。Consumer 只向登记的地址发送 Stream Load 凭据，并拒绝 HTTPS 降级。
+`fe_url` 指定首次 Stream Load 请求的入口，生产环境可填写固定 ELB 地址。Consumer 信任每一跳返回的 `Location`，允许通过 307/308 跨主机、跨端口跳转，并向目标发送 `DORIS_DSN` 中的用户名、密码和完整批次数据。所有目标都须能从 Consumer 所在网络访问。跳转最多三次，必须保留 PUT，仅接受带主机名且无内嵌凭据的 HTTP(S) 地址，每一跳均禁止 HTTPS 降级到 HTTP。升级配置时删除 `allowed_load_hosts`，严格配置解析会拒绝此旧字段。
 
 首次使用新 consumer group 时，系统会登记 Kafka earliest。接管缺少起点记录的旧组时，需要明确指定 `initial_offsets`；不要随意更换 group 或跳到 latest。
 

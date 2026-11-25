@@ -78,7 +78,7 @@ func TestConsumerMaintenanceDeduplication(t *testing.T) {
 	}
 	connection.DBName = databaseName
 	t.Setenv("MAINTENANCE_TEST_DSN", connection.FormatDSN())
-	s, err := doris.New(config.Doris{Database: databaseName, DSNEnv: "MAINTENANCE_TEST_DSN", FE: "http://llm-token-stats-doris:8040", AllowedHosts: []string{"llm-token-stats-doris:8040"}})
+	s, err := doris.New(config.Doris{Database: databaseName, DSNEnv: "MAINTENANCE_TEST_DSN", FE: "http://llm-token-stats-doris:8040"})
 	if err != nil {
 		t.Fatal(err)
 	}

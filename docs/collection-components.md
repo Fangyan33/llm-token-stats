@@ -161,7 +161,11 @@ python3 scripts/render_gateway_filter.py \
 
 Istio 的 `outbound|端口|子集|服务DNS` 是路由集群名，不能原样作为 Go gRPC 服务的 HTTP/2 `:authority`。插件保持 `cluster_name` 不变，自动将这类集群的 authority 设置为 `服务DNS:端口`；普通本地集群名保持原值，不改变集群 TLS/SNI。自定义 ext_authz 若同样使用 Istio 集群名，必须在其 `grpc_service.envoy_grpc.authority` 显式填写有效服务 DNS。
 
-Doris SQL 查询和 HTTP Stream Load（包括允许的重定向）统一使用 `dsn_env` 指向的 DSN 中的用户名和密码，凭据在初始化时读取；更新 Secret 后需重建 Pod。Doris 配置不再接受 `username_env`、`password_env`，独立的 `DORIS_USER`、`DORIS_PASSWORD` 不再生效。Stream Load 只向 `allowed_load_hosts` 发送凭据，拒绝未登记跳转及 HTTPS 降级到 HTTP。每个 label 的冻结内容摘要参与命名；超时或确认丢失后先查询原事务为 VISIBLE，再核对全部行键。`Label Already Exists` 不是成功判据。
+Doris SQL 查询和 HTTP Stream Load 统一使用 `dsn_env` 指向的 DSN 中的用户名和密码，凭据在初始化时读取，更新 Secret 后需重建 Pod。Doris 配置已移除 `allowed_load_hosts`、`username_env`、`password_env`，更新配置时需删除这些字段，独立的 `DORIS_USER`、`DORIS_PASSWORD` 不再生效。
+
+`fe_url` 指定首次 Stream Load 请求的入口，生产环境可填写固定 ELB 地址。Consumer 初始化时校验该入口是带主机名且无内嵌凭据的 HTTP(S) URL。Consumer 信任每一跳返回的 `Location`，307/308 可以跨主机、跨端口跳转，每个目标都会收到相同的 DSN 凭据、完整批次正文、label 和导入参数。最多跟随三次重定向，每次跳转必须保留 PUT，仅接受带主机名且无内嵌凭据的 HTTP(S) 地址，并逐跳禁止 HTTPS 降级到 HTTP。Consumer 所在网络须能访问所有目标，ELB 返回的内网 BE 地址同样需要可达。
+
+每个 label 的冻结内容摘要参与命名，超时或确认丢失后先查询原事务为 VISIBLE，再核对全部行键，通过后提交 Kafka offset。`Label Already Exists` 需要经过相同的可见性和行键核验。
 
 ## Observer Wasm 下载服务
 

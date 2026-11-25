@@ -110,7 +110,6 @@ def suite_resources(root, namespace, images, proxy_image=IMAGES[2]):
                 config['observer']['wasm_download']['file'] = '/usr/share/metering/wasm/gateway-observer-v1.wasm'
             else:
                 config['doris']['fe_url'] = 'http://llm-token-stats-doris:8040'
-                config['doris']['allowed_load_hosts'] = ['llm-token-stats-doris:8040']
                 # Dedicated batching tests set their own row/byte/time limits.
                 config['consumer']['flush_interval_ms'] = 1000
             args = ['--config', '/config/' + component + '.json']

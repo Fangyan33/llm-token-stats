@@ -31,7 +31,7 @@ func startDSNConsumer(t *testing.T, topic, group, connection string) (string, fu
 	c := config.Config{
 		Kafka:    config.Kafka{Brokers: []string{"llm-token-stats-kafka:9092"}, Topic: topic},
 		Consumer: config.Consumer{Health: ":9092", Group: group, FlushMS: 100, AcceptedConfigs: []string{"collection-v1"}},
-		Doris:    config.Doris{Database: "metering_development", DSNEnv: "DORIS_DSN", FE: "http://llm-token-stats-doris:8040", AllowedHosts: []string{"llm-token-stats-doris:8040"}},
+		Doris:    config.Doris{Database: "metering_development", DSNEnv: "DORIS_DSN", FE: "http://llm-token-stats-doris:8040"},
 	}
 	data, err := json.Marshal(c)
 	if err != nil {

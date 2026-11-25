@@ -131,7 +131,6 @@ def cluster_configs(topic, group, database="metering_development"):
     observer['observer'].update(cluster_name='kind', deployment_environment='stg')
     # all-in-one 直接访问 BE，避免 FE 重定向到容器内回环地址。
     consumer['doris']['fe_url'] = 'http://llm-token-stats-doris:8040'
-    consumer['doris']['allowed_load_hosts'] = ['llm-token-stats-doris:8040']
     credentials = {
         'DORIS_DSN': ('root@tcp(llm-token-stats-doris:9030)/' + database + '?timeout=10s&readTimeout=30s'
                       '&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'),

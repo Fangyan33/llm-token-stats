@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -250,8 +249,7 @@ func eventsUUID(s string) bool { return observationwire.UUID(s) }
 func localStore(t *testing.T, target string) *doris.Store {
 	t.Helper()
 	t.Setenv("METERING_TEST_DSN", dsn)
-	u, _ := url.Parse(target)
-	s, err := doris.New(config.Doris{FE: target, AllowedHosts: []string{u.Host}, DSNEnv: "METERING_TEST_DSN", Database: "metering_development"})
+	s, err := doris.New(config.Doris{FE: target, DSNEnv: "METERING_TEST_DSN", Database: "metering_development"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -110,6 +110,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(consumer['doris']['database'], 'offline_data')
         self.assertNotIn('username_env', consumer['doris'])
         self.assertNotIn('password_env', consumer['doris'])
+        self.assertNotIn('allowed_load_hosts', consumer['doris'])
         self.assertEqual(set(objects['llm-token-stats-consumer-credentials']['data']), {'DORIS_DSN'})
         self.assertEqual(consumer['doris']['fe_url'], 'http://llm-token-stats-doris.isolated.svc.cluster.local:8040')
         sql = objects['llm-token-stats-doris-migrations']['data']

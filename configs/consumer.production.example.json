@@ -22,10 +22,6 @@
   },
   "doris": {
     "fe_url": "http://doris-fe.doris.svc.cluster.local:8030",
-    "allowed_load_hosts": [
-      "doris-fe.doris.svc.cluster.local:8030",
-      "doris-be-0.doris-be.doris.svc.cluster.local:8040"
-    ],
     "database": "metering",
     "dsn_env": "DORIS_DSN"
   }

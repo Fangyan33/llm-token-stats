@@ -208,7 +208,8 @@ class KubernetesCollectionTests(unittest.TestCase):
                    for r in items if r['kind'] == 'ConfigMap' and r['metadata']['name'] == 'llm-token-stats-e2e-' + c]
         self.assertEqual(len(configs), 2)
         self.assertTrue(all(c['kafka']['bootstrap_servers'] == ['llm-token-stats-kafka:9092'] for c in configs))
-        self.assertEqual(configs[1]['doris']['allowed_load_hosts'], ['llm-token-stats-doris:8040'])
+        self.assertEqual(configs[1]['doris'], {'fe_url': 'http://llm-token-stats-doris:8040',
+                                             'database': 'metering_development', 'dsn_env': 'DORIS_DSN'})
         self.assertEqual(originals, [p.read_bytes() for p in local_paths])
 
     def test_successful_job_must_not_hide_missing_or_skipped_scenarios(self):

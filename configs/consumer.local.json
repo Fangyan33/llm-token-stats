@@ -14,10 +14,6 @@
   },
   "doris": {
     "fe_url": "http://doris:8040",
-    "allowed_load_hosts": [
-      "doris:8030",
-      "doris:8040"
-    ],
     "database": "metering_development",
     "dsn_env": "DORIS_DSN"
   }

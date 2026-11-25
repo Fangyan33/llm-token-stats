@@ -154,6 +154,26 @@ func TestConsumerBatchLimits(t *testing.T) {
 	}
 }
 
+func TestConsumerDorisLoadHostsRemoved(t *testing.T) {
+	for _, file := range []string{"../../configs/consumer.local.json", "../../deploy/local/consumer.json", "../../configs/consumer.production.example.json"} {
+		if _, err := ReadConsumer(file); err != nil {
+			t.Fatalf("configuration without load hosts %s: %v", file, err)
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = []byte(strings.Replace(string(data), `"dsn_env":`, `"allowed_load_hosts": ["doris:8040"], "dsn_env":`, 1))
+		path := filepath.Join(t.TempDir(), "consumer.json")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadConsumer(path); err == nil || err.Error() != "config_invalid" {
+			t.Fatalf("removed load hosts accepted for %s: %v", file, err)
+		}
+	}
+}
+
 func TestRejectRemovedDorisCredentials(t *testing.T) {
 	for _, field := range []string{"username_env", "password_env"} {
 		data, err := os.ReadFile("../../configs/consumer.local.json")

@@ -36,6 +36,10 @@ func New(c config.Doris) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	u, err := url.Parse(c.FE)
+	if err != nil || !validLoadTarget(u) {
+		return nil, configdiag.New("doris_target", "doris.fe_url", "invalid_target", "HTTP(S) URL with a hostname and without embedded credentials", nil)
+	}
 	db, err := sql.Open("mysql", parsed.FormatDSN())
 	if err != nil {
 		return nil, configdiag.Environment("doris_dsn", "doris.dsn_env", c.DSNEnv, "driver_initialization_failed", "supported MySQL connection options")
@@ -47,24 +51,17 @@ func New(c config.Doris) (*Store, error) {
 	// Freeze the same credentials for SQL and HTTP for this Store's lifetime.
 	s := &Store{DB: db, Cfg: c, username: parsed.User, password: parsed.Passwd}
 	s.HTTP = &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 3 || !s.allowed(r.URL) || r.Method != "PUT" || len(via) > 0 && via[0].URL.Scheme == "https" && r.URL.Scheme != "https" {
-			return logging.WithFields("doris_redirect", nil, "config_field", "doris.allowed_load_hosts", "reason", "redirect_policy_rejected", "expected", "allowed HTTP(S) PUT target without downgrade, at most 3 redirects")
+		if len(via) > 3 || !validLoadTarget(r.URL) || r.Method != http.MethodPut || len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && r.URL.Scheme != "https" {
+			return logging.WithFields("doris_redirect", nil, "config_field", "doris.fe_url", "reason", "redirect_policy_rejected", "expected", "HTTP(S) PUT target without embedded credentials or HTTPS downgrade, at most 3 redirects")
 		}
+		// Trust redirect targets, including other hosts, with the same DSN snapshot.
 		r.SetBasicAuth(s.username, s.password)
 		return nil
 	}}
 	return s, nil
 }
-func (s *Store) allowed(u *url.URL) bool {
-	if u.Scheme != "http" && u.Scheme != "https" || u.User != nil {
-		return false
-	}
-	for _, h := range s.Cfg.AllowedHosts {
-		if u.Host == h {
-			return true
-		}
-	}
-	return false
+func validLoadTarget(u *url.URL) bool {
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
 }
 func quote(v any) string {
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(fmt.Sprint(v), "\\", "\\\\"), "'", "''") + "'"
@@ -162,8 +159,8 @@ func (s *Store) Load(ctx context.Context, table, label string, body []byte, rows
 		return s.verify(ctx, table, rows)
 	}
 	u, err := url.Parse(strings.TrimRight(s.Cfg.FE, "/") + "/api/" + s.Cfg.Database + "/" + table + "/_stream_load")
-	if err != nil || !s.allowed(u) {
-		return configdiag.New("doris_target", "doris.fe_url", "invalid_or_disallowed_target", "HTTP(S) target included in doris.allowed_load_hosts", nil)
+	if err != nil || !validLoadTarget(u) {
+		return configdiag.New("doris_target", "doris.fe_url", "invalid_target", "HTTP(S) URL with a hostname and without embedded credentials", nil)
 	}
 	r, err := http.NewRequestWithContext(ctx, "PUT", u.String(), bytes.NewReader(body))
 	if err != nil {

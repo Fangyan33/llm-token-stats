@@ -13,24 +13,27 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/kversion"
-	"sort"
 	"sync"
 	"time"
 )
 
 type Worker struct {
-	Cfg      config.Config
-	Store    *doris.Store
-	Health   *health.State
-	Client   *kgo.Client
-	mu       sync.Mutex
-	owned    map[int32]bool
-	ready    map[int32]bool
-	pending  map[int32]*consumer.Batch
-	buffered map[int32]*recordBuffer
-	blocked  map[int32]bool
-	retryAt  map[int32]time.Time
-	auditOK  bool
+	Cfg           config.Config
+	Store         *doris.Store
+	Health        *health.State
+	Client        *kgo.Client
+	mu            sync.Mutex
+	owned         map[int32]bool
+	ready         map[int32]bool
+	pending       map[int32]*consumer.Batch
+	buffered      map[int32]*recordBuffer
+	blocked       map[int32]bool
+	retryAt       map[int32]time.Time
+	auditOK       bool
+	auditRetry    retrySchedule
+	setupRetry    map[int32]retrySchedule
+	setupPending  map[int32]*maintenanceLoad
+	repairPending *repairBatch // Accessed only by the main consumer loop.
 	// gate serializes partition lifecycle changes with bounded processing rounds.
 	gate     sync.RWMutex
 	epochs   map[int32]uint64
@@ -73,6 +76,8 @@ func (w *Worker) revoke(ps map[string][]int32) {
 		delete(w.buffered, p)
 		delete(w.blocked, p)
 		delete(w.retryAt, p)
+		delete(w.setupRetry, p)
+		delete(w.setupPending, p)
 		delete(w.epochs, p)
 		delete(w.queued, p)
 	}
@@ -165,11 +170,10 @@ func (w *Worker) setup(ctx context.Context, p int32) (int64, error) {
 		}
 		id := events.Tuple([]any{1, w.Cfg.Consumer.Group, w.Cfg.Kafka.Topic, p, origin})
 		r := map[string]any{"group_id": w.Cfg.Consumer.Group, "kafka_topic": w.Cfg.Kafka.Topic, "kafka_partition": p, "origin_id": id, "initial_offset": origin, "created_at": consumer.Stamp(time.Now())}
-		body := consumer.EncodeRows([]map[string]any{r})
 		if !w.owns(p) {
 			return 0, consumer.ErrPause
 		}
-		if err = w.Store.Load(ctx, "consumer_partition_origins", "origin_"+events.Hash(body), body, []map[string]any{r}); err != nil {
+		if err = w.saveSetupFact(ctx, p, "consumer_partition_origins", "origin_id", r); err != nil {
 			return 0, err
 		}
 		origins = []int64{origin}
@@ -182,11 +186,10 @@ func (w *Worker) setup(ctx context.Context, p int32) (int64, error) {
 	}
 	if next < earliest {
 		r := map[string]any{"group_id": w.Cfg.Consumer.Group, "kafka_topic": w.Cfg.Kafka.Topic, "kafka_partition": p, "gap_id": events.Tuple([]any{1, w.Cfg.Consumer.Group, w.Cfg.Kafka.Topic, p, next, earliest}), "first_offset": next, "next_offset": earliest, "reason": "retention_loss", "detected_at": consumer.Stamp(time.Now())}
-		body := consumer.EncodeRows([]map[string]any{r})
 		if !w.owns(p) {
 			return 0, consumer.ErrPause
 		}
-		if err = w.Store.Load(ctx, "consumer_partition_gaps", "gap_"+events.Hash(body), body, []map[string]any{r}); err != nil {
+		if err = w.saveSetupFact(ctx, p, "consumer_partition_gaps", "gap_id", r); err != nil {
 			return 0, err
 		}
 		resume := int64(-1)
@@ -204,6 +207,16 @@ func (w *Worker) setup(ctx context.Context, p int32) (int64, error) {
 }
 func (w *Worker) Run(ctx context.Context) error { return w.run(ctx) }
 func (w *Worker) audit(ctx context.Context) {
+	success := false
+	defer func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if success {
+			w.auditRetry = retrySchedule{}
+		} else {
+			w.auditRetry.failed(w.clockNow())
+		}
+	}()
 	w.mu.Lock()
 	w.auditOK = false
 	revision := w.revision
@@ -240,40 +253,12 @@ func (w *Worker) audit(ctx context.Context) {
 		w.Health.Count("audit_failure")
 		return
 	}
-	for i := 0; i < len(ids); i += 128 {
-		last := min(i+128, len(ids))
-		es, err := w.Store.Evidence(c, ids[i:last])
-		if err != nil {
-			w.Health.Count("audit_failure")
-			logging.Failure("consumer_audit_failed", "consumer_audit", err, "phase", "read_evidence")
-			return
-		}
-		marks := []map[string]any{}
-		notifications := []map[string]any{}
-		ds := map[string][]string{}
-		for _, id := range ids[i:last] {
-			marks = append(marks, map[string]any{"observation_id": id, "detected_at": consumer.Stamp(time.Now())})
-		}
-		for _, e := range es {
-			ds[e.Date] = append(ds[e.Date], events.Tuple([]any{e.ID, e.Hash}))
-		}
-		for d, hs := range ds {
-			sort.Strings(hs)
-			hash := events.Tuple(hs)
-			notifications = append(notifications, map[string]any{"stat_date": d, "notification_id": events.Tuple([]any{1, d, "REPAIR", hash}), "reason": "REPAIR", "source_id": "conflict_audit_v1", "evidence_hash": hash, "created_at": consumer.Stamp(time.Now())})
-		}
-		for _, x := range []struct {
-			t string
-			r []map[string]any
-		}{{"request_conflict_ids", marks}, {"summary_dirty_notifications", notifications}} {
-			b := consumer.EncodeRows(x.r)
-			if err = w.Store.Load(c, x.t, "audit_"+events.Hash(b), b, x.r); err != nil {
-				w.Health.Count("audit_failure")
-				logging.Failure("consumer_audit_failed", "consumer_audit", err, "phase", "save_audit", "table", x.t)
-				return
-			}
-		}
+	if err := w.repairConflicts(c, ids, w.Store); err != nil {
+		w.Health.Count("audit_failure")
+		logging.Failure("consumer_audit_failed", "consumer_audit", err, "phase", "repair_conflicts")
+		return
 	}
+	success = true
 	w.Health.Count("audit_success")
 	logging.Recovered("consumer_audit", "consumer_audit_recovered")
 	logging.Debug("consumer_audit_completed", "conflict_count", len(ids))

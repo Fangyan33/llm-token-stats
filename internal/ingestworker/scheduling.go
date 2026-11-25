@@ -123,7 +123,7 @@ func (w *Worker) initialize(ctx context.Context) {
 	w.mu.Lock()
 	parts := map[int32]uint64{}
 	for p := range w.owned {
-		if !w.ready[p] {
+		if !w.ready[p] && w.setupRetry[p].due(w.clockNow()) {
 			parts[p] = w.epochs[p]
 		}
 	}
@@ -144,6 +144,12 @@ func (w *Worker) initialize(ctx context.Context) {
 			logging.Failure("partition_setup_failed", "partition_setup/"+fmt.Sprint(p), err, "topic", w.Cfg.Kafka.Topic, "partition", p)
 			w.mu.Lock()
 			w.blocked[p] = true
+			if w.setupRetry == nil {
+				w.setupRetry = map[int32]retrySchedule{}
+			}
+			retry := w.setupRetry[p]
+			retry.failed(w.clockNow())
+			w.setupRetry[p] = retry
 			w.mu.Unlock()
 			w.Client.PauseFetchPartitions(map[string][]int32{w.Cfg.Kafka.Topic: {p}})
 			w.Health.Count("partition_paused")
@@ -152,6 +158,10 @@ func (w *Worker) initialize(ctx context.Context) {
 			w.mu.Lock()
 			w.ready[p] = true
 			delete(w.blocked, p)
+			delete(w.setupRetry, p)
+			// A previous response may have been lost although the origin is now
+			// visible. setup then skips the load, so release its frozen state here.
+			delete(w.setupPending, p)
 			w.mu.Unlock()
 			w.Client.ResumeFetchPartitions(map[string][]int32{w.Cfg.Kafka.Topic: {p}})
 			logging.Recovered("partition_setup/"+fmt.Sprint(p), "partition_setup_recovered", "partition", p, "next_offset", next)
@@ -237,6 +247,9 @@ func (w *Worker) run(ctx context.Context) error {
 			needAudit = true
 		default:
 		}
+		w.mu.Lock()
+		needAudit = needAudit && w.auditRetry.due(w.clockNow())
+		w.mu.Unlock()
 		if needAudit {
 			w.audit(ctx)
 		}

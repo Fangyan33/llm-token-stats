@@ -13,6 +13,7 @@ import (
 
 	"github.com/Fangyan33/llm-token-stats/internal/config"
 	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
+	"github.com/go-sql-driver/mysql"
 )
 
 var identifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,62}$`)
@@ -23,18 +24,23 @@ type Store struct {
 	Database string
 }
 
-func Open(c config.Doris) (*Store, error) {
-	if !config.DatabaseName(c.Database) {
-		return nil, configdiag.New("invalid_database", "doris.database", "invalid_identifier", "valid database identifier", nil)
-	}
-	d, err := c.ParseDSN("summary_dsn")
+func connectionConfig(c config.Doris) (*mysql.Config, error) {
+	d, err := c.ParseDSN("summary_dsn", "timeout=5s", "readTimeout=30s", "writeTimeout=30s")
 	if err != nil {
 		return nil, err
 	}
 	d.InterpolateParams = true
-	d.ReadTimeout = 30 * time.Second
-	d.WriteTimeout = 30 * time.Second
-	d.Timeout = 5 * time.Second
+	return d, nil
+}
+
+func Open(c config.Doris) (*Store, error) {
+	if !config.DatabaseName(c.Database) {
+		return nil, configdiag.New("invalid_database", "doris.database", "invalid_identifier", "valid database identifier", nil)
+	}
+	d, err := connectionConfig(c)
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("mysql", d.FormatDSN())
 	if err != nil {
 		return nil, configdiag.Environment("summary_connect", "doris.dsn_env", c.DSNEnv, "driver_initialization_failed", "supported MySQL connection options")

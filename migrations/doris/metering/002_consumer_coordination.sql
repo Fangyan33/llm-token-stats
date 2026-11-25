@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS metering.summary_dirty_notifications (
 UNIQUE KEY(stat_date, notification_id)
 COMMENT '日期重算通知表；持久记录新增事件、冲突或修复影响的日期'
 DISTRIBUTED BY HASH(stat_date, notification_id) BUCKETS 4
-PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.consumer_batch_receipts (
     kafka_topic VARCHAR(249) NOT NULL COMMENT '事件或处理证据所属的 Kafka topic 名称',
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS metering.consumer_batch_receipts (
 UNIQUE KEY(kafka_topic, kafka_partition, first_offset, last_offset, batch_id)
 COMMENT '消费批次处理凭据表；证明入库、冲突维护和通知登记已确认可见'
 DISTRIBUTED BY HASH(kafka_topic, kafka_partition) BUCKETS 4
-PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.consumer_partition_origins (
  group_id VARCHAR(128) NOT NULL COMMENT 'Kafka Consumer 消费组标识，用于隔离各组的可信起点及缺口事实',
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS metering.consumer_partition_origins (
 ) UNIQUE KEY(group_id,kafka_topic,kafka_partition,origin_id)
 COMMENT '消费分区可信起点表；作为连续消费水位和恢复核验的基准'
 DISTRIBUTED BY HASH(kafka_topic,kafka_partition) BUCKETS 4
-PROPERTIES ("replication_num"="1","enable_unique_key_merge_on_write"="true");
+PROPERTIES ("enable_unique_key_merge_on_write"="true");
 
 CREATE TABLE IF NOT EXISTS metering.consumer_partition_gaps (
  group_id VARCHAR(128) NOT NULL COMMENT 'Kafka Consumer 消费组标识，用于隔离各组的可信起点及缺口事实',
@@ -59,4 +59,4 @@ CREATE TABLE IF NOT EXISTS metering.consumer_partition_gaps (
 ) UNIQUE KEY(group_id,kafka_topic,kafka_partition,gap_id)
 COMMENT '消费分区缺口事实表；持久记录无法证明完整覆盖的 offset 区间'
 DISTRIBUTED BY HASH(kafka_topic,kafka_partition) BUCKETS 4
-PROPERTIES ("replication_num"="1","enable_unique_key_merge_on_write"="true");
+PROPERTIES ("enable_unique_key_merge_on_write"="true");

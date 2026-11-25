@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
@@ -10,10 +11,16 @@ import (
 
 // ParseDSN snapshots credentials once. Driver messages may contain the DSN, so
 // expose only a fixed reason and the name of the environment variable.
-func (c Doris) ParseDSN(code string) (*mysql.Config, error) {
+// Default parameters precede the supplied parameters so explicit values,
+// including zero timeouts, take precedence using the driver's own parser.
+func (c Doris) ParseDSN(code string, defaultParams ...string) (*mysql.Config, error) {
 	raw := os.Getenv(c.DSNEnv)
 	if raw == "" {
 		return nil, configdiag.Environment(code, "doris.dsn_env", c.DSNEnv, "environment_variable_empty", "nonempty Doris DSN")
+	}
+	if slash := strings.LastIndex(raw, "/"); len(defaultParams) > 0 && slash >= 0 {
+		database, params, _ := strings.Cut(raw[slash+1:], "?")
+		raw = raw[:slash+1] + database + "?" + strings.Join(defaultParams, "&") + "&" + params
 	}
 	parsed, err := mysql.ParseDSN(raw)
 	if err != nil {

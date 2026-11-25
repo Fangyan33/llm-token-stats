@@ -43,6 +43,8 @@ class LocalCollectionTests(unittest.TestCase):
         metadata.assert_called_once_with('metering_development')
         statements = [call.kwargs['input'] for call in compose.call_args_list if call.kwargs.get('input')]
         self.assertEqual(len(statements), 3)
+        self.assertIn('CREATE DATABASE IF NOT EXISTS metering_development\n'
+                      'PROPERTIES ("replication_allocation" = "tag.location.default:1");', statements[0])
 
     def test_incompatible_database_is_rejected_before_ddl(self):
         readiness = result('BackendId\tAlive\n1\ttrue\n')

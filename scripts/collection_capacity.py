@@ -379,7 +379,7 @@ class Harness:
                        and float(r.split('\t')[14].split()[0]) > 0 for r in rows)
         wait(storage_ready, 180)
         for migration in MIGRATIONS:
-            self.sql(render_sql((ROOT / 'migrations/doris/metering' / migration).read_text(), self.database))
+            self.sql(render_sql((ROOT / 'migrations/doris/metering' / migration).read_text(), self.database, single_be=True))
         cfg = {'kafka': {'bootstrap_servers': [f"127.0.0.1:{p['kafka']}"], 'topic': self.topic},
                'consumer': {'health_listen': f"127.0.0.1:{p['consumer']}", 'group_id': self.topic,
                             'accepted_config_versions': ['collection-v1'], 'flush_interval_ms': 1000},

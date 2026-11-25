@@ -109,6 +109,8 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
 
 包内 `k8s/` 包含已渲染的完整 YAML：Namespace、持久化的单节点 Kafka / Doris、Observer / Consumer Deployment 与 Service、全部 ConfigMap / Secret、Kafka topic 初始化 Job，以及 Doris `001/002/003` 迁移和初始化 Job。
 
+包根目录 `migrations/` 另提供 `001_init.sql`、`002_consumer_coordination.sql`、`003_usage_summaries.sql` 三个独立 DDL 文件，按此顺序执行。库名按打包参数 `--database` 渲染，副本分配沿用目标库及集群策略，三个文件均纳入 `SHA256SUMS`。
+
 启用归属查询 API 时，`service_lookup.credential_env` 只填写环境变量名 `METERING_SERVICE_LOOKUP_TOKEN`，真实密钥放入 `llm-token-stats-observer-lookups` Secret 的同名键；不要将密钥直接填进 `credential_env`。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，URI 为空时无需提供凭据。修改 ConfigMap / Secret 后重启 Observer；包内 README 提供具体命令。
 
 Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认使用集群 StorageClass，可通过 `--storage-class` 和 `--kafka-storage`、`--doris-fe-storage`、`--doris-be-storage` 调整。分发配置使用明文 Kafka、Doris root 空密码和 `dev` 环境标识，适用于受控开发环境。生产环境的独立基础设施和认证配置见下文。
@@ -323,27 +325,13 @@ kafka-topics.sh --bootstrap-server "$KAFKA_BOOTSTRAP" \
 
 上述副本配置需要至少 3 个可用 Broker；24 分区是容量验收初值。同一采集部署周期不在线调整分区数。为 Observer 配置 topic 生产权限，为 Consumer 配置 topic 消费和 group 权限；现有 topic 的参数要另行核对，`--if-not-exists` 不会更新已有配置。
 
-Doris 新库按 `001 → 002 → 003` 的顺序执行迁移。仓库 SQL 使用开发环境的副本数 1，生产部署前需生成并审查生产用 SQL。以下示例将副本数改为 3，实际 BE 数量和存储资源必须满足要求：
+Doris 新库按 `001 → 002 → 003` 的顺序执行迁移。表和物化视图的副本分配采用目标库及集群策略，执行前核对实际 BE 数量、标签和存储资源。SQL 保留各表原有的固定分桶数，动态分区沿用表的分桶设置。
 
 ```sh
-export DEPLOY_DIR="$PWD/.private/deploy"
-install -d -m 700 "$DEPLOY_DIR/doris"
-python3 - <<'PY'
-import os
-import re
-from pathlib import Path
-
-target = Path(os.environ['DEPLOY_DIR']) / 'doris'
-for name in ('001_init.sql', '002_consumer_coordination.sql', '003_usage_summaries.sql'):
-    sql = (Path('migrations/doris/metering') / name).read_text()
-    sql = re.sub(r'("replication_num"\s*=\s*)"1"', r'\g<1>"3"', sql)
-    (target / name).write_text(sql)
-PY
-
 # 在能够连接 FE SQL 的管理环境执行；认证配置由 Secret 安全提供。
 for migration in 001_init.sql 002_consumer_coordination.sql 003_usage_summaries.sql; do
   mysql --defaults-extra-file=/run/secrets/doris/admin.cnf --default-character-set=utf8mb4 \
-    --init-command="SET time_zone = 'Asia/Shanghai'" < "$DEPLOY_DIR/doris/$migration" || exit 1
+    --init-command="SET time_zone = 'Asia/Shanghai'" < "migrations/doris/metering/$migration" || exit 1
 done
 mysql --defaults-extra-file=/run/secrets/doris/admin.cnf \
   -e 'SHOW BACKENDS; SHOW TABLES FROM metering; USE metering; SHOW DYNAMIC PARTITION TABLES;'
@@ -392,7 +380,7 @@ KAFKA_PASSWORD=替换为Consumer密码
 DORIS_DSN=用户名:密码@tcp(doris-fe.doris.svc.cluster.local:9030)/metering?timeout=10s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27
 ```
 
-Doris 的 SQL 查询与 HTTP Stream Load 统一使用 DSN 中的用户名和密码，不再读取 `DORIS_USER`、`DORIS_PASSWORD`。使用独立账号，授予采集表所需的查询与写入权限。DSN 必须包含连接和读写超时；服务固定将 SQL 会话及 Go Location 设为 Asia/Shanghai，覆盖 DSN 中其他时区设置，示例 DSN 也使用相同设置；密码遵循 MySQL 驱动的 DSN 语法，不额外进行 URL 编码，开发环境仍支持空密码。迁移需单独执行，服务不会代为运行。Kafka 如需客户端证书，在配置中增加 `cert_file`、`key_file`，并将对应文件加入下述 TLS Secret。
+Doris 的 SQL 查询与 HTTP Stream Load 统一使用 DSN 中的用户名和密码，不再读取 `DORIS_USER`、`DORIS_PASSWORD`。使用独立账号，授予采集表所需的查询与写入权限。生产 DSN 应显式包含连接和读写超时。usage-worker 逐项采用 DSN 中的 `timeout`、`readTimeout`、`writeTimeout`，缺省项分别使用 5 秒、30 秒、30 秒；显式 `0s` 按 MySQL 驱动语义关闭对应超时。服务固定将 SQL 会话及 Go Location 设为 Asia/Shanghai，覆盖 DSN 中其他时区设置，示例 DSN 也使用相同设置；密码遵循 MySQL 驱动的 DSN 语法，不额外进行 URL 编码，开发环境仍支持空密码。迁移需单独执行，服务不会代为运行。Kafka 如需客户端证书，在配置中增加 `cert_file`、`key_file`，并将对应文件加入下述 TLS Secret。
 
 升级时从 Doris JSON 对象删除 `username_env`、`password_env`，否则严格配置校验会拒绝启动；Kafka 的同名字段继续保留。配套更新 ConfigMap、Secret 和 Consumer 镜像，并重建 Pod 加载 DSN；凭据在进程初始化时读取，运行期间不热更新。回滚时配套恢复旧镜像与旧配置。
 

@@ -213,7 +213,7 @@ class Harness:
                             '--bootstrap-server', 'llm-token-stats-kafka:9092', *args)
 
     def sql(self, sql):
-        sql = render_sql(sql, getattr(self, 'database', 'metering_development'))
+        sql = render_sql(sql, getattr(self, 'database', 'metering_development'), single_be=True)
         return self.kubectl('-n', self.namespace, 'exec', 'deployment/llm-token-stats-doris', '--',
                             'mysql', '--default-character-set=utf8mb4', '-uroot', '-h127.0.0.1',
                             '-P9030', '-N', '-e', sql)

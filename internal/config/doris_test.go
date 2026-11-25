@@ -22,6 +22,9 @@ func TestDorisBusinessTimeZoneOverridesServerAndDSNDefaults(t *testing.T) {
 			if c.User != "synthetic" || c.Passwd != "secret" {
 				t.Fatal("time zone normalization changed credentials")
 			}
+			if c.Timeout != 0 || c.ReadTimeout != 0 || c.WriteTimeout != 0 {
+				t.Fatal("DSN parsing without defaults added connection timeouts")
+			}
 		})
 	}
 }

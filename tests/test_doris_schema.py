@@ -72,6 +72,24 @@ class DorisSchemaTests(unittest.TestCase):
                 created.add(relation['name'])
         self.assertEqual(created, set(self.relations))
 
+    def test_replica_policy_is_inherited_and_fixed_buckets_are_preserved(self):
+        expected = {'events_raw': 16, 'request_conflict_ids': 16, 'ingest_rejections': 8,
+                    'summary_dirty_notifications': 4, 'consumer_batch_receipts': 4,
+                    'consumer_partition_origins': 4, 'consumer_partition_gaps': 4,
+                    'usage_daily_mv': 8, 'usage_monthly_mv': 8,
+                    'summary_mv_refresh_runs': 4, 'summary_mv_refresh_inputs': 4,
+                    'summary_mv_refresh_state': 4}
+        actual = {}
+        for name in schema.INITIALIZATIONS:
+            for statement in schema.statements((schema.DDL / name).read_text()):
+                self.assertNotRegex(statement, r'"(?:replication_num|replication_allocation|dynamic_partition\.buckets)"\s*=')
+                if statement.startswith(('CREATE TABLE ', 'CREATE MATERIALIZED VIEW ')):
+                    relation = schema.parse_relation(statement, name)
+                    bucket = re.search(r'DISTRIBUTED BY HASH\([^)]+\) BUCKETS (\d+)', statement)
+                    self.assertIsNotNone(bucket, relation['name'])
+                    actual[relation['name']] = int(bucket.group(1))
+        self.assertEqual(actual, expected)
+
     def test_document_inventory_meanings_and_table_types_match_ddl(self):
         document, live = self.document_metadata()
         schema.validate_live(self.relations, live)

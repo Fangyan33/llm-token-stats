@@ -76,18 +76,20 @@ func TestDorisNestedSummaries(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer admin.Close()
-	if _, e = admin.ExecContext(ctx, "CREATE DATABASE "+name); e != nil {
+	if _, e = admin.ExecContext(ctx, "CREATE DATABASE "+name+` PROPERTIES ("replication_allocation"="tag.location.default:1")`); e != nil {
 		t.Fatal(e)
 	}
 	defer admin.ExecContext(context.Background(), "DROP DATABASE "+name)
-	for _, f := range []string{"001_init.sql", "002_consumer_coordination.sql", "003_usage_summaries.sql"} {
-		b, e := os.ReadFile(filepath.Join("../../migrations/doris/metering", f))
-		if e != nil {
-			t.Fatal(e)
-		}
-		for _, q := range statements(strings.ReplaceAll(string(b), "metering", name)) {
-			if _, e = admin.ExecContext(ctx, q); e != nil {
-				t.Fatalf("%s: %s: %v", f, q[:min(160, len(q))], e)
+	for pass := 0; pass < 2; pass++ {
+		for _, f := range []string{"001_init.sql", "002_consumer_coordination.sql", "003_usage_summaries.sql"} {
+			b, e := os.ReadFile(filepath.Join("../../migrations/doris/metering", f))
+			if e != nil {
+				t.Fatal(e)
+			}
+			for _, q := range statements(strings.ReplaceAll(string(b), "metering", name)) {
+				if _, e = admin.ExecContext(ctx, q); e != nil {
+					t.Fatalf("pass %d %s: %s: %v", pass+1, f, q[:min(160, len(q))], e)
+				}
 			}
 		}
 	}
@@ -96,6 +98,39 @@ func TestDorisNestedSummaries(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer store.DB.Close()
+	for _, relation := range []struct{ name, kind string }{
+		{"events_raw", "TABLE"}, {"request_conflict_ids", "TABLE"}, {"ingest_rejections", "TABLE"},
+		{"summary_dirty_notifications", "TABLE"}, {"consumer_batch_receipts", "TABLE"},
+		{"consumer_partition_origins", "TABLE"}, {"consumer_partition_gaps", "TABLE"},
+		{"summary_mv_refresh_runs", "TABLE"}, {"summary_mv_refresh_inputs", "TABLE"}, {"summary_mv_refresh_state", "TABLE"},
+		{"usage_daily_mv", "MATERIALIZED VIEW"}, {"usage_monthly_mv", "MATERIALIZED VIEW"},
+	} {
+		rows, err := store.rows(ctx, "SHOW CREATE "+relation.kind+" "+store.table(relation.name))
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("%s definition: %v", relation.name, err)
+		}
+		var ddl string
+		for key, value := range rows[0] {
+			if strings.Contains(strings.ToLower(key), "create") {
+				ddl = strings.Join(strings.Fields(value), "")
+			}
+		}
+		if !strings.Contains(ddl, `"replication_allocation"="tag.location.default:1"`) {
+			t.Fatalf("%s did not inherit the database replica allocation", relation.name)
+		}
+	}
+	for table, buckets := range map[string]string{"events_raw": "16", "ingest_rejections": "8"} {
+		partitions, err := store.rows(ctx, "SHOW PARTITIONS FROM "+store.table(table))
+		if err != nil || len(partitions) == 0 {
+			t.Fatalf("%s dynamic partitions: %v", table, err)
+		}
+		for _, partition := range partitions {
+			if partition["Buckets"] != buckets || partition["ReplicationNum"] != "1" {
+				t.Fatalf("%s.%s buckets/replicas = %s/%s, want %s/1", table, partition["PartitionName"], partition["Buckets"], partition["ReplicationNum"], buckets)
+			}
+		}
+	}
+	t.Log("DDL executed twice; 12 objects inherited one replica; dynamic partitions retained 16/8 buckets")
 	today := statwindow.Day(time.Now())
 	yesterday := today.AddDate(0, 0, -1)
 	if _, e = store.DB.ExecContext(ctx, "ALTER TABLE "+store.table("events_raw")+" SET (\"dynamic_partition.enable\"=\"false\")"); e != nil {

@@ -2,7 +2,7 @@
 
 -- Fresh databases only; Beijing calendar retention is enforced by usage-worker.
 
--- Single-BE development defaults: review replicas and buckets for production.
+-- Replica allocation follows the database policy; review fixed buckets for production.
 
 SET time_zone = 'Asia/Shanghai';
 
@@ -86,14 +86,12 @@ COMMENT '规范计量事件事实表；保留同事件不同内容的变体，�
 PARTITION BY RANGE(request_date) ()
 DISTRIBUTED BY HASH(observation_id) BUCKETS 16
 PROPERTIES (
-    "replication_num" = "1",
     "enable_unique_key_merge_on_write" = "true",
     "dynamic_partition.enable" = "true",
     "dynamic_partition.time_unit" = "DAY",
     "dynamic_partition.start" = "-2147483648",
     "dynamic_partition.end" = "2",
     "dynamic_partition.prefix" = "p",
-    "dynamic_partition.buckets" = "16",
     "dynamic_partition.create_history_partition" = "false",
     "dynamic_partition.time_zone" = "Asia/Shanghai"
 );
@@ -105,7 +103,7 @@ CREATE TABLE IF NOT EXISTS metering.request_conflict_ids (
 UNIQUE KEY(observation_id)
 COMMENT '请求级持久冲突标记表；证据过期后仍阻止冲突请求重新进入有效统计'
 DISTRIBUTED BY HASH(observation_id) BUCKETS 16
-PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.ingest_rejections (
     kafka_record_date DATE NOT NULL COMMENT 'Kafka 消息时间戳对应的 北京时间 日期，用于拒收诊断分区及保留',
@@ -122,14 +120,12 @@ COMMENT 'Kafka 消息拒收诊断表；仅保存来源坐标、摘要及固定�
 PARTITION BY RANGE(kafka_record_date) ()
 DISTRIBUTED BY HASH(kafka_topic, kafka_partition) BUCKETS 8
 PROPERTIES (
-    "replication_num" = "1",
     "enable_unique_key_merge_on_write" = "true",
     "dynamic_partition.enable" = "true",
     "dynamic_partition.time_unit" = "DAY",
     "dynamic_partition.start" = "-2147483648",
     "dynamic_partition.end" = "2",
     "dynamic_partition.prefix" = "p",
-    "dynamic_partition.buckets" = "8",
     "dynamic_partition.create_history_partition" = "false",
     "dynamic_partition.time_zone" = "Asia/Shanghai"
 );

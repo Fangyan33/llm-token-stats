@@ -115,7 +115,8 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(consumer['doris']['fe_url'], 'http://llm-token-stats-doris.isolated.svc.cluster.local:8040')
         sql = objects['llm-token-stats-doris-migrations']['data']
         self.assertEqual(list(sql), list(bundle.MIGRATIONS))
-        self.assertIn('CREATE DATABASE IF NOT EXISTS offline_data;', sql['001_init.sql'])
+        self.assertIn('CREATE DATABASE IF NOT EXISTS offline_data\n'
+                      'PROPERTIES ("replication_allocation" = "tag.location.default:1");', sql['001_init.sql'])
         jobs = bundle.initialization(args, self.images())
         script = jobs[1]['spec']['template']['spec']['containers'][0]['command'][2]
         positions = [script.index('/migrations/' + name) for name in bundle.MIGRATIONS]
@@ -213,14 +214,14 @@ class DistributionTests(unittest.TestCase):
         args = bundle.parser().parse_args(['--accepted-request-host', 'API.Corp.internal.'])
         self.assertEqual(bundle.gateway_configuration(args)['accepted_request_hosts'], ['api.corp.internal'])
 
-    def test_default_host_and_envoyfilter_survive_packaging_and_tgz(self):
+    def test_default_host_envoyfilter_and_migrations_survive_packaging_and_tgz(self):
         import release_package as release
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             wasm_file = root / 'test.wasm'
             wasm_file.write_bytes(b'\x00asm\x01\x00\x00\x00synthetic')
             args = bundle.parser().parse_args([
-                '--output', str(root / 'package')])
+                '--output', str(root / 'package'), '--database', 'offline_data'])
             original_run = bundle.run
             original_render = bundle.render_manifests
 
@@ -255,9 +256,20 @@ class DistributionTests(unittest.TestCase):
             self.assertIs(config['enabled'], False)
             self.assertIn(bundle.file_sha256(args.output / 'envoyfilter.yaml') + '  envoyfilter.yaml',
                           (args.output / 'SHA256SUMS').read_text())
+            migrations = args.output / 'migrations'
+            self.assertEqual(sorted(path.name for path in migrations.iterdir()), list(bundle.MIGRATIONS))
+            expected_sql = {}
+            for name in bundle.MIGRATIONS:
+                source = (ROOT / 'migrations/doris/metering' / name).read_text(encoding='utf-8')
+                expected_sql[name] = bundle.render_sql(source, 'offline_data')
+                self.assertEqual((migrations / name).read_text(encoding='utf-8'), expected_sql[name])
+                self.assertIn(bundle.file_sha256(migrations / name) + '  migrations/' + name,
+                              (args.output / 'SHA256SUMS').read_text())
             parts = release.archive_package('v1.0.0', args.output, root / 'release')
             with tarfile.open(parts[0], 'r:gz') as archive:
                 self.assertEqual(archive.extractfile('package/envoyfilter.yaml').read().decode(), text)
+                for name, sql in expected_sql.items():
+                    self.assertEqual(archive.extractfile('package/migrations/' + name).read().decode('utf-8'), sql)
                 for mode in ('disabled', 'enabled'):
                     self.assertIn('package/gateway/' + mode + '/envoyfilter.yaml',
                                   archive.getnames())

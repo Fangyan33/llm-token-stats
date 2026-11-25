@@ -161,7 +161,7 @@ def configurations(args):
                                     for key, value in credentials.items()}))
     # Empty until real HTTP/HTTPS endpoints are configured; never package a lookup token.
     resources.append(resource('Secret', 'llm-token-stats-observer-lookups', ns, type='Opaque', data={}))
-    sql = {name: render_sql((ROOT / 'migrations/doris/metering' / name).read_text(), args.database)
+    sql = {name: render_sql((ROOT / 'migrations/doris/metering' / name).read_text(), args.database, single_be=True)
            for name in MIGRATIONS}
     resources.append(resource('ConfigMap', 'llm-token-stats-doris-migrations', ns, data=sql))
     return resources
@@ -316,6 +316,11 @@ def render_manifests(args, images, output, wasm_file=None):
             ('40-applications', applications(args, images)),
             ('50-usage-worker', summary_resources(args, images))):
         write_yaml(output / 'k8s' / (filename + '.yaml'), resources)
+    migrations = output / 'migrations'
+    migrations.mkdir(exist_ok=True)
+    for name in MIGRATIONS:
+        sql = (ROOT / 'migrations/doris/metering' / name).read_text(encoding='utf-8')
+        (migrations / name).write_text(render_sql(sql, args.database), encoding='utf-8')
     dns = f'llm-token-stats-observer.{ns}.svc.cluster.local'
     config_path = output / 'gateway-observer.json'
     config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
@@ -550,6 +555,9 @@ usage-worker 由 k8s/50-usage-worker.yaml 每天北京时间 01:00 调度；Kube
 初始化 Job 只处理本包的单节点 Kafka / Doris；已有旧事件表会拒绝初始化，请使用隔离命名空间 / 数据卷。
 数据库只执行 001_init.sql、002_consumer_coordination.sql、003_usage_summaries.sql，
 直接创建最终明细、消费协调及日/月物化视图结构；不提供旧开发库兼容升级。
+本包在建库时设置单副本策略，表和物化视图继承该策略。生产直接使用仓库迁移，按目标库及集群的副本策略初始化。
+包根目录 migrations/ 提供独立 DDL，按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql 顺序执行。
+独立脚本的库名已按 --database 渲染，副本分配采用目标库及集群策略，文件摘要包含在 SHA256SUMS 中。
 PVC 数据在删除 StatefulSet 后仍保留；本包不自动删除 PVC、既有数据或网关资源。
 重新 apply 同一包会保留已完成的 Job；升级迁移时需审查 SQL 并单独安排初始化 Job。
 '''

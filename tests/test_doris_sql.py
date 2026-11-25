@@ -3,10 +3,25 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from render_doris_sql import render_sql
+from render_doris_sql import MIGRATIONS, render_sql
 
 
 class DorisSQLTests(unittest.TestCase):
+    def test_single_be_render_only_sets_database_replica_policy(self):
+        root = Path(__file__).resolve().parents[1] / 'migrations/doris/metering'
+        for name in MIGRATIONS:
+            sql = (root / name).read_text()
+            production = render_sql(sql, 'metering_isolated')
+            development = render_sql(sql, 'metering_isolated', single_be=True)
+            self.assertNotIn('replication_', production)
+            if name == '001_init.sql':
+                create = 'CREATE DATABASE IF NOT EXISTS metering_isolated'
+                self.assertEqual(development, production.replace(
+                    create + ';', create + '\nPROPERTIES ("replication_allocation" = "tag.location.default:1");'))
+            else:
+                self.assertEqual(development, production)
+            self.assertEqual(render_sql(development, 'metering_isolated', single_be=True), development)
+
     def test_database_render_preserves_literal_topic_and_escaped_quotes(self):
         sql = ("CREATE DATABASE metering; SELECT * FROM `metering`.events_raw "
                "WHERE kafka_topic='llm-metering-k8s-123' AND group_id='metering' "

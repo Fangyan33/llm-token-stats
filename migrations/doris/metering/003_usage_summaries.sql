@@ -139,7 +139,6 @@ COMMENT '日用量异步物化视图；含未知归属，按已结束日期手�
 PARTITION BY (stat_date)
 DISTRIBUTED BY HASH(customer_id, api_key_id, service_id) BUCKETS 8
 PROPERTIES (
-    "replication_num" = "1",
     "use_for_rewrite" = "false",
     "refresh_partition_num" = "1"
 ) AS
@@ -214,7 +213,6 @@ COMMENT '月用量嵌套异步物化视图；直接累加已确认日统计'
 PARTITION BY (stat_month)
 DISTRIBUTED BY HASH(customer_id, api_key_id, service_id) BUCKETS 8
 PROPERTIES (
-    "replication_num" = "1",
     "use_for_rewrite" = "false",
     "refresh_partition_num" = "1"
 ) AS
@@ -255,7 +253,7 @@ CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_runs (
 UNIQUE KEY(period_type, period_start, refresh_id)
 COMMENT '物化视图刷新任务审计与恢复'
 DISTRIBUTED BY HASH(period_type) BUCKETS 4
-PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_inputs (
     stat_date DATE NOT NULL COMMENT '北京时间 请求日期',
@@ -265,7 +263,7 @@ CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_inputs (
 UNIQUE KEY(stat_date, refresh_id, notification_id)
 COMMENT '物化视图日刷新输入集合；成功任务才确认这些通知'
 DISTRIBUTED BY HASH(stat_date) BUCKETS 4
-PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_state (
     period_type VARCHAR(8) NOT NULL COMMENT '统计期类型 DAY 或 MONTH',
@@ -277,4 +275,4 @@ CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_state (
 UNIQUE KEY(period_type, period_start)
 COMMENT '日月物化视图覆盖与最近成功状态'
 DISTRIBUTED BY HASH(period_type) BUCKETS 4
-PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true");
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");

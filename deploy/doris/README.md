@@ -1,6 +1,6 @@
 # Apache Doris 开发环境与初始化
 
-本目录使用 Apache Doris 4.1.3 all-in-one 镜像，提供单 FE、单 BE 的开发环境。生产副本、分桶和资源需按目标集群容量验证；仓库默认副本数 1。
+本目录使用 Apache Doris 4.1.3 all-in-one 镜像，提供单 FE、单 BE 的开发环境。迁移中的表和物化视图沿用目标库及集群的副本策略，分桶保持现有固定值。下述开发命令通过 `--single-be` 在建库时设置单副本；生产初始化按目标集群容量核对库级副本策略和分桶。
 
 迁移只定义当前最终模型，按以下顺序执行，不保留历史补丁或旧结构兼容路径：
 
@@ -27,7 +27,7 @@ docker compose -f deploy/doris/compose.yaml exec doris mysql -uroot -h127.0.0.1 
 docker compose -f deploy/doris/compose.yaml exec doris mysql -uroot -h127.0.0.1 -P9030 \
   -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
 for migration in 001_init.sql 002_consumer_coordination.sql 003_usage_summaries.sql; do
-  python3 scripts/render_doris_sql.py --database metering_development \
+  python3 scripts/render_doris_sql.py --database metering_development --single-be \
     "migrations/doris/metering/$migration" | \
     docker compose -f deploy/doris/compose.yaml exec -T doris \
       mysql --default-character-set=utf8mb4 -uroot -h127.0.0.1 -P9030 || exit 1
@@ -59,7 +59,7 @@ kubectl exec doris-0 -- mysql -uroot -h127.0.0.1 -P9030 \
 kubectl exec doris-0 -- mysql -uroot -h127.0.0.1 -P9030 \
   -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
 for migration in 001_init.sql 002_consumer_coordination.sql 003_usage_summaries.sql; do
-  python3 scripts/render_doris_sql.py --database metering_development \
+  python3 scripts/render_doris_sql.py --database metering_development --single-be \
     "migrations/doris/metering/$migration" | \
     kubectl exec -i doris-0 -- mysql --default-character-set=utf8mb4 -uroot -h127.0.0.1 -P9030 || exit 1
 done

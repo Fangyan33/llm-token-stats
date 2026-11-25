@@ -120,7 +120,7 @@ def infra_up():
   except ValueError as error:
    raise RuntimeError('Existing Doris schema differs from the current model; initialize an isolated empty database') from error
  for name in MIGRATIONS:
-  run('exec','-T','doris','mysql','--default-character-set=utf8mb4','-uroot','-h127.0.0.1','-P9030',input=render_sql((ROOT/'migrations/doris/metering'/name).read_text(),database))
+  run('exec','-T','doris','mysql','--default-character-set=utf8mb4','-uroot','-h127.0.0.1','-P9030',input=render_sql((ROOT/'migrations/doris/metering'/name).read_text(),database,single_be=True))
  for _ in range(45):
   result=subprocess.run([*BASE,'exec','-T','kafka','/opt/kafka/bin/kafka-topics.sh','--bootstrap-server','kafka:9092','--create','--if-not-exists','--topic',json.loads((ROOT/'deploy/local/observer.json').read_text())['kafka']['topic'],'--partitions','24','--replication-factor','1','--config','retention.ms=259200000','--config','cleanup.policy=delete'],capture_output=True)
   if result.returncode==0:break

@@ -193,7 +193,7 @@ def run_suite(harness, root, migrations, render_sql, test_names=None):
     # Separate database/topic from the mesh deployment assertions, but in the
     # same disposable namespace and the same Kubernetes Kafka/Doris instances.
     for name in migrations:
-        harness.sql(render_sql((root / 'migrations/doris/metering' / name).read_text(), 'metering_development'))
+        harness.sql(render_sql((root / 'migrations/doris/metering' / name).read_text(), 'metering_development', single_be=True))
     harness.kafka('topics', '--create', '--topic', 'llm-metering-development', '--partitions', '24', '--replication-factor', '1')
     manifest = suite_resources(root, harness.namespace, harness.images, harness.proxy_image)
     (harness.output / 'integration-resources.json').write_text(json.dumps(manifest, indent=2))

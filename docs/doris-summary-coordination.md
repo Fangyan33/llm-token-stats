@@ -18,6 +18,8 @@ runs/state 的 record_json 保存结构化恢复字段。PENDING/RUNNING/UNCERTA
 
 ## 运行命令
 
+usage-worker 从同一份 `DORIS_DSN` 读取连接和读写超时。`timeout`、`readTimeout`、`writeTimeout` 的缺省值分别为 5 秒、30 秒、30 秒；显式值优先，显式 `0s` 关闭对应超时。北京时间会话设置及参数插值由 Worker 统一设置。
+
 ```sh
 make build
 # DORIS_DSN 由环境或 Secret 提供；不得写入仓库。

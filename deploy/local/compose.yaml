@@ -40,7 +40,7 @@ services:
     command: [/app/consumer, --config, /config/consumer.json]
     environment:
       LOG_LEVEL: '${LOG_LEVEL:-info}'
-      DORIS_DSN: 'root@tcp(doris:9030)/metering_development?timeout=5s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'
+      DORIS_DSN: 'root@tcp(doris:9030)/metering_development?timeout=10s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'
     volumes: ['../../dist:/app:ro', './consumer.json:/config/consumer.json:ro']
     ports: ['0.0.0.0:19092:9092']
   usage-worker:
@@ -49,7 +49,7 @@ services:
     command: [/app/usage-worker, --config, /config/usage-worker.json, --once]
     environment:
       LOG_LEVEL: '${LOG_LEVEL:-info}'
-      DORIS_DSN: 'root@tcp(doris:9030)/metering_development?timeout=5s&interpolateParams=true'
+      DORIS_DSN: 'root@tcp(doris:9030)/metering_development?timeout=10s&interpolateParams=true'
     volumes: ['../../dist:/app:ro', '../../configs/usage-worker.local.json:/config/usage-worker.json:ro', '/tmp/metering-summary-locks:/tmp/metering-summary-locks']
   gateway:
     image: istio/proxyv2:1.13.5

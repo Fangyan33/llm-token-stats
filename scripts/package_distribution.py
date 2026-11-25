@@ -151,7 +151,7 @@ def configurations(args):
     # all-in-one 的 FE 会重定向到容器回环地址，因此直接访问 BE 的 Stream Load 端口。
     credentials = {
         'DORIS_DSN': (f'root@tcp(llm-token-stats-doris.{ns}.svc.cluster.local:9030)/{args.database}'
-                      '?timeout=5s&readTimeout=30s&writeTimeout=10s&interpolateParams=true'
+                      '?timeout=10s&readTimeout=30s&writeTimeout=10s&interpolateParams=true'
                       '&time_zone=%27Asia%2FShanghai%27'),
     }
     resources = [resource('ConfigMap', 'llm-token-stats-' + name, ns,

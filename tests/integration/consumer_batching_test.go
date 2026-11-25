@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Fangyan33/llm-token-stats/internal/config"
+	"github.com/Fangyan33/llm-token-stats/internal/doris"
 	"github.com/Fangyan33/llm-token-stats/internal/events"
 	"github.com/Fangyan33/llm-token-stats/internal/health"
 	"github.com/Fangyan33/llm-token-stats/internal/ingestworker"
@@ -64,6 +65,11 @@ type runningBatchConsumer struct {
 func startBatchingConsumer(t *testing.T, topic, group string, rows, bytes int, intervalMS ...int) *runningBatchConsumer {
 	t.Helper()
 	s := localStore(t, "http://llm-token-stats-doris:8040")
+	return startBatchingConsumerWithStore(t, s, topic, group, rows, bytes, intervalMS...)
+}
+
+func startBatchingConsumerWithStore(t *testing.T, s *doris.Store, topic, group string, rows, bytes int, intervalMS ...int) *runningBatchConsumer {
+	t.Helper()
 	c := config.Config{
 		Kafka: config.Kafka{Brokers: []string{"llm-token-stats-kafka:9092"}, Topic: topic},
 		Consumer: config.Consumer{Group: group, Rows: rows, Bytes: bytes, FlushMS: 500,

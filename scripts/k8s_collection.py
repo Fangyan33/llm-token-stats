@@ -113,7 +113,7 @@ def cluster_configs(topic, group, database="metering_development"):
     consumer['doris']['fe_url'] = 'http://llm-token-stats-doris:8040'
     consumer['doris']['allowed_load_hosts'] = ['llm-token-stats-doris:8040']
     credentials = {
-        'DORIS_DSN': ('root@tcp(llm-token-stats-doris:9030)/' + database + '?timeout=5s&readTimeout=30s'
+        'DORIS_DSN': ('root@tcp(llm-token-stats-doris:9030)/' + database + '?timeout=10s&readTimeout=30s'
                       '&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'),
     }
     return observer, consumer, credentials

@@ -117,6 +117,9 @@ func TestLoadUsesDSNCredentials(t *testing.T) {
 				if r.Header.Get("timezone") != "Asia/Shanghai" {
 					t.Error("Stream Load did not use the Beijing business time zone")
 				}
+				if r.Header.Get("timeout") != "30" {
+					t.Error("Stream Load did not use the 30-second server timeout")
+				}
 				user, pass, ok := r.BasicAuth()
 				if !ok || user != "synthetic-user" || pass != password {
 					t.Error("HTTP credentials differ from DSN")
@@ -126,6 +129,9 @@ func TestLoadUsesDSNCredentials(t *testing.T) {
 			}))
 			defer server.Close()
 			s := testStore(t, server.URL, []string{host(server.URL)}, password)
+			if s.HTTP.Timeout != 60*time.Second {
+				t.Fatal("HTTP timeout must allow the 30-second load plus transport overhead")
+			}
 			if err := s.Load(t.Context(), "consumer_partition_origins", "test", []byte("{}\n"), nil); err == nil || err.Error() != "doris_load" {
 				t.Fatalf("expected deliberate HTTP rejection, got %v", err)
 			}

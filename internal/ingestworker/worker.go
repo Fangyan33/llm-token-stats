@@ -51,7 +51,7 @@ func New(c config.Config, s *doris.Store, h *health.State) (*Worker, error) {
 	}
 	v := kversion.Stable()
 	v.SetMaxKeyVersion(9, 7)
-	o = append(o, kgo.MaxVersions(v), kgo.ConsumerGroup(c.Consumer.Group), kgo.ConsumeTopics(c.Kafka.Topic), kgo.DisableAutoCommit(), kgo.ConsumeResetOffset(kgo.NoResetOffset()), kgo.BlockRebalanceOnPoll(), kgo.FetchMaxBytes(4<<20), kgo.FetchMaxPartitionBytes(1<<20), kgo.BrokerMaxReadBytes(8<<20), kgo.MaxConcurrentFetches(1), kgo.FetchMaxWait(5*time.Second), kgo.OnPartitionsAssigned(func(ctx context.Context, cl *kgo.Client, ps map[string][]int32) {
+	o = append(o, kgo.MaxVersions(v), kgo.ConsumerGroup(c.Consumer.Group), kgo.ConsumeTopics(c.Kafka.Topic), kgo.DisableAutoCommit(), kgo.ConsumeResetOffset(kgo.NoResetOffset()), kgo.BlockRebalanceOnPoll(), kgo.RebalanceTimeout(rebalanceTimeout), kgo.FetchMaxBytes(4<<20), kgo.FetchMaxPartitionBytes(1<<20), kgo.BrokerMaxReadBytes(8<<20), kgo.MaxConcurrentFetches(1), kgo.FetchMaxWait(5*time.Second), kgo.OnPartitionsAssigned(func(ctx context.Context, cl *kgo.Client, ps map[string][]int32) {
 		w.assign(ps)
 	}), kgo.OnPartitionsRevoked(func(ctx context.Context, cl *kgo.Client, ps map[string][]int32) { w.revoke(ps) }), kgo.OnPartitionsLost(func(ctx context.Context, cl *kgo.Client, ps map[string][]int32) { w.revoke(ps) }))
 	w.Client, err = kgo.NewClient(o...)

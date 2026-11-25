@@ -13,7 +13,13 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const roundBudget = 45 * time.Second
+// Leave time to finish a batch before releasing rebalance protection, and
+// further headroom for heartbeats and group coordination during a rebalance.
+const (
+	batchBudget      = 300 * time.Second
+	roundBudget      = batchBudget + 30*time.Second
+	rebalanceTimeout = roundBudget + 30*time.Second
+)
 
 // Only one poll result is retained between rounds. A deferred partition can
 // also own its previous partial buffer, but no further poll occurs until drained.

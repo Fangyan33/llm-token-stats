@@ -59,7 +59,7 @@ func (w *Worker) processPartition(ctx context.Context, fp kgo.FetchTopicPartitio
 			return
 		}
 		batchStarted := time.Now()
-		c, cancel := context.WithTimeout(ctx, 30*time.Second)
+		c, cancel := context.WithTimeout(ctx, batchBudget)
 		w.mu.Lock()
 		b := w.pending[fp.Partition]
 		w.mu.Unlock()

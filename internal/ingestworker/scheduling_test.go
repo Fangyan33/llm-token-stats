@@ -144,6 +144,35 @@ func TestIdleFlushSerializesWithRevocation(t *testing.T) {
 	}
 }
 
+func TestCancelledLoadReleasesRoundAndRevocation(t *testing.T) {
+	w := batchWorker(1, 16<<20)
+	store := &blockingStore{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	client := &batchClient{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w.deferPartition(fetchRecords(0, 0, 1, 2), time.Now(), 0)
+	done := make(chan struct{})
+	go func() { w.runRound(ctx, store, client); close(done) }()
+	select {
+	case <-store.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("load did not start")
+	}
+	revoked := make(chan struct{})
+	go func() { w.revoke(map[string][]int32{w.Cfg.Kafka.Topic: {0}}); close(revoked) }()
+	cancel()
+	for _, ch := range []<-chan struct{}{done, revoked} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancellation waited for the long execution budget")
+		}
+	}
+	if len(client.commits) != 0 || !reflect.DeepEqual(client.seeks, []int64{0}) || w.owns(0) || len(w.pending) != 0 {
+		t.Fatal("cancelled load committed or retained revoked work")
+	}
+}
+
 func TestFreezeContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -165,6 +194,9 @@ func TestKafkaFetchWaitIndependentOfFlush(t *testing.T) {
 		}
 		if real.Client.OptValue(kgo.FetchMaxWait) != (5 * time.Second) {
 			t.Fatal("fetch wait follows flush interval")
+		}
+		if real.Client.OptValue(kgo.RebalanceTimeout) != (360 * time.Second) {
+			t.Fatal("rebalance timeout does not cover the 330-second processing round")
 		}
 		real.Client.CloseAllowingRebalance()
 	}

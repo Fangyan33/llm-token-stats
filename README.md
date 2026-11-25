@@ -385,7 +385,7 @@ cp configs/gateway-observer.example.json "$DEPLOY_DIR/gateway-observer.json"
 ```dotenv
 KAFKA_USERNAME=替换为Consumer账号
 KAFKA_PASSWORD=替换为Consumer密码
-DORIS_DSN=用户名:密码@tcp(doris-fe.doris.svc.cluster.local:9030)/metering?timeout=5s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27
+DORIS_DSN=用户名:密码@tcp(doris-fe.doris.svc.cluster.local:9030)/metering?timeout=10s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27
 ```
 
 Doris 的 SQL 查询与 HTTP Stream Load 统一使用 DSN 中的用户名和密码，不再读取 `DORIS_USER`、`DORIS_PASSWORD`。使用独立账号，授予采集表所需的查询与写入权限。DSN 必须包含连接和读写超时；服务固定将 SQL 会话及 Go Location 设为 Asia/Shanghai，覆盖 DSN 中其他时区设置，示例 DSN 也使用相同设置；密码遵循 MySQL 驱动的 DSN 语法，不额外进行 URL 编码，开发环境仍支持空密码。迁移需单独执行，服务不会代为运行。Kafka 如需客户端证书，在配置中增加 `cert_file`、`key_file`，并将对应文件加入下述 TLS Secret。
@@ -556,6 +556,8 @@ EnvoyFilter 全部使用块式 YAML，插件参数位于 `google.protobuf.Struct
 Observer 健康端口为 `9091`，Consumer 为 `9092`，均提供 `/livez`、`/readyz`、`/metrics`，可从受控终端通过 `kubectl port-forward` 访问。`readyz` 成功后，还需确认真实请求已经入库。
 
 Consumer 按分区攒批，默认达到 5000 条、4 MiB 或等待 15 秒时写入；三个可配置上限分别为 20000 条、16 MiB、10 分钟，默认值保持不变。长时间攒批不阻止分区移交或等待缓冲清空后才巡检，撤销的未提交数据由新消费者从 Kafka 重放。批次字节预算不等于进程内存限制，需结合分区数和冻结编码开销配置资源。Doris 不可用时，Consumer 暂停相应分区并保留冻结批次；遇到未知 schema 时也会暂停，不会跳过。恢复位置落后于 Kafka earliest 时，系统会记录缺口并暂停，需按[恢复说明](docs/collection-components.md#consumer-恢复与统计边界)处理，不能跳到 latest 掩盖数据丢失。
+
+Consumer 单批执行预算为 300 秒，覆盖冻结编码、多表导入、可见性核验和 Kafka offset 提交；攒批等待单独计算。每次 Stream Load 服务端超时为 30 秒，HTTP 客户端总超时为 60 秒；外层处理轮次预算为 330 秒，Kafka 再均衡超时为 360 秒。成功后立即继续，慢库或故障时可能延后其他分区处理及分区移交；退出仍取消在途操作。MySQL DSN 模板使用建连 10 秒、读取 30 秒、写入 10 秒，已有部署需同步更新 Secret 并重建 Consumer Pod。
 
 Observer 只提供当前镜像内的一个 Wasm 版本。升级时，先发布 Observer，等待所有副本的下载摘要一致，再更新网关的 URL 和摘要配置。滚动升级期间，按旧摘要下载可能失败，采集允许暂时缺失；已加载的插件可以继续运行，但旧网关重启后不保证还能下载到旧文件。
 

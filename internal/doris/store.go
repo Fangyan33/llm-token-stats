@@ -46,7 +46,7 @@ func New(c config.Doris) (*Store, error) {
 	logging.Info("doris_client_configured", "database", c.Database, "time_zone", statwindow.Zone)
 	// Freeze the same credentials for SQL and HTTP for this Store's lifetime.
 	s := &Store{DB: db, Cfg: c, username: parsed.User, password: parsed.Passwd}
-	s.HTTP = &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+	s.HTTP = &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) > 3 || !s.allowed(r.URL) || r.Method != "PUT" || len(via) > 0 && via[0].URL.Scheme == "https" && r.URL.Scheme != "https" {
 			return logging.WithFields("doris_redirect", nil, "config_field", "doris.allowed_load_hosts", "reason", "redirect_policy_rejected", "expected", "allowed HTTP(S) PUT target without downgrade, at most 3 redirects")
 		}
@@ -170,7 +170,7 @@ func (s *Store) Load(ctx context.Context, table, label string, body []byte, rows
 		return logging.WithFields("doris_request", err, "phase", "create_stream_load_request")
 	}
 	r.SetBasicAuth(s.username, s.password)
-	for k, v := range map[string]string{"label": label, "Expect": "100-continue", "format": "json", "read_json_by_line": "true", "max_filter_ratio": "0", "timezone": statwindow.Zone, "strict_mode": "true", "timeout": "10"} {
+	for k, v := range map[string]string{"label": label, "Expect": "100-continue", "format": "json", "read_json_by_line": "true", "max_filter_ratio": "0", "timezone": statwindow.Zone, "strict_mode": "true", "timeout": "30"} {
 		r.Header.Set(k, v)
 	}
 	res, err := s.HTTP.Do(r)

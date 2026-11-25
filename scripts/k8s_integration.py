@@ -130,7 +130,7 @@ def suite_resources(root, namespace, images, proxy_image=IMAGES[2]):
             container['envFrom'] = [{'secretRef': {'name': 'llm-token-stats-e2e-credentials'}}]
         items += group
     items.append(resource('Secret', 'llm-token-stats-e2e-credentials', namespace, stringData={
-        'DORIS_DSN': 'root@tcp(llm-token-stats-doris:9030)/metering_development?timeout=5s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'}))
+        'DORIS_DSN': 'root@tcp(llm-token-stats-doris:9030)/metering_development?timeout=10s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'}))
     items.append(resource('ConfigMap', 'llm-token-stats-e2e-gateway', namespace, data={'envoy.json': json.dumps(bootstrap(root, namespace))}))
     gateway = resource('Pod', 'llm-token-stats-e2e-gateway', namespace, spec={
         'automountServiceAccountToken': False, 'containers': [{

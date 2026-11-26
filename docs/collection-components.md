@@ -66,7 +66,7 @@ curl http://127.0.0.1:19091/metrics
 curl http://127.0.0.1:19092/readyz
 ```
 
-fixture 只模拟 ext_authz 访问允许与模型 usage，不实现真实密钥鉴权或模型调用。集成测试写入合成事件及隔离的未知版本测试 topic/group；这些诊断事实保留在本地库，测试不会清理已有业务数据。all-in-one Doris 的 BE 注册地址是回环地址，因此本地 Consumer 直连 `doris:8040`；生产 FE→BE 重定向需登记全部实际 FE/BE 地址。
+fixture 只模拟 ext_authz 访问允许与模型 usage，不实现真实密钥鉴权或模型调用。集成测试写入合成事件及隔离的未知版本测试 topic/group；这些诊断事实保留在本地库，测试不会清理已有业务数据。all-in-one Doris 的 BE 注册地址是回环地址，因此本地 Consumer 直连 `doris:8040`；生产 FE→BE 重定向返回的全部目标需从 Consumer 所在网络可达。
 
 ## 归属 API 配置与名称查询
 
@@ -163,7 +163,9 @@ Istio 的 `outbound|端口|子集|服务DNS` 是路由集群名，不能原样�
 
 Doris SQL 查询和 HTTP Stream Load 统一使用 `dsn_env` 指向的 DSN 中的用户名和密码，凭据在初始化时读取，更新 Secret 后需重建 Pod。Doris 配置已移除 `allowed_load_hosts`、`username_env`、`password_env`，更新配置时需删除这些字段，独立的 `DORIS_USER`、`DORIS_PASSWORD` 不再生效。
 
-`fe_url` 指定首次 Stream Load 请求的入口，生产环境可填写固定 ELB 地址。Consumer 初始化时校验该入口是带主机名且无内嵌凭据的 HTTP(S) URL。Consumer 信任每一跳返回的 `Location`，307/308 可以跨主机、跨端口跳转，每个目标都会收到相同的 DSN 凭据、完整批次正文、label 和导入参数。最多跟随三次重定向，每次跳转必须保留 PUT，仅接受带主机名且无内嵌凭据的 HTTP(S) 地址，并逐跳禁止 HTTPS 降级到 HTTP。Consumer 所在网络须能访问所有目标，ELB 返回的内网 BE 地址同样需要可达。
+`fe_url` 指定首次 Stream Load 请求的入口，生产环境可填写固定 ELB 地址。Consumer 初始化时校验该入口是带主机名且无内嵌凭据的 HTTP(S) URL。Consumer 信任每一跳返回的 `Location`，307/308 可以跨主机、跨端口跳转，每个目标都会收到相同的 DSN 凭据、完整批次正文、label 和导入参数。目标 URL 中的用户信息会被移除，认证统一使用初始化时读取的 DSN 凭据。301/302/303 沿用 Go HTTP 客户端的默认行为，下一跳使用 GET 并省略正文。
+
+跳转规则只产生 `level=WARN event=doris_redirect_warning`，Consumer 随后继续交由 HTTP 客户端处理。告警原因包括目标带用户信息、超过三跳、HTTPS 降级、方法改变、协议或主机名异常。日志记录原因、跳数、状态码、下一跳方法及两端的协议和主机端口，省略用户信息、路径、查询参数和片段。重复告警首条详细记录，后续定期汇总。跳转链共用 HTTP 客户端 60 秒总超时和调用方截止时间，循环跳转随请求超时结束。HTTP 传输错误和 Doris 导入失败按实际结果处理，Kafka offset 在数据可见性核验成功后提交。Consumer 所在网络须能访问所有目标，ELB 返回的 BE 地址及端口同样需要可达。
 
 每个 label 的冻结内容摘要参与命名，超时或确认丢失后先查询原事务为 VISIBLE，再核对全部行键，通过后提交 Kafka offset。`Label Already Exists` 需要经过相同的可见性和行键核验。
 

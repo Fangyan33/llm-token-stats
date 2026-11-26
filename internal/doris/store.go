@@ -51,15 +51,43 @@ func New(c config.Doris) (*Store, error) {
 	// Freeze the same credentials for SQL and HTTP for this Store's lifetime.
 	s := &Store{DB: db, Cfg: c, username: parsed.User, password: parsed.Passwd}
 	s.HTTP = &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 3 || !validLoadTarget(r.URL) || r.Method != http.MethodPut || len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && r.URL.Scheme != "https" {
-			return logging.WithFields("doris_redirect", nil, "config_field", "doris.fe_url", "reason", "redirect_policy_rejected", "expected", "HTTP(S) PUT target without embedded credentials or HTTPS downgrade, at most 3 redirects")
-		}
+		warnLoadRedirect(r, via)
 		// Trust redirect targets, including other hosts, with the same DSN snapshot.
+		r.URL.User = nil
 		r.SetBasicAuth(s.username, s.password)
 		return nil
 	}}
 	return s, nil
 }
+func warnLoadRedirect(r *http.Request, via []*http.Request) {
+	// net/http supplies all previous requests, ending with the redirecting hop.
+	from := via[len(via)-1].URL
+	var reason string
+	switch {
+	case len(via) > 3:
+		reason = "redirect_limit_exceeded"
+	case r.URL.Scheme != "http" && r.URL.Scheme != "https":
+		reason = "unsupported_scheme"
+	case r.URL.Hostname() == "":
+		reason = "missing_hostname"
+	case r.URL.User != nil:
+		reason = "embedded_credentials"
+	case r.Method != http.MethodPut:
+		reason = "method_changed"
+	case from.Scheme == "https" && r.URL.Scheme != "https":
+		reason = "https_downgrade"
+	default:
+		return
+	}
+	fields := []any{"error_code", "doris_redirect", "config_field", "doris.fe_url", "reason", reason, "redirect_hop", len(via),
+		"from_scheme", from.Scheme, "from_host", from.Host,
+		"to_scheme", r.URL.Scheme, "to_host", r.URL.Host, "redirect_method", r.Method}
+	if r.Response != nil {
+		fields = append(fields, "http_status", r.Response.StatusCode)
+	}
+	logging.Warn("doris_redirect_warning", "doris_redirect", fields...)
+}
+
 func validLoadTarget(u *url.URL) bool {
 	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
 }

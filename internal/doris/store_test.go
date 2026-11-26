@@ -177,7 +177,8 @@ func TestLoadCrossOriginRedirectReplaysBatch(t *testing.T) {
 			defer backend.Close()
 			middle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				check(r)
-				http.Redirect(w, r, backend.URL+r.URL.RequestURI(), status)
+				target := strings.Replace(backend.URL, "http://", "http://upstream-user:upstream-password@", 1)
+				http.Redirect(w, r, target+r.URL.RequestURI(), status)
 			}))
 			defer middle.Close()
 			// Cross hostname boundaries on both hops so net/http strips Authorization.
@@ -198,60 +199,91 @@ func TestLoadCrossOriginRedirectReplaysBatch(t *testing.T) {
 	}
 }
 
-func TestRedirectRejectsUnsafeTargets(t *testing.T) {
-	s := testStore(t, "https://fe.test:8030", "password")
+func TestRedirectPolicyOnlyWarns(t *testing.T) {
+	s := testStore(t, "https://fe.test:8030", "dsn-password")
 	initial, _ := http.NewRequest(http.MethodPut, "http://fe.test:8030/api/load", nil)
 	secure, _ := http.NewRequest(http.MethodPut, "https://be.test:8040/api/load", nil)
-	for _, target := range []string{
-		"http://be.test:8040/api/load", "ftp://be.test:8040/api/load",
-		"https://user:password@be.test:8040/api/load", "https:///api/load",
+	for _, tc := range []struct {
+		name, target, method string
+		via                  []*http.Request
+	}{
+		{"unsupported_scheme", "ftp://be.test:8040/api/load", http.MethodPut, []*http.Request{initial}},
+		{"missing_hostname", "https:///api/load", http.MethodPut, []*http.Request{initial}},
+		{"embedded_credentials", "https://upstream-user:upstream-password@be.test:8040/api/load", http.MethodPut, []*http.Request{initial}},
+		{"method_changed", "https://be.test:8040/api/load", http.MethodGet, []*http.Request{secure}},
+		{"https_downgrade", "http://be.test:8040/api/load", http.MethodPut, []*http.Request{initial, secure}},
+		{"redirect_limit_exceeded", "https://be.test:8040/api/load", http.MethodPut, []*http.Request{initial, initial, initial, initial}},
 	} {
-		r, _ := http.NewRequest(http.MethodPut, target, nil)
-		// Also reject HTTP -> HTTPS -> HTTP downgrades.
-		if err := s.HTTP.CheckRedirect(r, []*http.Request{initial, secure}); err == nil {
-			t.Fatal("unsafe redirect accepted")
-		}
-	}
-	r, _ := http.NewRequest(http.MethodGet, "https://be.test:8040/api/load", nil)
-	if err := s.HTTP.CheckRedirect(r, []*http.Request{secure}); err == nil {
-		t.Fatal("non-PUT redirect accepted")
-	}
-	r.Method = http.MethodPut
-	if err := s.HTTP.CheckRedirect(r, []*http.Request{initial, initial, initial, initial}); err == nil {
-		t.Fatal("redirect limit ignored")
-	}
-	if err := s.HTTP.CheckRedirect(r, []*http.Request{initial}); err != nil {
-		t.Fatal("HTTP to HTTPS upgrade rejected", err)
-	}
-	if err := s.HTTP.CheckRedirect(r, []*http.Request{secure}); err != nil {
-		t.Fatal("cross-origin HTTPS redirect rejected", err)
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			l := logging.New("consumer", &out, slog.LevelInfo)
+			defer l.Close()
+			restore := logging.SetDefault(l)
+			defer restore()
+			r, err := http.NewRequest(tc.method, tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.HTTP.CheckRedirect(r, tc.via); err != nil {
+				t.Fatal("redirect policy blocked the request", err)
+			}
+			user, password, ok := r.BasicAuth()
+			if !ok || user != "synthetic-user" || password != "dsn-password" || r.URL.User != nil {
+				t.Fatal("redirect must use the DSN credential snapshot")
+			}
+			l.Close()
+			if !strings.Contains(out.String(), "reason="+tc.name) || !strings.Contains(out.String(), "event=doris_redirect_warning") || !strings.Contains(out.String(), "level=WARN") {
+				t.Fatal("missing redirect warning", out.String())
+			}
+		})
 	}
 }
 
-func TestRedirectRejectedBeforeSendingToTarget(t *testing.T) {
+func TestRedirectWarningsFollowTarget(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		tls    bool
+		name, userinfo, reason string
+		status                 int
+		tls                    bool
 	}{
-		{"embedded_credentials", http.StatusTemporaryRedirect, false},
-		{"unsupported_scheme", http.StatusTemporaryRedirect, false},
-		{"https_downgrade", http.StatusTemporaryRedirect, true},
-		{"method_301", http.StatusMovedPermanently, false},
-		{"method_302", http.StatusFound, false},
-		{"method_303", http.StatusSeeOther, false},
+		{"username", "upstream-user@", "embedded_credentials", http.StatusTemporaryRedirect, false},
+		{"username_password", "upstream-user:upstream-password@", "embedded_credentials", http.StatusTemporaryRedirect, false},
+		{"empty_userinfo", "@", "embedded_credentials", http.StatusTemporaryRedirect, false},
+		{"unsupported_scheme", "", "unsupported_scheme", http.StatusTemporaryRedirect, false},
+		{"https_downgrade", "", "https_downgrade", http.StatusTemporaryRedirect, true},
+		{"method_301", "", "method_changed", http.StatusMovedPermanently, false},
+		{"method_302", "", "method_changed", http.StatusFound, false},
+		{"method_303", "", "method_changed", http.StatusSeeOther, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			l := logging.New("consumer", &out, slog.LevelInfo)
+			defer l.Close()
+			restore := logging.SetDefault(l)
+			defer restore()
+			body := strings.Repeat("{}\n", 4096)
+			method, wantBody := http.MethodPut, body
+			if tc.reason == "method_changed" {
+				method, wantBody = http.MethodGet, ""
+			}
 			var calls atomic.Int32
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				user, password, ok := r.BasicAuth()
+				if !ok || user != "synthetic-user" || password != "dsn-password" {
+					t.Error("redirect lost DSN credentials")
+				}
+				got, err := io.ReadAll(r.Body)
+				if err != nil || string(got) != wantBody || r.Method != method || r.Header.Get("label") != "redirect_test" {
+					t.Error("unexpected redirected method, body or label")
+				}
+				if r.URL.Path != "/private-path" || r.URL.RawQuery != "token=private-query" {
+					t.Error("redirect changed target path or query")
+				}
+				io.WriteString(w, "ok")
 			}))
 			defer backend.Close()
-			target := backend.URL + "/api/load"
-			if tc.name == "embedded_credentials" {
-				target = strings.Replace(target, "http://", "http://user:password@", 1)
-			}
-			if tc.name == "unsupported_scheme" {
+			target := strings.Replace(backend.URL, "http://", "http://"+tc.userinfo, 1) + "/private-path?token=private-query#private-fragment"
+			if tc.reason == "unsupported_scheme" {
 				target = strings.Replace(target, "http://", "ftp://", 1)
 			}
 			frontend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -263,39 +295,118 @@ func TestRedirectRejectedBeforeSendingToTarget(t *testing.T) {
 				frontend.Start()
 			}
 			defer frontend.Close()
-			s := testStore(t, frontend.URL, "password")
+			s := testStore(t, frontend.URL, "dsn-password")
 			s.HTTP.Transport = frontend.Client().Transport
-			r, _ := http.NewRequest(http.MethodPut, frontend.URL, strings.NewReader("{}\n"))
+			r, _ := http.NewRequest(http.MethodPut, frontend.URL, strings.NewReader(body))
 			r.SetBasicAuth(s.username, s.password)
+			r.Header.Set("label", "redirect_test")
 			res, err := s.HTTP.Do(r)
 			if res != nil {
 				res.Body.Close()
 			}
-			if err == nil || !strings.Contains(err.Error(), "doris_redirect") {
-				t.Fatalf("expected redirect rejection, got %v", err)
+			if tc.reason == "unsupported_scheme" {
+				if err == nil || strings.Contains(err.Error(), "doris_redirect") || calls.Load() != 0 {
+					t.Fatal("expected HTTP transport failure after allowing redirect")
+				}
+				logging.Failure("doris_stream_load_failed", "doris_http", err)
+			} else if err != nil || res.StatusCode != http.StatusOK || calls.Load() != 1 {
+				t.Fatalf("expected request to reach redirect target, calls=%d, error=%v", calls.Load(), err)
 			}
-			if calls.Load() != 0 {
-				t.Fatal("rejected target received a request")
+			l.Close()
+			logs := out.String()
+			fromScheme, toScheme := "http", "http"
+			if tc.tls {
+				fromScheme = "https"
+			}
+			if tc.reason == "unsupported_scheme" {
+				toScheme = "ftp"
+			}
+			for _, want := range []string{"level=WARN", "event=doris_redirect_warning", "reason=" + tc.reason,
+				"redirect_hop=1", "http_status=" + strconv.Itoa(tc.status), "from_host=" + frontend.Listener.Addr().String(),
+				"to_host=" + backend.Listener.Addr().String(), "redirect_method=" + method,
+				"from_scheme=" + fromScheme, "to_scheme=" + toScheme} {
+				if !strings.Contains(logs, want) {
+					t.Fatalf("missing %q in %s", want, logs)
+				}
+			}
+			for _, secret := range []string{"upstream-user", "upstream-password", "dsn-password", "private-path", "private-query", "private-fragment"} {
+				if strings.Contains(logs, secret) {
+					t.Fatalf("sensitive URL component in %s", logs)
+				}
 			}
 		})
 	}
 }
 
-func TestRedirectLimit(t *testing.T) {
+func TestRedirectBeyondThreeHops(t *testing.T) {
+	var out bytes.Buffer
+	l := logging.New("consumer", &out, slog.LevelInfo)
+	defer l.Close()
+	restore := logging.SetDefault(l)
+	defer restore()
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
-		http.Redirect(w, r, "/hop/"+strconv.Itoa(int(n)), http.StatusTemporaryRedirect)
+		body, err := io.ReadAll(r.Body)
+		user, password, ok := r.BasicAuth()
+		if err != nil || string(body) != "{}\n" || r.Method != http.MethodPut || !ok || user != "synthetic-user" || password != "password" {
+			t.Error("redirect lost method, body or credentials")
+		}
+		if n <= 12 {
+			http.Redirect(w, r, "/hop/"+strconv.Itoa(int(n)), http.StatusTemporaryRedirect)
+			return
+		}
+		io.WriteString(w, "ok")
 	}))
 	defer server.Close()
 	s := testStore(t, server.URL, "password")
 	r, _ := http.NewRequest(http.MethodPut, server.URL, strings.NewReader("{}\n"))
+	r.SetBasicAuth(s.username, s.password)
 	res, err := s.HTTP.Do(r)
-	if res != nil {
-		res.Body.Close()
+	if err != nil {
+		t.Fatal("redirect chain failed", err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "doris_redirect") || calls.Load() != 4 {
-		t.Fatalf("expected initial request plus three redirects, calls=%d, error=%v", calls.Load(), err)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || calls.Load() != 13 {
+		t.Fatalf("expected twelve redirects followed by success, calls=%d", calls.Load())
+	}
+	l.Close()
+	logs := out.String()
+	for _, want := range []string{"reason=redirect_limit_exceeded", "event=doris_redirect_warning", "redirect_hop=4",
+		"event=doris_redirect_warning_summary", "suppressed_count=8"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("missing %q in %s", want, logs)
+		}
+	}
+}
+
+func TestRedirectLoopStopsAtDeadline(t *testing.T) {
+	for _, timeout := range []string{"http_timeout", "context_deadline"} {
+		t.Run(timeout, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				http.Redirect(w, r, "/hop/"+strconv.Itoa(int(n)), http.StatusTemporaryRedirect)
+			}))
+			defer server.Close()
+			s := testStore(t, server.URL, "password")
+			ctx := t.Context()
+			if timeout == "http_timeout" {
+				s.HTTP.Timeout = 200 * time.Millisecond
+			} else {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+				defer cancel()
+			}
+			r, _ := http.NewRequestWithContext(ctx, http.MethodPut, server.URL, strings.NewReader("{}\n"))
+			res, err := s.HTTP.Do(r)
+			if res != nil {
+				res.Body.Close()
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || calls.Load() <= 4 {
+				t.Fatalf("expected deadline after following more than three redirects, calls=%d, error=%v", calls.Load(), err)
+			}
+		})
 	}
 }
 

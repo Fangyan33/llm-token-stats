@@ -45,6 +45,11 @@ type lease struct {
 	} `json:"spec"`
 }
 
+func formatLeaseTime(t time.Time) string {
+	// The Kubernetes MicroTime JSON format requires exactly six fractional digits.
+	return t.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+}
+
 func KubernetesGuard(ctx context.Context, name string, store *Store) (Guard, error) {
 	ns, pod, uid := os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"), os.Getenv("POD_UID")
 	r := &configdiag.Report{Source: "environment"}
@@ -110,7 +115,7 @@ func KubernetesGuard(ctx context.Context, name string, store *Store) (Guard, err
 	}
 	l.Spec.Holder = g.owner
 	l.Spec.Duration = 90
-	l.Spec.Renew = time.Now().UTC().Format(time.RFC3339Nano)
+	l.Spec.Renew = formatLeaseTime(time.Now())
 	l.Spec.Acquire = l.Spec.Renew
 	l.Spec.Transitions++
 	if _, e = g.api(ctx, "PUT", g.path, l, nil); e != nil {
@@ -135,7 +140,7 @@ func KubernetesGuard(ctx context.Context, name string, store *Store) (Guard, err
 				var next lease
 				_, e := g.api(ctx, "GET", g.path, nil, &next)
 				if e == nil && next.Spec.Holder == g.owner {
-					next.Spec.Renew = time.Now().UTC().Format(time.RFC3339Nano)
+					next.Spec.Renew = formatLeaseTime(time.Now())
 					_, e = g.api(ctx, "PUT", g.path, next, nil)
 				} else {
 					e = logging.WithCause("lease_lost", nil)

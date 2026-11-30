@@ -103,7 +103,7 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
 
 两种模式都保留 Kafka / Doris 的单节点部署 YAML、初始化 Job 和全部配置。默认包部署前，目标节点需能拉取 Kafka / Doris 镜像，或已预先导入对应镜像；Istio 继续复用已有网关。`manifest.json` 的 `images` 记录全部镜像引用，`archived_images` 记录实际归档内容，`external_images` 记录需要目标环境准备的镜像。
 
-省略 `--accepted-request-host` 时，打包默认写入 `accepted_request_hosts: ["*"]`，匹配全部合法 DNS Host。显式提供参数时完整覆盖默认值，多个域名或模式重复传参，支持精确域名、`*.company.com`（任意层级子域名，不含根域名）和 `*`；通配符需加引号，避免被 Shell 展开。脚本在构建或导出镜像前校验并规范化名单，拒绝显式空名单、非法项、重复项、超限及非 ASCII 字符。规范化后的名单写入工作负载的关闭态/启用态 EnvoyFilter、`manifest.json` 和包内 README。
+省略 `--accepted-request-host` 时，打包默认写入 `accepted_request_hosts: ["*"]`，匹配全部合法 DNS Host。显式提供参数时完整覆盖默认值，多个域名或模式重复传参，支持精确域名、`*.company.com`（任意层级子域名，不含根域名）和 `*`；通配符需加引号，避免被 Shell 展开。脚本在构建或导出镜像前校验并规范化名单，拒绝显式空名单、非法项、重复项、超限及非 ASCII 字符。规范化后的名单写入启用态 EnvoyFilter 和 `manifest.json`。
 
 镜像构建使用本仓库 Kubernetes 测试所用的 host 网络，并传入代理环境变量；需要切换网络时可指定 `--build-network default`。服务镜像版本取自当前 Git tag / commit hash，Wasm 随 Observer 镜像分发。包内还包含镜像 ID、Wasm 摘要和全包文件校验和。输出目录非空时，打包脚本会拒绝覆盖，可通过 `PACKAGE_DIR` 指定新目录。
 
@@ -111,7 +111,7 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
 
 包根目录 `migrations/` 另提供 `001_init.sql`、`002_consumer_coordination.sql`、`003_usage_summaries.sql` 三个独立 DDL 文件，按此顺序执行。库名按打包参数 `--database` 渲染，副本分配沿用目标库及集群策略，三个文件均纳入 `SHA256SUMS`。
 
-启用归属查询 API 时，`service_lookup.credential_env` 只填写环境变量名 `METERING_SERVICE_LOOKUP_TOKEN`，真实密钥放入 `llm-token-stats-observer-lookups` Secret 的同名键；不要将密钥直接填进 `credential_env`。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，URI 为空时无需提供凭据。修改 ConfigMap / Secret 后重启 Observer；包内 README 提供具体命令。
+启用归属查询 API 时，`service_lookup.credential_env` 只填写环境变量名 `METERING_SERVICE_LOOKUP_TOKEN`，真实密钥放入 `llm-token-stats-observer-lookups` Secret 的同名键；不要将密钥直接填进 `credential_env`。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，URI 为空时无需提供凭据。修改 ConfigMap / Secret 后重启 Observer。
 
 Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认使用集群 StorageClass，可通过 `--storage-class` 和 `--kafka-storage`、`--doris-fe-storage`、`--doris-be-storage` 调整。分发配置使用明文 Kafka、Doris root 空密码和 `dev` 环境标识，适用于受控开发环境。生产环境的独立基础设施和认证配置见下文。
 
@@ -119,10 +119,11 @@ Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认
 
 包根目录的 `envoyfilter.yaml` 提供关闭态 EnvoyFilter；`gateway/disabled/envoyfilter.yaml`、`gateway/enabled/envoyfilter.yaml` 提供同一工作负载的两种状态。根文件与 disabled 文件相同，选择一个入口即可。先部署 `k8s/` 中的采集组件，等待 Observer 就绪后再应用 EnvoyFilter。扩容后的匹配副本先使用透传默认过滤器，再执行显式重推激活采集，无需重新打包。输出 YAML 不含待替换字段，可直接 apply。
 
-分发后进入包目录执行：
+分发包的 EnvoyFilter 按工作负载标签匹配网关。资源位于 Istio 根配置命名空间时，也会匹配其他命名空间中的同标签网关。
+
+包内 `README.md` 直接复制自仓库根目录。以下命令在分发包根目录执行。示例使用默认采集命名空间 `metering`，实际值见 `manifest.json` 的 `namespace`。
 
 ```sh
-cd dist/package
 sha256sum -c SHA256SUMS
 
 # 在所有可能调度相关 Pod 的节点上导入镜像，按运行时选择一条：
@@ -141,7 +142,7 @@ kubectl apply -f envoyfilter.yaml
 kubectl apply -f gateway/enabled/
 ```
 
-目标集群需事先安装兼容的 Istio 控制面与采集网关数据面（ECDS 启用补丁排除 1.13.x），配置好业务路由和鉴权，并准备足够的 PV / StorageClass。包内 `README.md` 会按打包参数生成完整部署命令，打包过程不会自动部署到集群。打包成功、清单校验通过后，仍需完成生产 G0 至 G5 验收。
+目标集群需事先安装兼容的 Istio 控制面与采集网关数据面，配置好业务路由和鉴权，并准备足够的 PV / StorageClass。启用前确认所有匹配网关均使用兼容 ECDS 的代理版本。Istio 1.13.x 已复现宿主崩溃。打包过程不会自动部署到集群。打包成功、清单校验通过后，仍需完成生产 G0 至 G5 验收。
 
 ### GitHub Release 下载包
 

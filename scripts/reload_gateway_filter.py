@@ -13,8 +13,9 @@ ERRORS = ('metering_config_invalid_total', 'metering_gateway_identity_unavailabl
 
 
 def extension(resource):
-    name = filter_name(resource['metadata']['name'])
-    matches = [(i, p['patch']['value']) for i, p in enumerate(resource['spec']['configPatches'])
+    filter_name(resource['metadata']['name'])
+    patches = resource['spec']['configPatches']
+    matches = [(i, p['patch']['value']) for i, p in enumerate(patches)
                if p['applyTo'] == 'EXTENSION_CONFIG' and p['patch']['value'].get('typed_config', {}).get('config', {}).get('name') == 'gateway-observer']
     if len(matches) != 1 or matches[0][1].get('typed_config', {}).get('@type') != WASM:
         raise ValueError('过滤器未启用项目 Wasm ECDS；关闭态不需要重推')
@@ -24,10 +25,12 @@ def extension(resource):
     if (config.get('name') != 'gateway-observer' or config.get('fail_open') is not True
             or vm.get('nack_on_code_cache_miss') is not True or 'remote' not in vm['code']):
         raise ValueError('过滤器不符合项目 ECDS fail-open 配置')
-    for patch in resource['spec']['configPatches']:
-        if patch.get('match', {}).get('proxy', {}).get('metadata', {}).get('NAMESPACE') != resource['metadata']['namespace']:
-            raise ValueError('过滤器缺少一致的代理命名空间隔离')
-    http = [p['patch']['value'] for p in resource['spec']['configPatches'] if p['applyTo'] == 'HTTP_FILTER']
+    proxies = [patch.get('match', {}).get('proxy') for patch in patches]
+    if any(proxy is not None for proxy in proxies) and any(
+            (proxy or {}).get('metadata', {}).get('NAMESPACE') != resource['metadata']['namespace']
+            for proxy in proxies):
+        raise ValueError('过滤器的代理命名空间匹配不一致')
+    http = [p['patch']['value'] for p in patches if p['applyTo'] == 'HTTP_FILTER']
     if len(http) != 1 or http[0].get('name') != value['name'] or 'config_discovery' not in http[0]:
         raise ValueError('ECDS 订阅与扩展配置不匹配')
     return i, vm
@@ -103,7 +106,7 @@ class Reloader:
         initial_i, _ = extension(resource)
         initial_name = resource['spec']['configPatches'][initial_i]['patch']['value']['name']
         if any(not reload_counts(sample, initial_name) for sample in baseline.values()):
-            raise ValueError('目标网关版本未匹配 proxyVersion 或未导出 ECDS 指标；请核对版本，并在 proxy.istio.io/config 的 proxyStatsMatcher.inclusionRegexps 中保留 .*extension_config_discovery.* 并完成滚动')
+            raise ValueError('目标网关缺少 ECDS 指标，请核对 EnvoyFilter 匹配条件和代理版本，并在 proxy.istio.io/config 的 proxyStatsMatcher.inclusionRegexps 中保留 .*extension_config_discovery.* 并完成滚动')
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
             i, _ = extension(resource)

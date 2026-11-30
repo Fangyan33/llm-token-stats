@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -327,7 +328,7 @@ def render_manifests(args, images, output, wasm_file=None):
     for mode in ('disabled', 'enabled'):
         target = output / 'gateway' / mode / 'envoyfilter.yaml'
         command = [sys.executable, str(ROOT / 'scripts/render_gateway_filter.py'),
-                   '--gateway-namespace', args.gateway_namespace,
+                   '--gateway-namespace', args.gateway_namespace, '--omit-proxy-match',
                    '--envoyfilter-name', args.envoyfilter_name, '--config', str(config_path),
                    '--wasm-file', str(wasm_file or ROOT / 'dist/gateway-observer-v1.wasm'),
                    '--wasm-url', 'http://' + dns + ':9093/wasm/gateway-observer-v1.wasm',
@@ -409,158 +410,12 @@ def package(args):
                     'gateway_selector': labels, 'gateway_filter_name': args.envoyfilter_name,
                     'gateway_identity_source': 'node.metadata.NAMESPACE/NAME'}
         (output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
-        (output / 'README.md').write_text(package_readme(args), encoding='utf-8')
+        shutil.copyfile(ROOT / 'README.md', output / 'README.md')
         files = sorted(path for path in output.rglob('*') if path.is_file())
         (output / 'SHA256SUMS').write_text(''.join(
             file_sha256(path) + '  ' + str(path.relative_to(output)) + '\n' for path in files))
         os.replace(output, target)
     print('分发包已生成：' + str(target), flush=True)
-
-
-def package_readme(args):
-    hosts = gateway_configuration(args)['accepted_request_hosts']
-    image_note = ('镜像归档包含 Observer、Consumer、usage-worker、Kafka、Doris、Istio proxyv2。'
-                  if args.include_dependency_images else
-                  '镜像归档包含 Observer、Consumer、usage-worker；Kafka、Doris、Istio proxyv2 镜像不随包提供。\n'
-                  'Kafka / Doris 部署清单和初始化 Job 仍保留；部署前需保证节点能拉取这些依赖镜像，\n'
-                  '或在所有可能调度相关 Pod 的节点预先导入对应镜像。已有 Istio 网关继续复用。')
-    return f'''# 单节点采集分发包
-
-运行平台：{args.platform}；采集命名空间：{args.namespace}。
-Kafka 3.9.2（24 分区、单副本、保留 72 小时），Doris 4.1.3（单 FE / BE）。
-本包使用明文 Kafka 和 Doris root 空密码，仅用于受控开发环境；不代表生产 G0–G5 验收。
-采集网关数据平面使用已评估的 Istio proxyv2:1.14.6（Envoy 1.22.7-dev），目标集群需已有兼容的 Istio 控制面、网关业务路由和鉴权，以及可用的 StorageClass / PV。
-本包不安装 Istio、不修改已有网关的 Deployment、路由和鉴权。
-{image_note}
-Wasm 已嵌入 Observer 镜像。manifest.json 的 images 记录全部镜像引用，
-archived_images 记录归档内镜像，external_images 记录需由目标环境准备的镜像。
-Wasm Host 白名单：{json.dumps(hosts, ensure_ascii=False)}，同时记录于 manifest.json 和每个 EnvoyFilter。
-省略 --accepted-request-host 时默认 ["*"]，匹配全部合法 DNS Host；显式传参完整覆盖默认值。
-后缀通配匹配子域名，不含根域名。
-包根目录 envoyfilter.yaml 提供关闭态 EnvoyFilter；
-gateway/disabled/ 和 gateway/enabled/ 分别提供同一工作负载的关闭态与启用态配置。
-打包不查询 Kubernetes，不记录 Pod 名称或 UID。实例标识在运行时读取为 namespace/pod-name。
-
-采集时长只通过 Wasm 的 `observation_max_ms` 配置，省略时及模板默认均为 1800000 ms（30 分钟），
-显式配置范围为 1–3600000 ms（最多 1 小时）。Observer 不再接受 `max_observation_ms`，
-内部固定 1 小时＋5 秒兜底清理，正常结束或取消时立即清理。
-升级已有环境须从 Observer 的 ConfigMap 删除旧字段，先滚动完成 Observer，再更新 Wasm。
-
-归属 API 默认 URI 为空，使用占位实现。启用服务查询时，在 `k8s/20-config.yaml` 的
-`observer.json` 中保留实际 `service_lookup.uri`，将 `service_lookup.credential_env` 设为
-`METERING_SERVICE_LOOKUP_TOKEN`。`credential_env` 只能填写环境变量名，不能填写密钥；
-密钥通过 `llm-token-stats-observer-lookups` Secret 的同名键注入，现有 Deployment 已配置 `envFrom`。
-客户查询 URI 为空时无需配置客户查询密钥；启用后同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`。
-
-已部署环境可先用 `kubectl -n {args.namespace} edit configmap llm-token-stats-observer` 修正变量名，
-再从无额外换行的密钥文件更新 Secret，并重启 Observer：
-
-```sh
-kubectl -n {args.namespace} create secret generic llm-token-stats-observer-lookups --from-file=METERING_SERVICE_LOOKUP_TOKEN=/安全目录/service-lookup-token --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n {args.namespace} rollout restart deployment/llm-token-stats-observer
-kubectl -n {args.namespace} rollout status deployment/llm-token-stats-observer --timeout=5m
-```
-
-`config_lookup` 表示归属查询参数或凭据变量名校验失败；变量名合法但对应密钥缺失时，报 `lookup_credential`。
-查看 `event=configuration_validation_failed` 的 `config_field`、`reason` 和 `expected` 定位具体配置项；数值错误带 `actual`，数组字段带下标。
-成功解码后每阶段最多列出 32 条明细，退出摘要带 `error_count` 与 `omitted_count`；语法或类型错误先修复解码问题。
-`environment_variable_empty` 表示对应环境变量为空，`invalid_dsn` 表示 DSN 格式错误，`database_mismatch` 表示 DSN 数据库与 `doris.database` 不一致。
-日志可记录合法环境变量名，不输出密钥值、完整 DSN 或配置原文。Wasm 配置错误的 `action=passthrough` 表示已跳过采集并继续转发业务。
-将同一修正同步到留存的 YAML；包内空 Secret 用于初次部署，提供真实密钥后不要用空内容覆盖它。
-
-在本目录校验：
-
-```sh
-sha256sum -c SHA256SUMS
-```
-
-在每个可能调度这些 Pod 的 Kubernetes 节点导入镜像。
-Docker 运行时使用 `docker load -i images/images.tar`；containerd 使用
-`sudo ctr -n k8s.io images import images/images.tar`。
-kind 环境可用 `kind load image-archive images/images.tar --name 集群名`。
-镜像使用原始 tag 和 IfNotPresent，名称与 manifest.json、YAML 完全一致。
-
-先部署采集组件，等待初始化完成；以下 YAML 已包含全部配置、Secret、迁移与 Job，无需再次渲染：
-
-```sh
-kubectl apply -f k8s/
-kubectl -n {args.namespace} wait --for=condition=complete job/llm-token-stats-kafka-init job/llm-token-stats-doris-init --timeout=20m
-kubectl -n {args.namespace} rollout status deployment/llm-token-stats-consumer --timeout=5m
-kubectl -n {args.namespace} rollout status deployment/llm-token-stats-observer --timeout=5m
-kubectl -n {args.namespace} get pods,svc,pvc
-```
-
-本包对象统一使用 llm-token-stats- 前缀，改名会创建新资源；已有 Kafka/Doris 数据与 PVC 不自动迁移或删除。
-升级须先停用旧 Consumer 和 usage-worker，安排数据迁移；再启动对应新工作负载。
-从旧包升级时先按旧清单移除旧 EnvoyFilter（包括按 UID、标签摘要或固定名 gateway-observer 命名的资源），避免重复安装；
-不要同时保留新旧过滤器。旧配置中的 gateway_instance_id 已移除，必须使用与新 Wasm 配套的配置。
-
-确认 Wasm 下载内容与 manifest.json 的 wasm_sha256 一致、过滤器顺序为 ext_authz → Wasm → router 后，
-对已存在的网关应用插件。先应用包根目录汇总的关闭态配置，再启用并重推。关闭态不加载 Wasm，实际加载和采集检查在启用后完成：
-
-```sh
-kubectl apply -f envoyfilter.yaml
-# 目标网关先关闭 Agent 下载转换并完成滚动（见下文），然后启用采集
-kubectl apply -f gateway/enabled/
-python3 scripts/reload_gateway_filter.py --context CONTEXT --gateway-namespace {args.gateway_namespace} --envoyfilter-name {args.envoyfilter_name}
-# 需要关闭采集时
-kubectl apply -f envoyfilter.yaml
-```
-
-网关命名空间：{args.gateway_namespace}；工作负载标签：{json.dumps(selector(args.gateway_label), ensure_ascii=False)}。
-
-Observer、Consumer、usage-worker 的 LOG_LEVEL 默认 info，支持 debug/info/warn/error，修改环境变量后重启生效。
-日志为单行可读文本；同类故障首次详细输出、每 30 秒汇总重复次数，日志输出有界且不等待采集热路径。
-Wasm 仅输出 INFO/WARN/ERROR，debug 与 info 的输出范围相同；EnvoyFilter 只向 VM 透传 LOG_LEVEL。
-在既有网关 istio-proxy 容器中设置 LOG_LEVEL=info，并在 Pod 模板的
-sidecar.istio.io/componentLogLevel 注解中合并 wasm:info，保留其他组件的既有等级，然后完成滚动。
-这使 INFO 不被宿主过滤；不要将整个 Envoy 的日志等级改为 debug。
-
-EnvoyFilter 名称：{args.envoyfilter_name}，同样记录于 manifest.json 的 gateway_filter_name。
-代理 NAMESPACE 匹配将作用范围固定在上述命名空间，即使该命名空间是 Istio 根配置命名空间。
-默认名称固定为 llm-token-stats-envoyfilter-wasm，不自动添加摘要；启用态、关闭态和版本更新保持名称一致。
-同一命名空间多网关需要独立配置时，通过 --envoyfilter-name 显式指定不同名称，例如 llm-token-stats-envoyfilter-wasm-canary。
-同名资源变更选择器会更新原对象；正式与灰度网关应使用互斥的标签。
-目标网关先设置 ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false 并完成一次滚动，
-以保留 Envoy outbound 下载和 mTLS；此开关影响该代理上的所有 ECDS 远程 Wasm，须核对其他插件。
-同时在目标网关 Pod 的 proxy.istio.io/config 注解中合并以下规则，保留既有其他设置；缺少指标时重推命令会拒绝报告加载成功：
-
-```yaml
-proxy.istio.io/config: |
-  proxyStatsMatcher:
-    inclusionRegexps:
-      - ".*extension_config_discovery.*"
-```
-
-完成注解配置后再设置开关并滚动：
-
-```sh
-kubectl --context CONTEXT -n {args.gateway_namespace} set env deployment/目标网关 ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false
-kubectl --context CONTEXT -n {args.gateway_namespace} rollout status deployment/目标网关
-```
-
-网关 Pod 扩容、重建后自动匹配同一过滤器，但先透传，需要再次运行上述重推命令激活采集，无需重新打包。
-重推默认最多 120 秒、每 15 秒重试，不启动常驻控制器，不重启网关；超时非零，保留旧有效配置或透传。
-命令只修改 ECDS 订阅 revision，用 resourceVersion 防止覆盖并发变更；ECDS 加载后仍需验证真实 SSE 改写与入库。
-启用补丁排除已复现崩溃的 Istio 1.13.x；旧代理继续业务转发、不安装采集。1.14.6 仅为候选评估版本，生产需选择受支持的完整版本组合验收。
-关闭态直接使用 Lua，无需 Wasm 下载；启用态有透传默认配置，更新被拒绝时保留旧有效配置。
-插件参数采用 google.protobuf.Struct 的 YAML 字段，须与支持有界 Struct 解码的新 Wasm 配套；schema_version 仍为 1。
-同名 Pod 重建后实例标识相同，不能用于区分 Pod 生命周期。跨集群查询需结合 cluster_name。
-若运行时身份字段缺失、非法或 namespace/pod-name 超过 128 字节，插件停止采集并计数
-metering_gateway_identity_unavailable_total，业务继续放行，不回退到固定值或截断名称。
-envoyfilter.yaml 与 gateway/disabled/ 内容相同，选择其中一个入口即可。
-gateway 目录中全部为最终 YAML，不含待替换字段；不要递归同时 apply disabled 和 enabled。
-usage-worker 由 k8s/50-usage-worker.yaml 每天北京时间 01:00 调度；Kubernetes 1.22 使用 UTC 控制面和 cron `0 17 * * *`。
-已有数据环境须通过 --collection-start-date 指定真实采集起点，不能把包生成日期当作历史覆盖起点。
-初始化 Job 只处理本包的单节点 Kafka / Doris；已有旧事件表会拒绝初始化，请使用隔离命名空间 / 数据卷。
-数据库只执行 001_init.sql、002_consumer_coordination.sql、003_usage_summaries.sql，
-直接创建最终明细、消费协调及日/月物化视图结构；不提供旧开发库兼容升级。
-本包在建库时设置单副本策略，表和物化视图继承该策略。生产直接使用仓库迁移，按目标库及集群的副本策略初始化。
-包根目录 migrations/ 提供独立 DDL，按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql 顺序执行。
-独立脚本的库名已按 --database 渲染，副本分配采用目标库及集群策略，文件摘要包含在 SHA256SUMS 中。
-PVC 数据在删除 StatefulSet 后仍保留；本包不自动删除 PVC、既有数据或网关资源。
-重新 apply 同一包会保留已完成的 Job；升级迁移时需审查 SQL 并单独安排初始化 Job。
-'''
 
 
 def parser():

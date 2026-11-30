@@ -17,6 +17,7 @@ p.add_argument('--envoyfilter-name', type=filter_name, default=DEFAULT_FILTER_NA
                help='EnvoyFilter 名称；同一命名空间多网关独立配置时须显式使用不同名称')
 p.add_argument('--config', type=Path, default=ROOT/'configs/gateway-observer.example.json')
 p.add_argument('--enable', action='store_true')
+p.add_argument('--omit-proxy-match', action='store_true', help='省略补丁的 match.proxy 条件')
 p.add_argument('--wasm-file', type=Path, default=ROOT/'dist/gateway-observer-v1.wasm')
 p.add_argument('--wasm-url', default='http://llm-token-stats-observer.metering.svc.cluster.local:9093/wasm/gateway-observer-v1.wasm')
 p.add_argument('--wasm-cluster', default='outbound|9093||llm-token-stats-observer.metering.svc.cluster.local')
@@ -39,6 +40,13 @@ plugin_yaml = yaml_block(config)
 if len(plugin_yaml.encode('utf-8')) > 65536:
     p.error('rendered plugin YAML exceeds 64 KiB')
 text = (ROOT/'deploy/gateway/envoyfilter.yaml').read_text()
+proxy_match = ''
+if not args.omit_proxy_match:
+    proxy = {'metadata': {'NAMESPACE': args.gateway_namespace}}
+    if args.enable:
+        proxy['proxyVersion'] = r'^1\.(1[4-9]|[2-9][0-9])\.'
+    proxy_match = yaml_block({'proxy': proxy}, indent=8)
+text = text.replace('REPLACE_PROXY_MATCH\n', proxy_match)
 text = text.replace('REPLACE_ENVOYFILTER_NAME', args.envoyfilter_name)
 # 旧 Envoy 的 ECDS 订阅持有监听器上下文；配置变化必须使用独立订阅，避免复用失效上下文。
 ecds_key = json.dumps([args.envoyfilter_name, args.gateway_namespace, config, remote], sort_keys=True)
@@ -51,7 +59,6 @@ text = text.replace('REPLACE_GATEWAY_LABELS', '\n'.join('      ' + line for line
 text = text.replace('REPLACE_GATEWAY_NAMESPACE', json.dumps(args.gateway_namespace))
 text = text.replace('REPLACE_PLUGIN_YAML', '\n'.join('                  ' + line for line in plugin_yaml.splitlines()))
 if not args.enable:
-    text = '\n'.join(line for line in text.split('\n') if 'proxyVersion:' not in line)
     start = text.index('    - applyTo: EXTENSION_CONFIG')
     end = text.index('    - applyTo: HTTP_FILTER')
     text = text[:start] + text[end:]

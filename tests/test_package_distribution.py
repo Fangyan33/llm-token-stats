@@ -14,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import package_distribution as bundle
+from reload_gateway_filter import extension
 
 
 class DistributionTests(unittest.TestCase):
@@ -173,8 +174,9 @@ class DistributionTests(unittest.TestCase):
         self.assertIn('"config": |\n    a\n    b\n', text)
         self.assertIn('"enabled": false\n', text)
 
-    def test_gateway_outputs_use_workload_selector_without_static_identity(self):
-        args = self.args('--namespace', 'isolated', '--gateway-label', 'app=ai-gateway',
+    def test_gateway_outputs_use_workload_selector_without_proxy_match(self):
+        args = self.args('--namespace', 'isolated', '--gateway-namespace', 'gateway-test',
+                         '--gateway-label', 'app=ai-gateway',
                          '--envoyfilter-name', 'llm-token-stats-envoyfilter-wasm-canary',
                          '--accepted-request-host', 'API.Corp.internal.',
                          '--accepted-request-host', '*.Corp.internal.')
@@ -186,20 +188,23 @@ class DistributionTests(unittest.TestCase):
             names = []
             for mode in ('disabled', 'enabled'):
                 text = (output / 'gateway' / mode / 'envoyfilter.yaml').read_text()
-                names.append(decode_yaml(text)['metadata']['name'])
+                resource = decode_yaml(text)
+                names.append(resource['metadata']['name'])
                 self.assertNotIn('REPLACE_', text)
                 self.assertNotIn('RENDER_', text)
                 self.assertNotIn('Template only', text)
-                self.assertIn('proxy:\n          metadata:\n            NAMESPACE: \"istio-system\"', text)
-                self.assertNotIn('            NAME:', text)
-                self.assertEqual(decode_yaml(text)['spec']['workloadSelector']['labels'], {'app': 'ai-gateway'})
-                if mode == 'enabled':
-                    self.assertIn(bundle.checksum(artifact), text)
-                    self.assertIn('llm-token-stats-observer.isolated.svc.cluster.local', text)
-                config = plugin_config(decode_yaml(text))
+                self.assertEqual(resource['metadata']['namespace'], 'gateway-test')
+                self.assertEqual(resource['spec']['workloadSelector']['labels'], {'app': 'ai-gateway'})
+                for patch in resource['spec']['configPatches']:
+                    self.assertEqual(patch['match']['context'], 'GATEWAY')
+                    self.assertNotIn('proxy', patch['match'])
+                config = plugin_config(resource)
                 self.assertEqual(config['enabled'], mode == 'enabled')
                 self.assertNotIn('gateway_instance_id', config)
                 if mode == 'enabled':
+                    self.assertEqual(extension(resource)[0], 0)
+                    self.assertIn(bundle.checksum(artifact), text)
+                    self.assertIn('llm-token-stats-observer.isolated.svc.cluster.local', text)
                     self.assertEqual(config['accepted_request_hosts'], ['api.corp.internal', '*.corp.internal'])
             self.assertEqual((output / 'envoyfilter.yaml').read_text(),
                              (output / 'gateway/disabled/envoyfilter.yaml').read_text())
@@ -267,6 +272,7 @@ class DistributionTests(unittest.TestCase):
                               (args.output / 'SHA256SUMS').read_text())
             parts = release.archive_package('v1.0.0', args.output, root / 'release')
             with tarfile.open(parts[0], 'r:gz') as archive:
+                self.assertEqual(archive.extractfile('package/README.md').read(), (ROOT / 'README.md').read_bytes())
                 self.assertEqual(archive.extractfile('package/envoyfilter.yaml').read().decode(), text)
                 for name, sql in expected_sql.items():
                     self.assertEqual(archive.extractfile('package/migrations/' + name).read().decode('utf-8'), sql)
@@ -308,7 +314,8 @@ class DistributionTests(unittest.TestCase):
                     bundle.package(args)
                 manifest = json.loads((args.output / 'manifest.json').read_text())
                 self.assertEqual(manifest['accepted_request_hosts'], ['model.example.invalid', '*.example.invalid'])
-                self.assertIn(json.dumps(manifest['accepted_request_hosts']), (args.output / 'README.md').read_text())
+                readme = args.output / 'README.md'
+                self.assertEqual(readme.read_bytes(), (ROOT / 'README.md').read_bytes())
                 expected = {'observer', 'consumer', 'usage-worker'} | (set(bundle.RUNTIME_IMAGES) if include_dependencies else set())
                 self.assertEqual(set(manifest['archived_images']), expected)
                 self.assertEqual(set(prepare.call_args.args[1]), expected)
@@ -317,6 +324,7 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(set(manifest['external_images']), set(manifest['images']) - expected)
                 sums = (args.output / 'SHA256SUMS').read_text()
                 self.assertIn(bundle.file_sha256(args.output / 'images/images.tar') + '  images/images.tar', sums)
+                self.assertIn(bundle.file_sha256(readme) + '  README.md', sums)
                 with patch.object(bundle, 'prepare_images') as prepare:
                     with self.assertRaisesRegex(ValueError, '非空'):
                         bundle.package(args)

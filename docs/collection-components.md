@@ -32,7 +32,7 @@ CI 中的 TinyGo 容器使用 Runner 的 UID/GID，并将容器内的 HOME 设�
 
 镜像版本使用 `python3 scripts/image_tag.py` 解析：当前 HEAD 有 Git tag 时取该 tag，无 tag 时取至少 12 位 commit 短 hash；多个 tag 按 Git 版本排序取最高项，历史 tag 不沿用，不兼容 Docker tag 的名称会报错。README 的服务镜像构建与 `make k8s-test` 使用同一规则；Kubernetes 测试的 topic / 消费组仍通过随机 run-id 隔离。
 
-`make package` 另构建 Observer / Consumer / usage-worker 镜像，并默认将这三个镜像保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包始终提供单节点 Kafka / Doris 的持久化部署、topic / 数据库初始化 Job、采集服务、全部 ConfigMap / Secret，以及针对网关工作负载渲染的关闭态 / 启用态 EnvoyFilter；全部为可直接 `kubectl apply` 的 YAML。包根目录的 `envoyfilter.yaml` 提供工作负载的关闭态配置，`gateway/disabled/` 与 `gateway/enabled/` 保留两种状态；Observer 就绪后再单独应用 EnvoyFilter。`manifest.json` 分别记录全部镜像引用、归档镜像和需外部准备的镜像。省略 `--accepted-request-host` 时，打包写入 `["*"]`，匹配全部合法 DNS Host；显式提供时完整覆盖默认值，可重复传入目标域名、后缀通配或 `*`，并写入两种状态的 EnvoyFilter、manifest 和包内说明。显式空名单或非法名单在镜像构建前失败。打包不访问集群，也不绑定 Pod；可通过 `PACKAGE_ARGS` 的 `--gateway-namespace`、`--gateway-label KEY=VALUE` 选择目标工作负载。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](../README.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
+`make package` 另构建 Observer / Consumer / usage-worker 镜像，并默认将这三个镜像保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包始终提供单节点 Kafka / Doris 的持久化部署、topic / 数据库初始化 Job、采集服务、全部 ConfigMap / Secret，以及针对网关工作负载渲染的关闭态 / 启用态 EnvoyFilter；全部为可直接 `kubectl apply` 的 YAML。包根目录的 `envoyfilter.yaml` 提供工作负载的关闭态配置，`gateway/disabled/` 与 `gateway/enabled/` 保留两种状态；Observer 就绪后再单独应用 EnvoyFilter。`manifest.json` 分别记录全部镜像引用、归档镜像和需外部准备的镜像。省略 `--accepted-request-host` 时，打包写入 `["*"]`，匹配全部合法 DNS Host；显式提供时完整覆盖默认值，可重复传入目标域名、后缀通配或 `*`，并写入启用态 EnvoyFilter 和 `manifest.json`。显式空名单或非法名单在镜像构建前失败。打包不访问集群，也不绑定 Pod；可通过 `PACKAGE_ARGS` 的 `--gateway-namespace`、`--gateway-label KEY=VALUE` 选择目标工作负载。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](../README.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
 
 本地栈的已发布端口统一绑定 `0.0.0.0`，可使用服务器 IP 从远端访问：
 
@@ -157,7 +157,7 @@ python3 scripts/render_gateway_filter.py \
 
 `gateway_instance_id` 由 Wasm 在插件启动时读取 Envoy 的 `node.metadata.NAMESPACE` 和 `node.metadata.NAME`，组合为 `namespace/pod-name`；配置 JSON 不再接受此字段。Istio 1.13.5 默认提供这两项元数据，身份读取无需额外修改 Pod 模板；ECDS 下载转换开关仍须按下文设置。多个副本共享同一 EnvoyFilter，各自读取实例名称，扩容或重建后无需重新渲染。标识不包含 Pod UID，同名 Pod 重建后标识不变；跨集群分析需结合 `cluster_name`。命名空间按 DNS label 校验（最多 63 字节），Pod 名称按 Kubernetes DNS subdomain 校验（总长最多 253 字节，不另限每段 63 字节）；身份缺失、非法或组合后超过现有协议的 128 字节上限时停止该插件采集，增加 `metering_gateway_identity_unavailable_total`，业务继续放行；不截断名称、不回退到固定值，也不读取客户端请求头。
 
-过滤器通过代理 `metadata.NAMESPACE` 与工作负载启动标签共同匹配，根配置命名空间中的资源也不会跨命名空间生效。资源默认名称为 `llm-token-stats-envoyfilter-wasm`，不自动追加摘要；同一命名空间多网关需要独立配置时，渲染和打包须通过 `--envoyfilter-name` 显式指定不同名称。自定义名称必须以 `llm-token-stats-` 开头且为不超过 63 字符的 DNS 标签；启用态和关闭态名称相同，选择器变更会更新同名对象。默认 `istio-system`、`istio=ingressgateway`，通过 `--gateway-label` 可替换默认标签。Wasm 使用远程 URL、HTTP 集群和实际文件 SHA-256 加载；模板插在 router 前，要求 ext_authz 已在它之前，以真实 config_dump 核验。每 Worker 一份 Root；生产热更新及回退仍需完成灰度验收。从旧版迁移先移除按 UID 命名或固定名 `gateway-observer` 的过滤器，避免新旧重复安装。
+独立渲染默认通过代理 `metadata.NAMESPACE` 与工作负载启动标签共同匹配，以便将根配置命名空间中的资源限制在目标命名空间。`make package` 生成的 EnvoyFilter 按工作负载标签匹配，位于根配置命名空间时也会匹配其他命名空间的同标签网关。资源默认名称为 `llm-token-stats-envoyfilter-wasm`，不自动追加摘要；同一命名空间多网关需要独立配置时，渲染和打包须通过 `--envoyfilter-name` 显式指定不同名称。自定义名称必须以 `llm-token-stats-` 开头且为不超过 63 字符的 DNS 标签；启用态和关闭态名称相同，选择器变更会更新同名对象。默认 `istio-system`、`istio=ingressgateway`，通过 `--gateway-label` 可替换默认标签。Wasm 使用远程 URL、HTTP 集群和实际文件 SHA-256 加载；模板插在 router 前，要求 ext_authz 已在它之前，以真实 config_dump 核验。每 Worker 一份 Root；生产热更新及回退仍需完成灰度验收。从旧版迁移先移除按 UID 命名或固定名 `gateway-observer` 的过滤器，避免新旧重复安装。
 
 Istio 的 `outbound|端口|子集|服务DNS` 是路由集群名，不能原样作为 Go gRPC 服务的 HTTP/2 `:authority`。插件保持 `cluster_name` 不变，自动将这类集群的 authority 设置为 `服务DNS:端口`；普通本地集群名保持原值，不改变集群 TLS/SNI。自定义 ext_authz 若同样使用 Istio 集群名，必须在其 `grpc_service.envoy_grpc.authority` 显式填写有效服务 DNS。
 
@@ -191,7 +191,7 @@ sha256sum dist/gateway-observer-v1.wasm dist/gateway-observer.download.wasm
 
 网关通过 ECDS 使用原生 `code.remote` 加载，下载超时 5 秒、额外重试 0 次，设置 `fail_open: true` 和 `nack_on_code_cache_miss: true`。HTTP 过滤器配置 Lua 透传默认值及 `apply_default_config_without_warming: true`，首次下载不会阻塞监听器；后续 ECDS 更新被拒绝则保留上一份有效配置。关闭态直接安装 Lua，不依赖 Wasm。
 
-当前 ECDS 候选验收网关使用原始 `istio/proxyv2:1.14.6`（Envoy 1.22.7-dev）；1.13.x 已复现宿主崩溃，不作为 ECDS 启用版本。启用补丁以 `proxyVersion` 排除 1.13.x，旧代理继续业务转发但不安装采集；关闭态 Lua 适用于旧代理。本地控制面仍为 1.13.5，仅是隔离兼容性评估，不代表生产混合版本受支持。生产应选择受支持的完整 Istio 版本组合并完成 G0–G5。
+当前 ECDS 候选验收网关使用原始 `istio/proxyv2:1.14.6`（Envoy 1.22.7-dev）。1.13.x 已复现宿主崩溃，关闭态 Lua 适用于旧代理。独立渲染的启用补丁默认以 `proxyVersion` 排除 1.13.x。应用分发包中的启用清单前，须确认所有匹配网关均使用兼容 ECDS 的代理版本。本地控制面仍为 1.13.5，仅用于隔离兼容性评估。生产应选择受支持的完整 Istio 版本组合并完成 G0–G5。
 
 目标网关需设置 `ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false` 并完成滚动，否则 Istio 1.13.5 默认由 Agent 下载并重写为本地文件，不能据 YAML 中的 outbound 集群推断实际下载路径。开关影响同一网关上的所有 ECDS 远程 Wasm，须核对其他插件。为使重推命令能确认加载，在 Pod 的 `proxy.istio.io/config` 中将 `.*extension_config_discovery.*` 合并到 `proxyStatsMatcher.inclusionRegexps`，保留既有设置并完成滚动；旧版默认统计匹配规则不导出这些指标。下载集群默认是 `outbound|9093||llm-token-stats-observer.metering.svc.cluster.local`，保留网格 mTLS；采集 gRPC 仍使用 9090 的 HTTP/2 集群。下载端口默认 ClusterIP，Observer 本身不终止 TLS、不提供下载鉴权。
 

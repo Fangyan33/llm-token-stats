@@ -21,10 +21,11 @@ class ReloadTests(unittest.TestCase):
                     {'applyTo': 'HTTP_FILTER', 'match': {'proxy': {'metadata': {'NAMESPACE': 'test'}}},
                      'patch': {'value': {'name': 'llm-token-stats-test', 'config_discovery': {}}}}]}}
 
-    def test_rejects_disabled_foreign_and_unscoped_configs(self):
+    def test_rejects_disabled_and_inconsistently_scoped_configs(self):
         original = self.resource()
         for mutate in (lambda r: r['spec'].update(configPatches=[]),
                        lambda r: r['spec']['configPatches'][0]['patch']['value']['typed_config']['config'].update(fail_open=False),
+                       lambda r: r['spec']['configPatches'][0]['match'].pop('proxy'),
                        lambda r: r['spec']['configPatches'][0]['match']['proxy']['metadata'].update(NAMESPACE='other')):
             resource = copy.deepcopy(original)
             mutate(resource)

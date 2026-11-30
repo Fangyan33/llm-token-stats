@@ -13,10 +13,7 @@ REPLACE_GATEWAY_LABELS
     - applyTo: EXTENSION_CONFIG
       match:
         context: GATEWAY
-        proxy:
-          metadata:
-            NAMESPACE: REPLACE_GATEWAY_NAMESPACE
-          proxyVersion: '^1\.(1[4-9]|[2-9][0-9])\.'
+REPLACE_PROXY_MATCH
       patch:
         operation: ADD
         value:
@@ -50,10 +47,7 @@ REPLACE_PLUGIN_YAML
     - applyTo: HTTP_FILTER
       match:
         context: GATEWAY
-        proxy:
-          metadata:
-            NAMESPACE: REPLACE_GATEWAY_NAMESPACE
-          proxyVersion: '^1\.(1[4-9]|[2-9][0-9])\.'
+REPLACE_PROXY_MATCH
         listener:
           filterChain:
             filter:

@@ -107,13 +107,13 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
 
 镜像构建使用本仓库 Kubernetes 测试所用的 host 网络，并传入代理环境变量；需要切换网络时可指定 `--build-network default`。服务镜像版本取自当前 Git tag / commit hash，Wasm 随 Observer 镜像分发。包内还包含镜像 ID、Wasm 摘要和全包文件校验和。输出目录非空时，打包脚本会拒绝覆盖，可通过 `PACKAGE_DIR` 指定新目录。
 
-包内 `k8s/` 包含已渲染的完整 YAML：Namespace、持久化的单节点 Kafka / Doris、Observer / Consumer Deployment 与 Service、全部 ConfigMap / Secret、Kafka topic 初始化 Job，以及 Doris `001/002/003` 迁移和初始化 Job。
+包内 `k8s/` 包含已渲染的完整 YAML：Namespace、持久化的单节点 Kafka / Doris、Observer StatefulSet、Consumer Deployment 与 Service、全部 ConfigMap / Secret、Kafka topic 初始化 Job，以及 Doris `001/002/003` 迁移和初始化 Job。
 
 包根目录 `migrations/` 另提供 `001_init.sql`、`002_consumer_coordination.sql`、`003_usage_summaries.sql` 三个独立 DDL 文件，按此顺序执行。库名按打包参数 `--database` 渲染，副本分配沿用目标库及集群策略，三个文件均纳入 `SHA256SUMS`。
 
 启用归属查询 API 时，`service_lookup.credential_env` 只填写环境变量名 `METERING_SERVICE_LOOKUP_TOKEN`，真实密钥放入 `llm-token-stats-observer-lookups` Secret 的同名键；不要将密钥直接填进 `credential_env`。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，URI 为空时无需提供凭据。修改 ConfigMap / Secret 后重启 Observer。
 
-Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认使用集群 StorageClass，可通过 `--storage-class` 和 `--kafka-storage`、`--doris-fe-storage`、`--doris-be-storage` 调整。分发配置使用明文 Kafka、Doris root 空密码和 `dev` 环境标识，适用于受控开发环境。生产环境的独立基础设施和认证配置见下文。
+Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认使用集群 StorageClass，可通过 `--storage-class` 和 `--observer-storage`、`--kafka-storage`、`--doris-fe-storage`、`--doris-be-storage` 调整。分发配置使用明文 Kafka、Doris root 空密码和 `dev` 环境标识，适用于受控开发环境。生产环境的独立基础设施和认证配置见下文。
 
 部署复用目标集群已有的 Istio 和网关。打包不访问 Kubernetes，也不读取当前 context，不绑定 Pod 名称、UID 或副本数。通过 `--gateway-namespace` 和可重复的 `--gateway-label KEY=VALUE` 指定目标工作负载，默认 `istio-system`、`istio=ingressgateway`；显式标签替换默认选择器，多个标签同时匹配。目标网关需显式设置 `ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false` 并完成一次滚动，保留 Envoy outbound 集群的 mTLS 下载；此开关影响该网关上的所有 ECDS 远程 Wasm，部署前核对其他插件。
 
@@ -135,7 +135,7 @@ kubectl apply -f k8s/
 kubectl -n metering wait --for=condition=complete \
   job/llm-token-stats-kafka-init job/llm-token-stats-doris-init --timeout=20m
 kubectl -n metering rollout status deployment/llm-token-stats-consumer --timeout=5m
-kubectl -n metering rollout status deployment/llm-token-stats-observer --timeout=5m
+kubectl -n metering rollout status statefulset/llm-token-stats-observer --timeout=5m
 
 # 先应用汇总的关闭态 EnvoyFilter，确认 Wasm 下载摘要与过滤器顺序后启用。
 kubectl apply -f envoyfilter.yaml
@@ -192,6 +192,10 @@ Observer 镜像将同一份 `dist/gateway-observer-v1.wasm` 放在 `/usr/share/m
   "file": "/usr/share/metering/wasm/gateway-observer-v1.wasm"
 }
 ```
+
+Observer 每个副本独占 RWO PVC（默认 20Gi），使用 SQLite 保存已刷盘的事件。Kafka 确认后按记录回收；刷盘前故障仍可能漏采。通过 `metering_spool_pending_events`、`metering_spool_pending_bytes`、`metering_spool_oldest_age_ms` 观察积压，通过 `metering_producer_dropped_total`、`metering_spool_retry_total` 和 `metering_spool_reclaimed_total` 区分入口损失、投递重试和回收。
+
+从旧 Deployment 升级时先创建 headless Service 和 StatefulSet，保留旧业务 Service 的选择器。等待新 Pod Ready，通过其独立地址发送采集并确认刷盘、回收，再将原业务 Service 选择器切换到 `app=llm-token-stats-observer-spool`。同步更新按 Pod 标签匹配的网格和网络策略。等旧 Pod 的活动观察和在途记录清零再下线旧 Deployment。缩容前先让目标序号停止接收新连接、排空活跃流和磁盘积压，再减少副本数并保留 PVC。删除 PVC 会删除其中的待发事件。
 
 下载接口为 `GET/HEAD /wasm/gateway-observer-v1.wasm`，仅提供这一文件，默认集群地址为 `http://llm-token-stats-observer.metering.svc.cluster.local:9093/wasm/gateway-observer-v1.wasm`。下载服务不调用 Kafka，最多允许 8 个并发下载，超限返回 503；读头超时为 3 秒，写超时为 30 秒。启用下载服务后，文件不可读、Wasm 文件头非法或端口绑定失败都会阻止 Observer 启动。
 
@@ -433,7 +437,7 @@ PY
 kubectl apply -f "$DEPLOY_DIR/consumer.yaml"
 kubectl -n metering rollout status deployment/llm-token-stats-consumer --timeout=5m
 kubectl apply -f "$DEPLOY_DIR/observer.yaml"
-kubectl -n metering rollout status deployment/llm-token-stats-observer --timeout=5m
+kubectl -n metering rollout status statefulset/llm-token-stats-observer --timeout=5m
 kubectl -n metering get pods,svc
 ```
 

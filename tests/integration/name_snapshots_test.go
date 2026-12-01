@@ -131,7 +131,7 @@ func testNamesThroughKafkaToDoris(t *testing.T, secure, cached bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	h := &health.State{}
-	sink, err := producer.New(ctx, config.Kafka{Brokers: []string{"llm-token-stats-kafka:9092"}, Topic: "llm-metering-development"}, h, func() { t.Error("producer watchdog") })
+	sink, err := producer.New(ctx, config.Kafka{SpoolDir: t.TempDir(), Brokers: []string{"llm-token-stats-kafka:9092"}, Topic: "llm-metering-development"}, h, func() { t.Error("producer watchdog") })
 	if err != nil {
 		t.Fatal(err)
 	}

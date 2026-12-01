@@ -259,10 +259,11 @@ class Harness:
             require((ROOT / 'dist' / name).is_file(), '请先执行 make build wasm k8s-test-build')
 
     def start_infrastructure(self):
-        manifest = k8s_integration.infrastructure(self.namespace)
+        partition_fault = 'deployment' in self.selection['selected_groups']
+        manifest = k8s_integration.infrastructure(self.namespace, partition_fault)
         write_json(self.output / 'infrastructure.json', manifest)
         self.apply(manifest)
-        for name in ('kafka', 'doris'):
+        for name in (('kafka', 'doris', 'kafka-secondary') if partition_fault else ('kafka', 'doris')):
             self.kubectl('-n', self.namespace, 'rollout', 'status', 'deployment/llm-token-stats-' + name,
                          '--timeout=240s', timeout=255)
         def ready():
@@ -309,7 +310,7 @@ class Harness:
             raw = self.kubectl('create', '--dry-run=client', '-f', 'deploy/' + name + '/' + name + '.yaml', '-o', 'json')
             for resource in decode_resources(raw):
                 resource['metadata']['namespace'] = self.namespace
-                if resource['kind'] == 'Deployment':
+                if resource['kind'] in ('Deployment', 'StatefulSet'):
                     template = resource['spec']['template']
                     template['metadata']['annotations'] = {'proxy.istio.io/config': '{"concurrency":2}'}
                     spec = template['spec']
@@ -318,7 +319,7 @@ class Harness:
                     container['resources'] = {'requests': {'cpu': '50m', 'memory': '64Mi'},
                                               'limits': {'cpu': '1', 'memory': '256Mi'}}
                     container['env'] = [e for e in container.get('env', []) if e['name'] in ('POD_UID', 'LOG_LEVEL')]
-                    container['volumeMounts'] = [v for v in container['volumeMounts'] if v['name'] == 'config']
+                    container['volumeMounts'] = [v for v in container['volumeMounts'] if v['name'] in ('config','llm-token-stats-spool')]
                     spec['volumes'] = [v for v in spec['volumes'] if v['name'] == 'config']
                 resources.append(resource)
             resources.append({'apiVersion': 'v1', 'kind': 'ConfigMap',
@@ -496,7 +497,7 @@ class Harness:
             rows = [line.split('\t') for line in self.sql(sql).splitlines()]
             return rows if len(rows) >= 6 else None
         rows = wait_for('Kubernetes Consumer 写入 Doris', events, 90)
-        producers = {p['metadata']['uid'] for p in self.pods('llm-token-stats-observer')}
+        producers = {p['metadata']['uid'] for p in self.pods('llm-token-stats-observer-spool')}
         validate_events(results, rows, gateway_instance_id or self.gateway_instance_id, producers, self.topic)
         require(all(row[18] == self.args.kind_cluster for row in rows), '集群配置未固定')
         raw = self.sql('SELECT event_json FROM metering.events_raw WHERE logical_request_id IN (' + ids + ');')
@@ -605,7 +606,7 @@ class Harness:
     def verify_pods(self, gateway_replicas=1):
         pods = [p for p in self.get('-n', self.namespace, 'get', 'pods')['items']
                 if p['metadata'].get('labels', {}).get('app') in
-                ('llm-token-stats-observer', 'llm-token-stats-consumer', 'llm-token-stats-collection-fixture', 'llm-token-stats-wasm-gateway')]
+                ('llm-token-stats-observer-spool', 'llm-token-stats-consumer', 'llm-token-stats-collection-fixture', 'llm-token-stats-wasm-gateway')]
         require(len(pods) == 4 + gateway_replicas, '测试 Pod 数量与 Observer/Consumer/fixture/网关副本数不符')
         for pod in pods:
             statuses = pod['status'].get('containerStatuses', [])
@@ -616,7 +617,7 @@ class Harness:
                 require(len(spec['containers']) == 1 and spec['containers'][0]['image'] == 'docker.io/' + self.proxy_image,
                         '采集网关必须使用指定的原始 ' + self.proxy_image + ' 镜像')
                 require('wasm' not in json.dumps(spec.get('volumes', [])), '网关不得挂载 Wasm')
-            if pod['metadata']['labels'].get('app') == 'llm-token-stats-observer':
+            if pod['metadata']['labels'].get('app') == 'llm-token-stats-observer-spool':
                 digest = self.kubectl('-n', self.namespace, 'exec', pod['metadata']['name'], '-c', 'observer',
                                       '--', 'sha256sum', '/usr/share/metering/wasm/gateway-observer-v1.wasm').split()[0]
                 require(digest == self.sha, 'Observer 副本内 Wasm 摘要不一致')
@@ -650,11 +651,12 @@ class Harness:
                      'llm-token-stats-kafka', 'llm-token-stats-doris', 'llm-token-stats-e2e-observer', 'llm-token-stats-e2e-consumer', 'llm-token-stats-e2e-fixture'):
             with contextlib.suppress(Exception):
                 (self.output / (name + '.log')).write_text(self.kubectl(
-                    '-n', self.namespace, 'logs', 'deployment/' + name, '--all-containers=true', '--tail=100'))
+                    '-n', self.namespace, 'logs', ('statefulset/' if name.endswith('-observer') else 'deployment/') + name, '--all-containers=true', '--tail=100'))
 
     def prepare_mesh(self):
         self.topic, self.group = isolated_names(self.run_id)
-        self.kafka('topics', '--create', '--topic', self.topic, '--partitions', '3', '--replication-factor', '1',
+        placement = ['--replica-assignment', '1,2,1'] if 'deployment' in self.selection['selected_groups'] else ['--partitions','3','--replication-factor','1']
+        self.kafka('topics', '--create', '--topic', self.topic, *placement,
                    '--config', 'retention.ms=86400000')
         for name in MIGRATIONS:
             self.sql((ROOT / 'migrations/doris/metering' / name).read_text())
@@ -662,12 +664,108 @@ class Harness:
         write_json(self.output / 'resources.json', manifest)
         self.apply(manifest)
         for name in ('llm-token-stats-observer', 'llm-token-stats-consumer', 'llm-token-stats-collection-fixture', 'llm-token-stats-wasm-gateway'):
-            print('等待 Kubernetes Deployment 就绪：' + name, flush=True)
-            self.kubectl('-n', self.namespace, 'rollout', 'status', 'deployment/' + name,
+            print('等待 Kubernetes 工作负载就绪：' + name, flush=True)
+            self.kubectl('-n', self.namespace, 'rollout', 'status', ('statefulset/' if name.endswith('-observer') else 'deployment/') + name,
                           '--timeout=180s', timeout=195)
         resource = self.render_filter()
         self.wait_wasm()
         return resource
+
+    def check_spool_recovery(self):
+        app = 'llm-token-stats-observer-spool'
+        pods = self.pods(app)
+        old_uids = {p['metadata']['uid'] for p in pods}
+
+        def pending():
+            total = 0
+            for pod in self.pods(app):
+                metrics = self.kubectl('-n', self.namespace, 'exec', pod['metadata']['name'], '-c', 'observer',
+                                       '--', 'wget', '-qO-', 'http://127.0.0.1:9091/metrics')
+                match = re.search(r'^metering_spool_pending_events (\d+)$', metrics, re.M)
+                require(match, '缺少待发记录指标')
+                total += int(match[1])
+            return total
+
+        wait_for('故障前积压清空', lambda: pending() == 0, 60)
+        @contextlib.contextmanager
+        def paused(broker):
+            # Signal sent inside a PID namespace can be ignored by PID 1. Pause
+            # exactly the broker container belonging to this run from its kind node.
+            name = 'llm-token-stats-' + broker
+            pod, = self.pods(name)
+            container, = [c for c in pod['status']['containerStatuses'] if c['name'] == name]
+            runtime, cid = container['containerID'].split('://', 1)
+            require(runtime == 'containerd' and re.fullmatch('[0-9a-f]{64}', cid), '未知容器运行时')
+            command = ['docker', 'exec', pod['spec']['nodeName'], 'ctr', '-n', 'k8s.io', 'tasks']
+            run([*command, 'pause', cid])
+            try:
+                yield
+            finally:
+                run([*command, 'resume', cid])
+
+        def traffic(count):
+            ids = [str(uuid.uuid4()) for _ in range(count)]
+            with self.forwarding():
+                for request_id in ids:
+                    status, _, _ = self.request('/v1/chat/completions', {'model': 'fixture', 'stream': False,
+                                                'messages': [{'role': 'user', 'content': 'spool test'}]}, request_id)
+                    require(status == 200, 'Kafka 不可写时业务失败')
+            return ids
+
+        def received(ids):
+            quoted = ','.join("'" + value + "'" for value in ids)
+            return self.sql('SELECT logical_request_id,event_type FROM metering.events_raw WHERE logical_request_id IN (' + quoted + ');').splitlines()
+
+        with paused('kafka-secondary'):
+            partial = traffic(24)
+            wait_for('单分区故障时健康分区仍投递', lambda: pending() > 0 and 0 < len(received(partial)) < 48, 90)
+        wait_for('单分区恢复后补齐', lambda: sorted(received(partial)) == sorted(i + '\t' + t for i in partial for t in ('request_started','usage_observed')), 180)
+        wait_for('单分区积压清空', lambda: pending() == 0, 60)
+        with paused('kafka-secondary'), paused('kafka'):
+            ids = traffic(3)
+            wait_for('六条采集事件刷盘', lambda: pending() == 6, 60)
+            self.kubectl('-n', self.namespace, 'delete', 'pod', *[p['metadata']['name'] for p in pods])
+            self.kubectl('-n', self.namespace, 'rollout', 'status', 'statefulset/llm-token-stats-observer', '--timeout=180s')
+            require(old_uids.isdisjoint(p['metadata']['uid'] for p in self.pods(app)), 'Observer Pod 未替换')
+            wait_for('新 Pod 接回原卷积压', lambda: pending() == 6, 60)
+        wait_for('恢复后六条事件全部写入 Doris', lambda: sorted(received(ids)) == sorted(i + '\t' + t for i in ids for t in ('request_started','usage_observed')), 180)
+        wait_for('补发后积压清空', lambda: pending() == 0, 60)
+        return ids
+
+    def check_spool_capacity(self):
+        name = 'llm-token-stats-observer'
+        limited = name + '-limited'
+        data = self.get('-n', self.namespace, 'get', 'configmap', name)['data']
+        cfg = json.loads(data['observer.json'])
+        cfg['kafka']['spool_max_bytes'] = 1
+        self.apply({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': limited, 'namespace': self.namespace},
+                    'data': {'observer.json': json.dumps(cfg)}})
+
+        def use_config(config):
+            patch = {'spec': {'template': {'spec': {'volumes': [{'name': 'config', 'configMap': {'name': config}}]}}}}
+            self.kubectl('-n', self.namespace, 'patch', 'statefulset', name, '-p', json.dumps(patch))
+            self.kubectl('-n', self.namespace, 'rollout', 'status', 'statefulset/' + name, '--timeout=180s', timeout=195)
+
+        def dropped():
+            total = 0
+            for pod in self.pods(name + '-spool'):
+                raw = self.kubectl('-n', self.namespace, 'exec', pod['metadata']['name'], '-c', 'observer',
+                                   '--', 'wget', '-qO-', 'http://127.0.0.1:9091/metrics')
+                match = re.search(r'^metering_producer_dropped_total (\d+)$', raw, re.M)
+                total += int(match[1]) if match else 0
+            return total
+
+        try:
+            use_config(limited)
+            with self.forwarding():
+                for _ in range(3):
+                    status, _, _ = self.request('/v1/chat/completions', {'model': 'fixture', 'stream': False,
+                                                'messages': [{'role': 'user', 'content': 'quota test'}]}, str(uuid.uuid4()))
+                    require(status == 200, '待发磁盘额度不足影响业务')
+            wait_for('六条未刷盘事件被计数', lambda: dropped() == 6, 60)
+        finally:
+            use_config(name)
+        return {'dropped_events': 6, 'forwarded_requests': 3}
 
     def check_deployment(self, resource):
         with self.forwarding():
@@ -678,7 +776,9 @@ class Harness:
         consumer = self.check_consumer()
         print('验证同一 EnvoyFilter 自动覆盖扩容后的网关副本', flush=True)
         gateway_scaling = self.check_gateway_scale()
-        return {'consumer': consumer, 'requests': results, 'ignored_requests': ignored,
+        recovered = self.check_spool_recovery()
+        capacity = self.check_spool_capacity()
+        return {'spool_capacity': capacity, 'spool_recovered': recovered, 'consumer': consumer, 'requests': results, 'ignored_requests': ignored,
                 'gateway_scaling': gateway_scaling}
 
     def run_group(self, summary, group, check):

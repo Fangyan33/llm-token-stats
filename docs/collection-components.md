@@ -290,7 +290,7 @@ LOG_LEVEL=debug ./dist/usage-worker --config configs/usage-worker.local.json --o
 # Compose 将宿主 LOG_LEVEL 传给这三个服务及 gateway，配置变化后重新创建容器
 LOG_LEVEL=debug docker compose -f deploy/local/compose.yaml up -d observer consumer gateway
 # Kubernetes 环境变量变更会触发 Deployment 滚动
-kubectl --context CONTEXT -n metering set env deployment/llm-token-stats-observer LOG_LEVEL=debug
+kubectl --context CONTEXT -n metering set env statefulset/llm-token-stats-observer LOG_LEVEL=debug
 kubectl --context CONTEXT -n metering set env deployment/llm-token-stats-consumer LOG_LEVEL=debug
 kubectl --context CONTEXT -n metering set env cronjob/llm-token-stats-usage-worker LOG_LEVEL=debug
 ```
@@ -315,6 +315,8 @@ Kafka Producer 使用以下实例配置，应用 pending 与 franz-go 采用相�
 
 | kafka 字段 | 默认值 | 含义 |
 | --- | ---: | --- |
+| spool_dir | /var/lib/llm-token-stats/observer | 本副本独占的持久卷目录 |
+| spool_max_bytes | 17179869184 | 待发 key 和事件总字节上限，另需为数据库页面、索引和 WAL 留空间 |
 | producer_max_records | 16384 | 待投递事件总条数，JSON 编码前领取槽 |
 | producer_max_bytes | 67108864 | 待投递 key/value 总字节 |
 | producer_batch_bytes | 1048576 | native 单分区批次上限，不超过总字节上限 |

@@ -36,7 +36,7 @@ Observer 默认对两个接口分别缓存完整成功结果 30 分钟；仅瞬�
 1. `request_started`：Observer 接到有效请求开始观察消息后尝试发送。它说明观察到请求开始，不包含 token 用量。
 2. `usage_observed`：Observer 定稿时尝试发送，合并用量和网关可观察的终态。即使 token 未知或没有收到有效的网关 End，也可能发送这条事件。
 
-两条事件独立发送，可能只有一条到达；开启请求体采集后 start 等待冻结归属和计数结果，可能晚于 usage，只发送一次且不补写同 ID；下游不能要求先看到 start 才处理 usage，也不能把 start 和 usage 算成两次模型调用。Kafka 重放可能带来物理重复。唯一请求标识是 `observation_id`，事件级标识是 `event_id`；`x_request_id` 仅供辅助排查。
+两条事件独立发送，可能只有一条到达；开启请求体采集后 start 等待冻结归属和计数结果，可能晚于 usage，只生成一次，补发沿用相同 ID 和字节；下游不能要求先看到 start 才处理 usage，也不能把 start 和 usage 算成两次模型调用。Kafka 重放可能带来物理重复。唯一请求标识是 `observation_id`，事件级标识是 `event_id`；`x_request_id` 仅供辅助排查。
 
 ### 1.1 `observation_id` 由 Observer 生成
 

@@ -2,6 +2,7 @@ package producer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"github.com/Fangyan33/llm-token-stats/internal/config"
 	"github.com/Fangyan33/llm-token-stats/internal/events"
@@ -19,19 +20,23 @@ import (
 
 type Sink interface{ Emit(*events.Event) }
 type Producer struct {
-	mu           sync.Mutex
-	c            *kgo.Client
-	pending      map[*kgo.Record]pendingRecord
-	pendingCount int
-	pendingBytes int64
-	closed       bool
-	cfg          config.Kafka
-	h            *health.State
-	fatal        func()
-}
-type pendingRecord struct {
-	at    time.Time
-	bytes int64
+	mu                   sync.Mutex
+	c                    *kgo.Client
+	pending              map[*kgo.Record]time.Time
+	pendingCount         int
+	pendingBytes         int64
+	closed               bool
+	cfg                  config.Kafka
+	h                    *health.State
+	fatal                func()
+	db                   *sql.DB
+	lock                 *os.File
+	input                chan *kgo.Record
+	results              chan delivery
+	stop, done           chan struct{}
+	diskCount, diskBytes int64
+	inflightCount        int
+	inflightBytes        int64
 }
 
 func Options(k config.Kafka) ([]kgo.Opt, error) {
@@ -61,13 +66,18 @@ func New(ctx context.Context, cfg config.Kafka, h *health.State, fatal func()) (
 	if err := cfg.ProducerDefaults(); err != nil {
 		return nil, err
 	}
-	p := &Producer{cfg: cfg, h: h, fatal: fatal, pending: map[*kgo.Record]pendingRecord{}}
+	p := &Producer{cfg: cfg, h: h, fatal: fatal, pending: map[*kgo.Record]time.Time{}}
 	c, err := p.client()
 	if err != nil {
 		return nil, err
 	}
 	p.c = c
 	logging.Info("kafka_producer_configured", "topic", cfg.Topic, "broker_count", len(cfg.Brokers))
+	if err := p.openSpool(); err != nil {
+		c.Close()
+		return nil, err
+	}
+	go p.run()
 	go p.watch(ctx)
 	return p, nil
 }
@@ -82,12 +92,10 @@ func (p *Producer) client() (*kgo.Client, error) {
 func (p *Producer) Emit(e *events.Event) {
 	// Claim the record slot before JSON encoding, so a full sink does no work.
 	p.mu.Lock()
-	if p.closed || p.c == nil || p.pendingCount >= p.cfg.ProducerMaxRecords {
+	if p.closed || p.pendingCount >= p.cfg.ProducerMaxRecords {
 		reason := "record_limit"
 		if p.closed {
 			reason = "producer_closed"
-		} else if p.c == nil {
-			reason = "client_unavailable"
 		}
 		pending := p.pendingCount
 		p.mu.Unlock()
@@ -96,7 +104,6 @@ func (p *Producer) Emit(e *events.Event) {
 		return
 	}
 	p.pendingCount++
-	c := p.c
 	p.mu.Unlock()
 	b, err := events.Canonical(e)
 	if err != nil {
@@ -110,13 +117,11 @@ func (p *Producer) Emit(e *events.Event) {
 	r := &kgo.Record{Topic: p.cfg.Topic, Key: []byte(e.ObservationID), Value: b}
 	p.mu.Lock()
 	n := int64(len(r.Key) + len(r.Value))
-	if p.closed || p.c != c || p.pendingBytes+n > int64(p.cfg.ProducerMaxBytes) {
+	if p.closed || p.pendingBytes+n > int64(p.cfg.ProducerMaxBytes) {
 		p.pendingCount--
 		reason := "byte_limit"
 		if p.closed {
 			reason = "producer_closed"
-		} else if p.c != c {
-			reason = "client_changed"
 		}
 		pending := p.pendingBytes
 		p.mu.Unlock()
@@ -124,23 +129,22 @@ func (p *Producer) Emit(e *events.Event) {
 		logging.Warn("producer_event_dropped", "producer_capacity/bytes", "reason", reason, "pending_bytes", pending, "record_bytes", n, "limit", p.cfg.ProducerMaxBytes, "action", "drop_event")
 		return
 	}
-	p.pending[r] = pendingRecord{time.Now(), n}
 	p.pendingBytes += n
-	p.h.Gauge("producer_pending_events", int64(p.pendingCount))
-	p.h.Gauge("producer_pending_bytes", p.pendingBytes)
+	p.input <- r
 	p.mu.Unlock()
 	logging.Recovered("producer_capacity/records", "producer_capacity_recovered", "limit_kind", "records")
 	logging.Recovered("producer_capacity/bytes", "producer_capacity_recovered", "limit_kind", "bytes")
+}
+func (p *Producer) send(c *kgo.Client, row delivery, r *kgo.Record) {
+	p.mu.Lock()
+	p.pending[r] = time.Now()
+	p.mu.Unlock()
 	c.TryProduce(context.Background(), r, func(r *kgo.Record, err error) {
 		p.mu.Lock()
-		if rec, ok := p.pending[r]; ok {
-			delete(p.pending, r)
-			p.pendingCount--
-			p.pendingBytes -= rec.bytes
-		}
-		p.h.Gauge("producer_pending_events", int64(p.pendingCount))
-		p.h.Gauge("producer_pending_bytes", p.pendingBytes)
+		delete(p.pending, r)
 		p.mu.Unlock()
+		row.ok = err == nil
+		p.results <- row
 		if err == nil {
 			p.h.Count("producer_success")
 			logging.Recovered("producer_delivery/"+strconv.Itoa(int(r.Partition)), "producer_delivery_recovered", "topic", p.cfg.Topic)
@@ -168,69 +172,93 @@ func (p *Producer) Emit(e *events.Event) {
 	})
 }
 func (p *Producer) watch(ctx context.Context) {
-	t := time.NewTicker(100 * time.Millisecond)
-	defer t.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	var retryAfter time.Time
 	for {
 		select {
+		case <-p.stop:
+			return
 		case <-ctx.Done():
 			p.Close()
 			return
-		case <-t.C:
+		case now := <-tick.C:
 			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				return
+			}
 			old := p.c
-			stuck := false
-			for _, rec := range p.pending {
-				if time.Since(rec.at) > time.Duration(p.cfg.ProducerWatchdogMS)*time.Millisecond {
-					stuck = true
-					break
+			if old != nil {
+				for _, sent := range p.pending {
+					if now.Sub(sent) > time.Duration(p.cfg.ProducerWatchdogMS)*time.Millisecond {
+						p.c = nil
+						break
+					}
 				}
 			}
-			if stuck {
-				p.c = nil
-			}
+			rebuild := p.c == nil
 			p.mu.Unlock()
-			if stuck {
+			if !rebuild || now.Before(retryAfter) {
+				continue
+			}
+			if old != nil {
 				p.h.Count("producer_watchdog")
 				logging.Error("producer_watchdog_rebuilding", nil, "pending_age_ms", p.cfg.ProducerWatchdogMS)
-				done := make(chan struct{})
-				go func() { old.Close(); close(done) }()
-				select {
-				case <-done:
-				case <-time.After(time.Second):
-					logging.Error("producer_watchdog_close_timeout", nil)
-					p.fatal()
+				if !p.closeClient(old) {
 					return
 				}
-				c, err := p.client()
-				if err != nil {
-					logging.Error("producer_rebuild_failed", err)
-				} else {
-					logging.Info("producer_rebuilt")
-				}
-				p.mu.Lock()
-				if !p.closed && err == nil {
-					p.c = c
-				} else if c != nil {
-					c.Close()
-				}
-				p.mu.Unlock()
 			}
+			c, err := p.client()
+			if err != nil {
+				logging.Failure("producer_rebuild_failed", "producer_rebuild", err)
+				retryAfter = now.Add(time.Second)
+				continue
+			}
+			p.mu.Lock()
+			closed := p.closed
+			if !closed {
+				p.c = c
+			}
+			p.mu.Unlock()
+			if closed {
+				p.closeClient(c)
+				return
+			}
+			logging.Info("producer_rebuilt")
 		}
+	}
+}
+
+func (p *Producer) closeClient(c *kgo.Client) bool {
+	done := make(chan struct{})
+	go func() { c.Close(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(time.Second):
+		p.fatal()
+		return false
 	}
 }
 func (p *Producer) Close() {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	p.closed = true
+	close(p.stop)
 	c := p.c
 	p.c = nil
 	p.mu.Unlock()
+	select {
+	case <-p.done:
+	case <-time.After(3 * time.Second):
+		p.fatal()
+		return
+	}
 	if c != nil {
-		done := make(chan struct{})
-		go func() { c.Close(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			p.fatal()
-		}
+		p.closeClient(c)
 	}
 }

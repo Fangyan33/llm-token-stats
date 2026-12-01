@@ -1,13 +1,18 @@
 # Render image/config/secret values before use. Kafka config references mounted CA.
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata: {name: llm-token-stats-observer, namespace: metering}
 spec:
+  serviceName: llm-token-stats-observer-headless
+  volumeClaimTemplates:
+    - metadata: {name: llm-token-stats-spool}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 20Gi}}}
   replicas: 2
-  selector: {matchLabels: {app: llm-token-stats-observer}}
+  selector: {matchLabels: {app: llm-token-stats-observer-spool}}
   template:
-    metadata: {labels: {app: llm-token-stats-observer}}
+    metadata: {labels: {app: llm-token-stats-observer-spool}}
     spec:
+      securityContext: {fsGroup: 65532}
       containers:
         - name: observer
           image: REPLACE_OBSERVER_IMAGE_DIGEST
@@ -28,7 +33,7 @@ spec:
           resources: {requests: {cpu: '2', memory: 2Gi}, limits: {cpu: '8', memory: 12Gi}}
           readinessProbe: {httpGet: {path: /readyz, port: health}}
           livenessProbe: {httpGet: {path: /livez, port: health}}
-          volumeMounts: [{name: config, mountPath: /config, readOnly: true}, {name: kafka-tls, mountPath: /secrets/kafka, readOnly: true}]
+          volumeMounts: [{name: llm-token-stats-spool, mountPath: /var/lib/llm-token-stats/observer}, {name: config, mountPath: /config, readOnly: true}, {name: kafka-tls, mountPath: /secrets/kafka, readOnly: true}]
       volumes:
         - name: config
           configMap: {name: llm-token-stats-observer}
@@ -39,5 +44,13 @@ apiVersion: v1
 kind: Service
 metadata: {name: llm-token-stats-observer, namespace: metering}
 spec:
-  selector: {app: llm-token-stats-observer}
+  selector: {app: llm-token-stats-observer-spool}
+  ports: [{name: grpc, port: 9090, targetPort: grpc}, {name: health, port: 9091, targetPort: health}, {name: http-wasm, port: 9093, targetPort: http-wasm}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm-token-stats-observer-headless, namespace: metering}
+spec:
+  clusterIP: None
+  selector: {app: llm-token-stats-observer-spool}
   ports: [{name: grpc, port: 9090, targetPort: grpc}, {name: health, port: 9091, targetPort: health}, {name: http-wasm, port: 9093, targetPort: http-wasm}]

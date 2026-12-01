@@ -15,6 +15,8 @@ import (
 )
 
 type Kafka struct {
+	SpoolDir           string   `json:"spool_dir,omitempty"`
+	SpoolMaxBytes      int64    `json:"spool_max_bytes,omitempty"`
 	Brokers            []string `json:"bootstrap_servers"`
 	Topic              string   `json:"topic"`
 	CAFile             string   `json:"ca_file"`
@@ -31,6 +33,12 @@ type Kafka struct {
 }
 
 func (k *Kafka) ProducerDefaults() error {
+	if k.SpoolDir == "" {
+		k.SpoolDir = "/var/lib/llm-token-stats/observer"
+	}
+	if k.SpoolMaxBytes == 0 {
+		k.SpoolMaxBytes = 16 << 30
+	}
 	if k.ProducerMaxRecords == 0 {
 		k.ProducerMaxRecords = 16384
 	}
@@ -50,6 +58,7 @@ func (k *Kafka) ProducerDefaults() error {
 		k.ProducerWatchdogMS = k.ProducerDeliveryMS + 2000
 	}
 	r := &configdiag.Report{}
+	r.Number(k.SpoolMaxBytes, 1, 1<<60, "config_producer", "kafka.spool_max_bytes")
 	r.Number(int64(k.ProducerMaxRecords), 1, 1048576, "config_producer", "kafka.producer_max_records")
 	r.Number(int64(k.ProducerMaxBytes), 32768, 1<<30, "config_producer", "kafka.producer_max_bytes")
 	r.Number(int64(k.ProducerBatchBytes), 1024, 4<<20, "config_producer", "kafka.producer_batch_bytes")

@@ -36,7 +36,7 @@ def workload(name, namespace, image, ports, **container_fields):
     return [deployment, service]
 
 
-def infrastructure(namespace):
+def infrastructure(namespace, partition_fault=False):
     env = {'KAFKA_NODE_ID': '1', 'KAFKA_PROCESS_ROLES': 'broker,controller',
            'KAFKA_CONTROLLER_QUORUM_VOTERS': '1@127.0.0.1:9093',
            'KAFKA_CONTROLLER_LISTENER_NAMES': 'CONTROLLER',
@@ -52,6 +52,18 @@ def infrastructure(namespace):
                      resources={'requests': {'cpu': '100m', 'memory': '384Mi'},
                                 'limits': {'cpu': '1', 'memory': '768Mi'}},
                      readinessProbe={'tcpSocket': {'port': 9092}, 'periodSeconds': 2})
+    if partition_fault:
+        # Keep the original three-partition fixture; only partition 1 lives on broker 2.
+        items[1]['spec']['ports'].append({'name': 'controller', 'port': 9093, 'targetPort': 9093})
+        follower = 'llm-token-stats-kafka-secondary'
+        broker = dict(env, KAFKA_NODE_ID='2', KAFKA_PROCESS_ROLES='broker',
+                      KAFKA_CONTROLLER_QUORUM_VOTERS='1@llm-token-stats-kafka:9093',
+                      KAFKA_ADVERTISED_LISTENERS='PLAINTEXT://' + follower + ':9092',
+                      KAFKA_LISTENERS='PLAINTEXT://0.0.0.0:9092')
+        items += workload(follower, namespace, IMAGES[0], [9092],
+                          env=[{'name': k, 'value': v} for k, v in broker.items()],
+                          resources=items[0]['spec']['template']['spec']['containers'][0]['resources'],
+                          readinessProbe={'tcpSocket': {'port': 9092}, 'periodSeconds': 2})
     items += workload('llm-token-stats-doris', namespace, IMAGES[1], [9030, 8040],
                       env=[{'name': 'FE_HEAP', 'value': '512m'},
                            {'name': 'BE_HEAP', 'value': '256m'},
@@ -134,6 +146,9 @@ def suite_resources(root, namespace, images, proxy_image=IMAGES[2]):
             spec['volumes'] = [{'name': 'config', 'configMap': {'name': name}}]
         if component == 'consumer':
             container['envFrom'] = [{'secretRef': {'name': 'llm-token-stats-e2e-credentials'}}]
+        if component == 'observer':
+            from observer_storage import configure
+            group.append(configure(group[0], group[1], '1Gi'))
         items += group
     items.append(resource('Secret', 'llm-token-stats-e2e-credentials', namespace, stringData={
         'DORIS_DSN': 'root@tcp(llm-token-stats-doris:9030)/metering_development?timeout=10s&readTimeout=30s&writeTimeout=10s&interpolateParams=true&time_zone=%27Asia%2FShanghai%27'}))
@@ -203,7 +218,7 @@ def run_suite(harness, root, migrations, render_sql, test_names=None):
     gateway = next(item for item in manifest['items'] if item['kind'] == 'Pod')
     harness.apply({**manifest, 'items': [item for item in manifest['items'] if item is not gateway]})
     for name in ('llm-token-stats-e2e-observer', 'llm-token-stats-e2e-consumer', 'llm-token-stats-e2e-fixture'):
-        harness.kubectl('-n', harness.namespace, 'rollout', 'status', 'deployment/' + name, '--timeout=180s', timeout=195)
+        harness.kubectl('-n', harness.namespace, 'rollout', 'status', ('statefulset/' if name.endswith('-observer') else 'deployment/') + name, '--timeout=180s', timeout=195)
     harness.apply(gateway)
     harness.kubectl('-n', harness.namespace, 'wait', '--for=condition=Ready', 'pod/llm-token-stats-e2e-gateway', '--timeout=120s', timeout=135)
     manifest = job_resources(harness.namespace, harness.images['integration'], harness.images['consumer'],

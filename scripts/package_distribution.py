@@ -220,6 +220,7 @@ sql -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
 
 
 def applications(args, images):
+    from observer_storage import configure
     resources = []
     for name, replicas, ports, cpu, memory in (
             ('observer', 2, {'grpc': 9090, 'health': 9091, 'http-wasm': 9093}, '500m', '256Mi'),
@@ -245,7 +246,9 @@ def applications(args, images):
         resources.append(resource('Deployment', app, args.namespace, spec={
             'replicas': replicas, 'selector': {'matchLabels': {'app': app}}, 'template': template}))
         if name == 'observer':
-            resources.append(service(app, args.namespace, ports))
+            svc = service(app, args.namespace, ports)
+            headless = configure(resources[-1], svc, args.observer_storage, args.storage_class)
+            resources.extend([svc, headless])
     return resources
 
 
@@ -438,6 +441,7 @@ def parser():
     p.add_argument('--include-dependency-images', action='store_true',
                    help='同时归档 Kafka、Doris、Istio proxyv2 镜像；默认归档 Observer、Consumer、usage-worker')
     p.add_argument('--build-network', default='host', help='Docker 构建网络，默认 host；可指定 default')
+    p.add_argument('--observer-storage', default='20Gi')
     p.add_argument('--storage-class', help='省略时使用目标集群默认 StorageClass；空串表示手工绑定 PV')
     p.add_argument('--kafka-storage', default='10Gi')
     p.add_argument('--doris-fe-storage', default='10Gi')
@@ -454,7 +458,7 @@ def main():
         p.error('无效 Consumer group')
     if not args.cluster_name.strip() or len(args.cluster_name) > 128:
         p.error('cluster-name 必须为 1–128 字符')
-    for value in (args.kafka_storage, args.doris_fe_storage, args.doris_be_storage):
+    for value in (args.observer_storage, args.kafka_storage, args.doris_fe_storage, args.doris_be_storage):
         if not re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', value):
             p.error('存储容量必须为正整数并以 Mi、Gi 或 Ti 结尾')
     os.umask(0o077)

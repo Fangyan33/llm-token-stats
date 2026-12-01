@@ -336,32 +336,9 @@ usage 六类 token 的 value/source、raw_usage_json 安全白名单、资格及
 
 ### 6.2 Producer 策略
 
-Producer 参数统一配置在 kafka.producer_*，应用 pending 与 native 使用同一条数/字节上限；批次字节不得超过总字节，watchdog 必须晚于投递期限。Observer 共享一个 producer，每事件先非阻塞申请执行槽，默认 16384 个；无槽直接丢弃。不会创建一个等待 Kafka 恢复的应用队列。producer 内部网络在途内存仍存在，并受下面参数约束。
+每个 Observer 副本独占一个 SQLite 数据库，后台按批写入原 topic、Kafka key 和最终事件字节。WAL 使用 FULL 同步；事务提交成功后才允许投递。入口和 Kafka 在途阶段各自使用 `producer_max_records` 与 `producer_max_bytes` 约束占用。
 
-```go
-// API 基于 franz-go v1.18.1；还需加入 SeedBrokers、TLS/SASL。
-opts := []kgo.Opt{
-    kgo.RequiredAcks(kgo.AllISRAcks()),
-    kgo.DisableIdempotentWrite(),
-    kgo.RecordRetries(1),
-    kgo.UnknownTopicRetries(0),
-    kgo.ProducerLinger(5 * time.Millisecond),
-    kgo.MaxBufferedRecords(16384),
-    kgo.MaxBufferedBytes(64 << 20),
-    kgo.ProducerBatchMaxBytes(1 << 20),
-    kgo.RecordDeliveryTimeout(10 * time.Second),
-    kgo.ProduceRequestTimeout(time.Second),
-    kgo.RequestTimeoutOverhead(time.Second),
-    kgo.DialTimeout(time.Second),
-}
-// 获得槽后 TryProduce；在 promise 中释放槽。禁止失败后重新提交原事件。
-```
-
-固定 franz-go v1.18.1 的 RecordRetries 按总尝试次数比较，0 会阻止首次发送；实现使用 1，仅允许首次尝试、不重发事件。这里显式关闭 producer 幂等，是为了避免其序列号约束延后失败，业务幂等交给事件键。`RecordDeliveryTimeout` 是粗粒度期限，不是严格墙钟上限；必须测连接黑洞/元数据不可达。执行槽按 promise 完成释放，不能 context 超时就提前复用仍占客户端内存的槽。[固定配置源码](https://github.com/twmb/franz-go/blob/v1.18.1/pkg/kgo/config.go)
-
-默认 12 秒 watchdog（必须大于配置的投递期限）：发现超龄发送则进入熔断，停止接纳新事件，对当前 producer 执行有界取消/关闭，丢弃在途集合；重建 producer 后仅接收新事件。取消/关闭若不能在额外 1 秒内释放，Observer 进程退出由 Deployment 重建，不能保留旧 producer 并无限新建。该行为也属于 PoC 故障验收项。
-
-发送结果分 success、definite_failure、uncertain。超时/断连发生在已发送后通常不能证明 broker 未写入，标 uncertain，不补发。熔断恢复只恢复新采集；正常处理期限内的首次网络发送不算恢复补传。鉴权和 metadata 连接可重新建立，但不能携带已丢弃事件恢复发送。
+Kafka 使用 `acks=all`。单次投递失败、超时、结果未知或客户端重建时保留磁盘记录，按带抖动的指数退避重新调度。成功确认后按记录 ID 批量删除。同一原卷在 Pod 替换后重新挂载时，未完成回收的记录允许再次投递。确认丢失可能导致 Kafka 物理重复，Doris 按原事件唯一键去重。关闭时先停止接收，限时刷完入口积压。磁盘或入口满时计数丢弃新事件。
 
 ACK 与 Kafka 发送完全解耦；即便两条事件只有一条成功入 Kafka，Consumer 也应处理。不要为了保持两条事件齐全引入同步等待或事务缓冲。
 

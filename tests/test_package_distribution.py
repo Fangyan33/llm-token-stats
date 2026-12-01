@@ -53,7 +53,7 @@ class DistributionTests(unittest.TestCase):
                 yield from self.walk(child)
 
     def test_namespace_storage_and_all_pod_images_are_self_contained(self):
-        args = self.args('--namespace', 'isolated', '--storage-class', 'offline-storage')
+        args = self.args('--namespace', 'isolated', '--storage-class', 'offline-storage', '--observer-storage', '32Gi')
         resources = (bundle.infrastructure(args, self.images()) + bundle.configurations(args)
                      + bundle.initialization(args, self.images()) + bundle.applications(args, self.images())
                      + bundle.summary_resources(args, self.images()))
@@ -72,7 +72,7 @@ class DistributionTests(unittest.TestCase):
             annotations = workload['spec']['template']['metadata']['annotations']
             self.assertEqual(annotations['sidecar.istio.io/inject'], 'false')
         claims = [item for item in self.walk(resources) if 'storageClassName' in item]
-        self.assertEqual(len(claims), 3)
+        self.assertEqual(len(claims), 4)
         self.assertTrue(all(item['storageClassName'] == 'offline-storage' for item in claims))
         for sts in (r for r in resources if r['kind'] == 'StatefulSet'):
             spec = sts['spec']
@@ -81,11 +81,15 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(spec['selector']['matchLabels'], labels)
             claim_names = {c['metadata']['name'] for c in spec['volumeClaimTemplates']}
             mounted = {m['name'] for c in spec['template']['spec']['containers'] for m in c['volumeMounts']}
-            self.assertEqual(mounted, claim_names)
+            self.assertEqual(mounted, claim_names | {v['name'] for v in spec['template']['spec'].get('volumes', [])})
             for name in claim_names:
                 self.assertTrue((name + '-' + sts['metadata']['name'] + '-0').startswith('llm-token-stats-'))
             service = next(r for r in resources if r['kind'] == 'Service' and r['metadata']['name'] == spec['serviceName'])
             self.assertEqual(service['spec']['selector'], labels)
+        observer = next(r for r in resources if r['kind'] == 'StatefulSet' and r['metadata']['name'] == 'llm-token-stats-observer')
+        claim, = observer['spec']['volumeClaimTemplates']
+        self.assertEqual(claim['spec']['resources']['requests']['storage'], '32Gi')
+        self.assertEqual(claim['spec']['accessModes'], ['ReadWriteOnce'])
         kafka = next(r for r in resources if r['kind'] == 'StatefulSet' and r['metadata']['name'] == 'llm-token-stats-kafka')
         env = {v['name']: v['value'] for v in kafka['spec']['template']['spec']['containers'][0]['env']}
         self.assertEqual(env['KAFKA_ADVERTISED_LISTENERS'],

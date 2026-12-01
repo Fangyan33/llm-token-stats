@@ -89,7 +89,7 @@ apiVersion: security.istio.io/v1beta1
 kind: PeerAuthentication
 metadata: {name: llm-token-stats-observer-strict, namespace: TEST_NAMESPACE}
 spec:
-  selector: {matchLabels: {app: llm-token-stats-observer}}
+  selector: {matchLabels: {app: llm-token-stats-observer-spool}}
   mtls: {mode: STRICT}
 ---
 apiVersion: networking.istio.io/v1alpha3

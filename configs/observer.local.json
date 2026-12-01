@@ -4,6 +4,8 @@
       "kafka:9092"
     ],
     "topic": "llm-metering-development",
+    "spool_dir": "/var/lib/llm-token-stats/observer",
+    "spool_max_bytes": 17179869184,
     "producer_max_records": 16384,
     "producer_max_bytes": 67108864,
     "producer_batch_bytes": 1048576,

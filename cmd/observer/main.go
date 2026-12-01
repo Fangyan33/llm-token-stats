@@ -87,7 +87,7 @@ func run() error {
 		}()
 		logging.Info("wasm_download_listening", "listen", downloads.Addr().String())
 	}
-	p, err := producer.New(ctx, c.Kafka, h, func() { logging.Error("producer_shutdown_timeout", nil); logging.Shutdown(); os.Exit(2) })
+	p, err := producer.New(context.WithoutCancel(ctx), c.Kafka, h, func() { logging.Error("producer_shutdown_timeout", nil); logging.Shutdown(); os.Exit(2) })
 	if err != nil {
 		return logging.WithCause("producer_initialization_failed", err)
 	}

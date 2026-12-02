@@ -6,6 +6,7 @@ import (
 	"flag"
 	pb "github.com/Fangyan33/llm-token-stats/gen/observation/v1"
 	"github.com/Fangyan33/llm-token-stats/internal/config"
+	"github.com/Fangyan33/llm-token-stats/internal/doris"
 	"github.com/Fangyan33/llm-token-stats/internal/health"
 	"github.com/Fangyan33/llm-token-stats/internal/identitylookup"
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
@@ -58,15 +59,31 @@ func run() error {
 	}
 	service, serviceErr := identitylookup.NewService(c.Observer.ServiceLookup)
 	customer, customerErr := identitylookup.NewCustomer(c.Observer.CustomerLookup)
-	_, kafkaErr := producer.Options(c.Kafka)
+	var kafkaErr error
+	if c.Observer.OutputMode == "kafka" {
+		_, kafkaErr = producer.Options(c.Kafka)
+	}
+	var store *doris.Store
+	var dorisErr error
+	if c.Observer.OutputMode == "doris" || c.Doris.FE != "" || c.Doris.DSNEnv != "" {
+		store, dorisErr = doris.New(c.Doris)
+		if store != nil {
+			defer store.DB.Close()
+		}
+	}
 	initialization := &configdiag.Report{Source: *path}
 	initialization.Merge(serviceErr)
 	initialization.Merge(customerErr)
 	initialization.Merge(kafkaErr)
+	if c.Observer.OutputMode == "doris" {
+		initialization.Merge(dorisErr)
+	} else if dorisErr != nil {
+		logging.Failure("spool_target_unconfigured", "spool_doris", dorisErr, "target", "doris")
+	}
 	if err := initialization.Err(); err != nil {
 		return err
 	}
-	logging.Info("configuration_loaded", "listen", c.Observer.Listen, "health_listen", c.Observer.Health, "kafka_topic", c.Kafka.Topic,
+	logging.Info("configuration_loaded", "listen", c.Observer.Listen, "health_listen", c.Observer.Health, "output_mode", c.Observer.OutputMode, "kafka_topic", c.Kafka.Topic,
 		"service_lookup_enabled", c.Observer.ServiceLookup.URI != "", "customer_lookup_enabled", c.Observer.CustomerLookup.URI != "")
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -87,7 +104,7 @@ func run() error {
 		}()
 		logging.Info("wasm_download_listening", "listen", downloads.Addr().String())
 	}
-	p, err := producer.New(context.WithoutCancel(ctx), c.Kafka, h, func() { logging.Error("producer_shutdown_timeout", nil); logging.Shutdown(); os.Exit(2) })
+	p, err := producer.NewObserver(context.WithoutCancel(ctx), c, h, func() { logging.Error("producer_shutdown_timeout", nil); logging.Shutdown(); os.Exit(2) }, store)
 	if err != nil {
 		return logging.WithCause("producer_initialization_failed", err)
 	}

@@ -17,6 +17,7 @@ import (
 var ErrPause = logging.WithCause("partition_paused", nil)
 
 type Batch struct {
+	Source        string
 	Topic         string
 	Partition     int32
 	First, Last   int64
@@ -24,7 +25,7 @@ type Batch struct {
 	At            string
 	Raw, Rejected []map[string]any
 	Events        []*events.Event
-	Records       []*kgo.Record
+	Records       []*kgo.Record `json:"-"`
 	Dates         map[string][]string
 	Loads         map[string][]byte
 }
@@ -37,10 +38,31 @@ func Freeze(rs []*kgo.Record, c config.Consumer, now time.Time) (*Batch, error) 
 
 // FreezeContext includes decoding and encoding in the worker's processing budget.
 func FreezeContext(ctx context.Context, rs []*kgo.Record, c config.Consumer, now time.Time) (*Batch, error) {
+	records := make([]IngestRecord, len(rs))
+	for i, r := range rs {
+		records[i] = IngestRecord{ID: r.Offset, Topic: r.Topic, Partition: r.Partition, At: r.Timestamp, Key: r.Key, Value: r.Value}
+	}
+	b, err := FreezeIngest(ctx, records, "", c, now)
+	if err == nil {
+		b.Records = rs
+	}
+	return b, err
+}
+
+type IngestRecord struct {
+	ID         int64
+	Topic      string
+	Partition  int32
+	At         time.Time
+	Key, Value []byte
+}
+
+// FreezeIngest turns immutable source records into the common Doris batch.
+func FreezeIngest(ctx context.Context, rs []IngestRecord, source string, c config.Consumer, now time.Time) (*Batch, error) {
 	if len(rs) == 0 {
 		return nil, ErrPause
 	}
-	b := &Batch{Topic: rs[0].Topic, Partition: rs[0].Partition, First: rs[0].Offset, Last: rs[len(rs)-1].Offset, At: Stamp(now), Records: rs, Dates: map[string][]string{}, Loads: map[string][]byte{}}
+	b := &Batch{Source: source, Topic: rs[0].Topic, Partition: rs[0].Partition, First: rs[0].ID, Last: rs[len(rs)-1].ID, At: Stamp(now), Dates: map[string][]string{}, Loads: map[string][]byte{}}
 	evidence := []any{}
 	bytes := 0
 	prev := int64(-1)
@@ -49,31 +71,40 @@ func FreezeContext(ctx context.Context, rs []*kgo.Record, c config.Consumer, now
 			return nil, err
 		}
 		bytes += len(r.Value) + len(r.Key)
-		if r.Topic != b.Topic || r.Partition != b.Partition || r.Offset <= prev || r.Offset < 0 || bytes > c.Bytes {
+		if r.Topic != b.Topic || r.Partition != b.Partition || r.ID <= prev || r.ID < 0 || bytes > c.Bytes {
 			return nil, ErrPause
 		}
-		prev = r.Offset
+		prev = r.ID
 		e, err := events.Decode(r.Value, r.Key, now)
 		reason := "accepted"
 		if err != nil {
 			reason = err.Error()
 			if reason == "unknown_schema" {
+				if source != "" {
+					return nil, logging.WithCause("unknown_schema", nil)
+				}
 				return nil, ErrPause
 			}
 		} else if !events.Has(c.AcceptedConfigs, e.ConfigVersion) || e.ResponseFlags != nil && !events.Has(c.Flags, *e.ResponseFlags) || e.ResponseCodeDetails != nil && !events.Has(c.Details, *e.ResponseCodeDetails) {
 			reason = "event_registration"
 			err = errors.New(reason)
 		}
-		evidence = append(evidence, []any{r.Offset, events.Hash(r.Value), reason})
+		evidence = append(evidence, []any{r.ID, events.Hash(r.Value), reason})
 		if err != nil {
-			if r.Timestamp.IsZero() || r.Timestamp.UnixMilli() < 1 || r.Topic == "" || r.Partition < 0 {
+			if r.At.IsZero() || r.At.UnixMilli() < 1 || (source == "" && r.Topic == "") || r.Partition < 0 {
 				return nil, ErrPause
 			}
-			d := statwindow.Date(r.Timestamp)
-			if d < statwindow.Start(now).Format("2006-01-02") || r.Timestamp.After(now.Add(5*time.Minute)) {
+			d := statwindow.Date(r.At)
+			if d < statwindow.Start(now).Format("2006-01-02") || r.At.After(now.Add(5*time.Minute)) {
 				return nil, ErrPause
 			}
-			b.Rejected = append(b.Rejected, map[string]any{"kafka_record_date": d, "kafka_topic": r.Topic, "kafka_partition": r.Partition, "kafka_offset": r.Offset, "payload_hash": events.Hash(r.Value), "reason": reason, "kafka_record_at": Stamp(r.Timestamp), "ingested_at": b.At})
+			row := map[string]any{"payload_hash": events.Hash(r.Value), "reason": reason, "ingested_at": b.At}
+			if source == "" {
+				row["kafka_record_date"], row["kafka_topic"], row["kafka_partition"], row["kafka_offset"], row["kafka_record_at"] = d, r.Topic, r.Partition, r.ID, Stamp(r.At)
+			} else {
+				row["record_date"], row["observer_source_id"], row["observer_record_id"], row["record_at"] = d, source, r.ID, Stamp(r.At)
+			}
+			b.Rejected = append(b.Rejected, row)
 			continue
 		}
 		canonical, _ := events.Canonical(e)
@@ -110,20 +141,26 @@ func FreezeContext(ctx context.Context, rs []*kgo.Record, c config.Consumer, now
 		row["payload_hash"] = h
 		row["identity_hash"] = events.IdentityHash(e)
 		row["event_json"] = string(canonical)
-		row["kafka_topic"] = r.Topic
-		row["kafka_partition"] = r.Partition
-		row["kafka_offset"] = r.Offset
+		if source == "" {
+			row["kafka_topic"], row["kafka_partition"], row["kafka_offset"] = r.Topic, r.Partition, r.ID
+		} else {
+			row["observer_source_id"], row["observer_record_id"] = source, r.ID
+		}
 		row["ingested_at"] = b.At
 		b.Raw = append(b.Raw, row)
 		b.Events = append(b.Events, e)
 		b.Dates[d] = append(b.Dates[d], h)
 	}
-	b.ID = events.Tuple([]any{1, b.Topic, b.Partition, b.First, b.Last, evidence})
+	if source == "" {
+		b.ID = events.Tuple([]any{1, b.Topic, b.Partition, b.First, b.Last, evidence})
+	} else {
+		b.ID = events.Tuple([]any{1, source, b.First, b.Last, evidence})
+	}
 	var err error
 	if b.Loads["events_raw"], err = encodeRowsContext(ctx, b.Raw); err != nil {
 		return nil, err
 	}
-	if b.Loads["ingest_rejections"], err = encodeRowsContext(ctx, b.Rejected); err != nil {
+	if b.Loads[b.RejectionTable()], err = encodeRowsContext(ctx, b.Rejected); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -148,7 +185,17 @@ func encodeRowsContext(ctx context.Context, rs []map[string]any) ([]byte, error)
 	}
 	return b, ctx.Err()
 }
+func (b *Batch) RejectionTable() string {
+	if b.Source != "" {
+		return "observer_ingest_rejections"
+	}
+	return "ingest_rejections"
+}
+
 func Label(table string, b *Batch, body []byte) string {
+	if b.Source != "" {
+		return table + "_" + events.Tuple([]any{1, b.ID, events.Hash(body)})
+	}
 	return table + "_" + events.Tuple([]any{1, b.Topic, b.Partition, b.First, b.Last, events.Hash(body)})
 }
 func sorted(xs []string) []string {

@@ -24,9 +24,9 @@ test:
 generate:
 	$(PROTOC) --go_out=. --go_opt=module=github.com/Fangyan33/llm-token-stats --go-grpc_out=. --go-grpc_opt=module=github.com/Fangyan33/llm-token-stats api/observation/v1/observation.proto
 local-up:
-	python3 scripts/local_collection.py up
+	python3 scripts/local_collection.py up $(LOCAL_COLLECTION_ARGS)
 local-infra-up:
-	python3 scripts/local_collection.py infra-up
+	python3 scripts/local_collection.py infra-up $(LOCAL_COLLECTION_ARGS)
 summary-test:
 	go test -tags=integration -count=1 -v ./internal/summaryworker
 local-summary: build

@@ -95,7 +95,10 @@ func quote(v any) string {
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(fmt.Sprint(v), "\\", "\\\\"), "'", "''") + "'"
 }
 
-var keys = map[string][]string{"events_raw": {"request_date", "observation_id", "event_id", "payload_hash"}, "ingest_rejections": {"kafka_record_date", "kafka_topic", "kafka_partition", "kafka_offset", "payload_hash"}, "request_conflict_ids": {"observation_id"}, "summary_dirty_notifications": {"stat_date", "notification_id"}, "consumer_batch_receipts": {"kafka_topic", "kafka_partition", "first_offset", "last_offset", "batch_id"}, "consumer_partition_origins": {"group_id", "kafka_topic", "kafka_partition", "origin_id"}, "consumer_partition_gaps": {"group_id", "kafka_topic", "kafka_partition", "gap_id"}}
+var keys = map[string][]string{
+	"observer_ingest_rejections": {"record_date", "observer_source_id", "observer_record_id", "payload_hash"},
+	"observer_batch_receipts":    {"observer_source_id", "batch_id", "first_record_id", "last_record_id", "notification_count", "notification_digest"},
+	"events_raw":                 {"request_date", "observation_id", "event_id", "payload_hash"}, "ingest_rejections": {"kafka_record_date", "kafka_topic", "kafka_partition", "kafka_offset", "payload_hash"}, "request_conflict_ids": {"observation_id"}, "summary_dirty_notifications": {"stat_date", "notification_id"}, "consumer_batch_receipts": {"kafka_topic", "kafka_partition", "first_offset", "last_offset", "batch_id"}, "consumer_partition_origins": {"group_id", "kafka_topic", "kafka_partition", "origin_id"}, "consumer_partition_gaps": {"group_id", "kafka_topic", "kafka_partition", "gap_id"}}
 
 func (s *Store) visible(ctx context.Context, label string) (bool, error) {
 	rows, err := s.DB.QueryContext(ctx, "SHOW TRANSACTION FROM "+s.Database()+" WHERE LABEL = "+quote(label))
@@ -252,6 +255,12 @@ func (s *Store) Load(ctx context.Context, table, label string, body []byte, rows
 		}
 	}
 }
+func (s *Store) ObserverConfirmed(ctx context.Context, b *consumer.Batch) (bool, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+s.Database()+".observer_batch_receipts WHERE observer_source_id=? AND batch_id=? AND first_record_id=? AND last_record_id=?", b.Source, b.ID, b.First, b.Last).Scan(&n)
+	return n == 1, err
+}
+
 func (s *Store) Evidence(ctx context.Context, ids []string) ([]consumer.Evidence, error) {
 	if len(ids) == 0 {
 		return nil, nil

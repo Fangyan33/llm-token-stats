@@ -37,7 +37,7 @@ func (p *Processor) Process(ctx context.Context, b *Batch) error {
 	if err := p.load(ctx, "events_raw", b, b.Raw, b.Loads["events_raw"]); err != nil {
 		return err
 	}
-	if err := p.load(ctx, "ingest_rejections", b, b.Rejected, b.Loads["ingest_rejections"]); err != nil {
+	if err := p.load(ctx, b.RejectionTable(), b, b.Rejected, b.Loads[b.RejectionTable()]); err != nil {
 		return err
 	}
 	ids := []string{}
@@ -98,7 +98,11 @@ func (p *Processor) Process(ctx context.Context, b *Batch) error {
 		for d, hs := range pair.dates {
 			evidence := events.Tuple(sorted(hs))
 			id := events.Tuple([]any{1, d, pair.reason, b.ID, evidence})
-			notifications = append(notifications, map[string]any{"stat_date": d, "notification_id": id, "reason": pair.reason, "source_id": b.ID, "evidence_hash": evidence, "kafka_topic": b.Topic, "kafka_partition": b.Partition, "first_offset": b.First, "last_offset": b.Last, "created_at": b.At})
+			row := map[string]any{"stat_date": d, "notification_id": id, "reason": pair.reason, "source_id": b.ID, "evidence_hash": evidence, "created_at": b.At}
+			if b.Source == "" {
+				row["kafka_topic"], row["kafka_partition"], row["first_offset"], row["last_offset"] = b.Topic, b.Partition, b.First, b.Last
+			}
+			notifications = append(notifications, row)
 		}
 	}
 	sort.Slice(notifications, func(i, j int) bool {
@@ -110,6 +114,10 @@ func (p *Processor) Process(ctx context.Context, b *Batch) error {
 	pairs := []any{}
 	for _, n := range notifications {
 		pairs = append(pairs, []any{n["stat_date"], n["notification_id"]})
+	}
+	if b.Source != "" {
+		receipts := []map[string]any{{"observer_source_id": b.Source, "batch_id": b.ID, "first_record_id": b.First, "last_record_id": b.Last, "notification_count": len(notifications), "notification_digest": events.Tuple(pairs), "confirmed_at": b.At}}
+		return p.load(ctx, "observer_batch_receipts", b, receipts, nil)
 	}
 	receipts := []map[string]any{{"kafka_topic": b.Topic, "kafka_partition": b.Partition, "first_offset": b.First, "last_offset": b.Last, "batch_id": b.ID, "next_offset": b.Last + 1, "notification_count": len(notifications), "notification_digest": events.Tuple(pairs), "confirmed_at": b.At}}
 	return p.load(ctx, "consumer_batch_receipts", b, receipts, nil)

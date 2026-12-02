@@ -76,10 +76,12 @@ CREATE TABLE IF NOT EXISTS metering.events_raw (
     raw_usage_truncated TINYINT NOT NULL COMMENT '原始用量 JSON 是否因界限截断：1 是、0 否',
     anomaly_codes ARRAY<VARCHAR(64)> NOT NULL COMMENT '固定、排序且去重的异常码数组；不包含任意错误文本',
     event_json STRING NOT NULL COMMENT '通过契约校验的规范事件 JSON，用于重放和冲突核验，不含正文或原始密钥',
-    kafka_topic VARCHAR(249) NOT NULL COMMENT '事件或处理证据所属的 Kafka topic 名称',
-    kafka_partition INT NOT NULL COMMENT 'Kafka 分区编号，offset 只在同一 topic 和分区内比较',
-    kafka_offset BIGINT NOT NULL COMMENT '消息在 Kafka 分区内的 offset，0 是有效位置',
-    ingested_at DATETIME(3) NOT NULL COMMENT 'Consumer 冻结批次的入库审计时间，北京时间，不作为请求统计日期'
+    kafka_topic VARCHAR(249) NULL COMMENT 'Kafka topic，仅 Kafka 投递填写',
+    kafka_partition INT NULL COMMENT 'Kafka 分区，仅 Kafka 投递填写',
+    kafka_offset BIGINT NULL COMMENT 'Kafka offset，仅 Kafka 投递填写',
+    ingested_at DATETIME(3) NOT NULL COMMENT 'Consumer 冻结批次的入库审计时间，北京时间，不作为请求统计日期',
+    observer_source_id CHAR(32) NULL COMMENT 'Observer 持久卷来源 ID',
+    observer_record_id BIGINT NULL COMMENT '来源卷内 SQLite 记录 ID'
 )
 UNIQUE KEY(request_date, observation_id, event_id, payload_hash)
 COMMENT '规范计量事件事实表；保留同事件不同内容的变体，支撑明细、重放与冲突核验'

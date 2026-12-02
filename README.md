@@ -673,3 +673,7 @@ Observer、Consumer、usage-worker 通过环境变量 `LOG_LEVEL=debug|info|warn
 具体定义见[配置校验代码](/root/src/llm-token-stats/pkg/gatewayconfig/config.go:89)。
 
 请求输入计数使用 Observer 的 o200k_base 有界分词池，Wasm 默认关闭请求体采集。开启后只写正式 request_started 的 usage.input_tokens，source=estimated；响应仍只使用服务端 usage，汇总不使用请求估算。配置、事件顺序与上线步骤见[请求输入 token 估算](docs/request-body-tokens.md)，历史本地 RSS 结果见[原型阶段报告](docs/spec/plan/request-body-token-prototype-verification.md)。
+
+### Observer 异步直写 Doris
+
+生产配置可参考 [Observer 直写样例](configs/observer.doris.production.example.json)。在 Observer 配置中设置 `observer.output_mode=doris` 并提供独立 Doris DSN，使用 [Observer StatefulSet](deploy/observer/observer.yaml) 时通过 `llm-token-stats-observer-doris` Secret 注入 DSN。新部署可通过 `make package PACKAGE_ARGS='--observer-output-mode doris'` 生成无 Kafka 和 Consumer 的离线包。Compose 联调使用 `make local-up LOCAL_COLLECTION_ARGS='--observer-output-mode doris'`，已有联调栈可用 `OBSERVER_CONFIG_FILE` 指向同时保留旧目标配置的文件。查看 [攒批参数、存量升级与切换步骤](docs/collection-components.md#observer-直写-doris)。

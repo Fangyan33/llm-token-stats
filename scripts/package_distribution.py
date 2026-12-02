@@ -91,6 +91,10 @@ def service(name, namespace, ports, headless=False):
     return resource('Service', name, namespace, spec=spec)
 
 
+def output_mode(args):
+    return getattr(args, 'observer_output_mode', 'kafka')
+
+
 def infrastructure(args, images):
     ns = args.namespace
     kafka_dns = f'llm-token-stats-kafka-0.llm-token-stats-kafka.{ns}.svc.cluster.local'
@@ -106,7 +110,7 @@ def infrastructure(args, images):
         'KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR': '1',
         'KAFKA_TRANSACTION_STATE_LOG_MIN_ISR': '1', 'KAFKA_AUTO_CREATE_TOPICS_ENABLE': 'false',
     }
-    kafka = {'name': 'kafka', 'image': images['kafka'], 'imagePullPolicy': 'IfNotPresent',
+    kafka = {'name': 'kafka', 'image': images.get('kafka'), 'imagePullPolicy': 'IfNotPresent',
              'env': [{'name': key, 'value': value} for key, value in environment.items()],
              'ports': [{'name': 'kafka', 'containerPort': 9092}, {'name': 'controller', 'containerPort': 9093}],
              'readinessProbe': {'tcpSocket': {'port': 'kafka'}, 'periodSeconds': 5},
@@ -121,12 +125,15 @@ def infrastructure(args, images):
              'readinessProbe': {'httpGet': {'path': '/api/health', 'port': 'fe-http'}, 'periodSeconds': 5},
              'volumeMounts': [{'name': 'llm-token-stats-fe-meta', 'mountPath': '/opt/apache-doris/fe/doris-meta'},
                               {'name': 'llm-token-stats-be-storage', 'mountPath': '/opt/apache-doris/be/storage'}]}
-    resources = [service('llm-token-stats-kafka', ns, {'kafka': 9092, 'controller': 9093}, headless=True),
-                 service('llm-token-stats-doris', ns, doris_ports, headless=True)]
+    resources = [service('llm-token-stats-doris', ns, doris_ports, headless=True)]
+    if output_mode(args) == 'kafka':
+        resources.insert(0, service('llm-token-stats-kafka', ns, {'kafka': 9092, 'controller': 9093}, headless=True))
     for name, container, claims in (
             ('kafka', kafka, [volume_claim('llm-token-stats-data', args.kafka_storage, args.storage_class)]),
             ('doris', doris, [volume_claim('llm-token-stats-fe-meta', args.doris_fe_storage, args.storage_class),
                               volume_claim('llm-token-stats-be-storage', args.doris_be_storage, args.storage_class)])):
+        if name == 'kafka' and output_mode(args) == 'doris':
+            continue
         template = pod_spec([container], terminationGracePeriodSeconds=120)
         app = 'llm-token-stats-' + name
         template['metadata']['labels'] = {'app': app}
@@ -136,6 +143,10 @@ def infrastructure(args, images):
             'serviceName': app, 'replicas': 1, 'selector': {'matchLabels': {'app': app}},
             'template': template, 'volumeClaimTemplates': claims}))
     return resources
+
+
+def worker_credentials(args):
+    return 'llm-token-stats-usage-worker-doris' if output_mode(args) == 'doris' else 'llm-token-stats-consumer-credentials'
 
 
 def configurations(args):
@@ -148,6 +159,10 @@ def configurations(args):
     consumer['kafka'] = copy.deepcopy(kafka)
     consumer['consumer']['group_id'] = args.group
     consumer['doris'].update(database=args.database, fe_url=f'http://llm-token-stats-doris.{ns}.svc.cluster.local:8040')
+    observer['observer']['output_mode'] = output_mode(args)
+    if output_mode(args) == 'doris':
+        del observer['kafka']
+        observer['doris'] = copy.deepcopy(consumer['doris'])
     # all-in-one 的 FE 会重定向到容器回环地址，因此直接访问 BE 的 Stream Load 端口。
     credentials = {
         'DORIS_DSN': (f'root@tcp(llm-token-stats-doris.{ns}.svc.cluster.local:9030)/{args.database}'
@@ -156,10 +171,15 @@ def configurations(args):
     }
     resources = [resource('ConfigMap', 'llm-token-stats-' + name, ns,
                           data={name + '.json': json.dumps(config, ensure_ascii=False, indent=2) + '\n'})
-                 for name, config in (('observer', observer), ('consumer', consumer))]
-    resources.append(resource('Secret', 'llm-token-stats-consumer-credentials', ns, type='Opaque',
+                 for name, config in (('observer', observer), ('consumer', consumer))
+                 if name == 'observer' or output_mode(args) == 'kafka']
+    resources.append(resource('Secret', worker_credentials(args), ns, type='Opaque',
                               data={key: base64.b64encode(value.encode()).decode()
                                     for key, value in credentials.items()}))
+    if output_mode(args) == 'doris':
+        resources.append(resource('Secret', 'llm-token-stats-observer-doris', ns, type='Opaque',
+                                  data={key: base64.b64encode(value.encode()).decode()
+                                        for key, value in credentials.items()}))
     # Empty until real HTTP/HTTPS endpoints are configured; never package a lookup token.
     resources.append(resource('Secret', 'llm-token-stats-observer-lookups', ns, type='Opaque', data={}))
     sql = {name: render_sql((ROOT / 'migrations/doris/metering' / name).read_text(), args.database, single_be=True)
@@ -207,6 +227,8 @@ sql -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
                              for name in MIGRATIONS)
     resources = []
     for name, command in (('kafka', kafka_command), ('doris', doris_command)):
+        if name == 'kafka' and output_mode(args) == 'doris':
+            continue
         container = {'name': 'init', 'image': images[name], 'imagePullPolicy': 'IfNotPresent',
                      'command': ['/bin/bash', '-ec', command]}
         template = pod_spec([container], restartPolicy='OnFailure')
@@ -225,6 +247,8 @@ def applications(args, images):
     for name, replicas, ports, cpu, memory in (
             ('observer', 2, {'grpc': 9090, 'health': 9091, 'http-wasm': 9093}, '500m', '256Mi'),
             ('consumer', 1, {'health': 9092}, '250m', '128Mi')):
+        if name == 'consumer' and output_mode(args) == 'doris':
+            continue
         app = 'llm-token-stats-' + name
         container = {'name': name, 'image': images[name], 'imagePullPolicy': 'IfNotPresent',
                      'args': ['--config', '/config/' + name + '.json'],
@@ -238,6 +262,8 @@ def applications(args, images):
         if name == 'observer':
             container['env'] = [{'name': 'POD_UID', 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}}]
             container['envFrom'] = [{'secretRef': {'name': 'llm-token-stats-observer-lookups', 'optional': True}}]
+            if output_mode(args) == 'doris':
+                container['envFrom'].append({'secretRef': {'name': 'llm-token-stats-observer-doris'}})
         else:
             container['envFrom'] = [{'secretRef': {'name': 'llm-token-stats-consumer-credentials'}}]
         container.setdefault('env', []).append({'name': 'LOG_LEVEL', 'value': 'info'})
@@ -279,7 +305,7 @@ def summary_resources(args, images):
                                    'lease_name': 'llm-token-stats-usage-worker'}}
     container = {'name': 'usage-worker', 'image': images['usage-worker'], 'imagePullPolicy': 'IfNotPresent',
                  'args': ['--config', '/config/usage-worker.json', '--once'],
-                 'envFrom': [{'secretRef': {'name': 'llm-token-stats-consumer-credentials'}}],
+                 'envFrom': [{'secretRef': {'name': worker_credentials(args)}}],
                  'env': [{'name': key, 'valueFrom': {'fieldRef': {'fieldPath': field}}}
                          for key, field in [('POD_NAME', 'metadata.name'), ('POD_UID', 'metadata.uid'),
                                             ('POD_NAMESPACE', 'metadata.namespace')]],
@@ -322,6 +348,10 @@ def render_manifests(args, images, output, wasm_file=None):
         write_yaml(output / 'k8s' / (filename + '.yaml'), resources)
     migrations = output / 'migrations'
     migrations.mkdir(exist_ok=True)
+    upgrade_dir = migrations / 'upgrades'
+    upgrade_dir.mkdir(exist_ok=True)
+    upgrade = ROOT / 'migrations/doris/upgrades/004_observer_direct.sql'
+    (upgrade_dir / upgrade.name).write_text(render_sql(upgrade.read_text(), args.database), encoding='utf-8')
     for name in MIGRATIONS:
         sql = (ROOT / 'migrations/doris/metering' / name).read_text(encoding='utf-8')
         (migrations / name).write_text(render_sql(sql, args.database), encoding='utf-8')
@@ -352,6 +382,8 @@ def render_manifests(args, images, output, wasm_file=None):
 
 def prepare_images(args, images):
     for name in ('observer', 'consumer', 'usage-worker'):
+        if name not in images:
+            continue
         print('构建镜像：' + images[name], flush=True)
         run(['docker', 'build', '--platform', args.platform, '--network', args.build_network,
              '--build-arg', 'HTTP_PROXY', '--build-arg', 'HTTPS_PROXY', '--build-arg', 'NO_PROXY',
@@ -390,8 +422,10 @@ def package(args):
     images = {'observer': 'llm-token-stats-observer:' + tag, 'consumer': 'llm-token-stats-consumer:' + tag,
               'usage-worker': 'llm-token-stats-usage-worker:' + tag,
               **RUNTIME_IMAGES}
+    if output_mode(args) == 'doris':
+        del images['kafka'], images['consumer']
     archived_images = images if args.include_dependency_images else {
-        name: images[name] for name in ('observer', 'consumer', 'usage-worker')}
+        name: images[name] for name in ('observer', 'consumer', 'usage-worker') if name in images}
     external_images = {name: image for name, image in images.items() if name not in archived_images}
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.metering-package-', dir=target.parent) as directory:
@@ -407,7 +441,7 @@ def package(args):
         manifest = {'image_tag': tag, 'platform': args.platform, 'images': images,
                     'archived_images': archived_images, 'external_images': external_images,
                     'image_details': records, 'wasm_sha256': wasm_sha,
-                    'doris_migrations': list(MIGRATIONS),
+                    'doris_migrations': list(MIGRATIONS), 'observer_output_mode': output_mode(args),
                     'namespace': args.namespace, 'gateway_namespace': args.gateway_namespace,
                     'accepted_request_hosts': gateway_config['accepted_request_hosts'],
                     'gateway_selector': labels, 'gateway_filter_name': args.envoyfilter_name,
@@ -441,6 +475,7 @@ def parser():
     p.add_argument('--include-dependency-images', action='store_true',
                    help='同时归档 Kafka、Doris、Istio proxyv2 镜像；默认归档 Observer、Consumer、usage-worker')
     p.add_argument('--build-network', default='host', help='Docker 构建网络，默认 host；可指定 default')
+    p.add_argument('--observer-output-mode', choices=['kafka', 'doris'], default='kafka')
     p.add_argument('--observer-storage', default='20Gi')
     p.add_argument('--storage-class', help='省略时使用目标集群默认 StorageClass；空串表示手工绑定 PV')
     p.add_argument('--kafka-storage', default='10Gi')

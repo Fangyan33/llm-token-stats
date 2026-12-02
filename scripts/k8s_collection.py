@@ -259,11 +259,14 @@ class Harness:
             require((ROOT / 'dist' / name).is_file(), '请先执行 make build wasm k8s-test-build')
 
     def start_infrastructure(self):
-        partition_fault = 'deployment' in self.selection['selected_groups']
+        direct = getattr(self.args, 'observer_output_mode', 'kafka') == 'doris'
+        partition_fault = 'deployment' in self.selection['selected_groups'] and not direct
         manifest = k8s_integration.infrastructure(self.namespace, partition_fault)
+        if direct:
+            manifest['items'] = [r for r in manifest['items'] if r['metadata']['name'] == 'llm-token-stats-doris']
         write_json(self.output / 'infrastructure.json', manifest)
         self.apply(manifest)
-        for name in (('kafka', 'doris', 'kafka-secondary') if partition_fault else ('kafka', 'doris')):
+        for name in (('doris',) if direct else ('kafka', 'doris', 'kafka-secondary') if partition_fault else ('kafka', 'doris')):
             self.kubectl('-n', self.namespace, 'rollout', 'status', 'deployment/llm-token-stats-' + name,
                          '--timeout=240s', timeout=255)
         def ready():
@@ -279,7 +282,8 @@ class Harness:
                 return True
             except subprocess.CalledProcessError:
                 return False
-        wait_for('Kafka 就绪', kafka_ready, 60)
+        if not direct:
+            wait_for('Kafka 就绪', kafka_ready, 60)
 
     def build_images(self):
         self.image_tag = resolve_image_tag(ROOT)
@@ -306,7 +310,14 @@ class Harness:
         resources = []
         observer, consumer, credentials = cluster_configs(self.topic, self.group, self.database)
         observer['observer']['cluster_name'] = self.args.kind_cluster
+        direct = getattr(self.args, 'observer_output_mode', 'kafka') == 'doris'
+        if direct:
+            del observer['kafka']
+            observer['doris'] = copy.deepcopy(consumer['doris'])
+            observer['observer'].update(output_mode='doris', doris_batch={'flush_interval_ms': 200})
         for name, config in (('observer', observer), ('consumer', consumer)):
+            if direct and name == 'consumer':
+                continue
             raw = self.kubectl('create', '--dry-run=client', '-f', 'deploy/' + name + '/' + name + '.yaml', '-o', 'json')
             for resource in decode_resources(raw):
                 resource['metadata']['namespace'] = self.namespace
@@ -319,6 +330,8 @@ class Harness:
                     container['resources'] = {'requests': {'cpu': '50m', 'memory': '64Mi'},
                                               'limits': {'cpu': '1', 'memory': '256Mi'}}
                     container['env'] = [e for e in container.get('env', []) if e['name'] in ('POD_UID', 'LOG_LEVEL')]
+                    if direct:
+                        container['envFrom'] = [{'secretRef': {'name': 'llm-token-stats-observer-doris'}}]
                     container['volumeMounts'] = [v for v in container['volumeMounts'] if v['name'] in ('config','llm-token-stats-spool')]
                     spec['volumes'] = [v for v in spec['volumes'] if v['name'] == 'config']
                 resources.append(resource)
@@ -326,7 +339,7 @@ class Harness:
                               'metadata': {'name': 'llm-token-stats-' + name, 'namespace': self.namespace},
                               'data': {name + '.json': json.dumps(config, indent=2)}})
         resources.append({'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
-                          'metadata': {'name': 'llm-token-stats-consumer-credentials', 'namespace': self.namespace},
+                          'metadata': {'name': 'llm-token-stats-observer-doris' if direct else 'llm-token-stats-consumer-credentials', 'namespace': self.namespace},
                           'stringData': credentials})
         text = (ROOT / 'deploy/k8s-test/fixtures.yaml').read_text()
         text = text.replace('TEST_NAMESPACE', self.namespace).replace('TEST_FIXTURE_IMAGE', self.images['fixture'])
@@ -634,7 +647,7 @@ class Harness:
 
     def verify_infrastructure(self):
         pods = self.pods('llm-token-stats-kafka') + self.pods('llm-token-stats-doris')
-        require(len(pods) == 2, 'Kafka / Doris Pod 数量错误')
+        require(len(pods) == (1 if getattr(self.args, 'observer_output_mode', 'kafka') == 'doris' else 2), 'Kafka / Doris Pod 数量错误')
         for pod in pods:
             statuses = pod['status'].get('containerStatuses', [])
             require(statuses and all(s['ready'] and s['restartCount'] == 0 for s in statuses),
@@ -656,20 +669,99 @@ class Harness:
     def prepare_mesh(self):
         self.topic, self.group = isolated_names(self.run_id)
         placement = ['--replica-assignment', '1,2,1'] if 'deployment' in self.selection['selected_groups'] else ['--partitions','3','--replication-factor','1']
-        self.kafka('topics', '--create', '--topic', self.topic, *placement,
-                   '--config', 'retention.ms=86400000')
+        direct = getattr(self.args, 'observer_output_mode', 'kafka') == 'doris'
+        if not direct:
+            self.kafka('topics', '--create', '--topic', self.topic, *placement,
+                       '--config', 'retention.ms=86400000')
         for name in MIGRATIONS:
             self.sql((ROOT / 'migrations/doris/metering' / name).read_text())
         manifest = self.manifest()
         write_json(self.output / 'resources.json', manifest)
         self.apply(manifest)
         for name in ('llm-token-stats-observer', 'llm-token-stats-consumer', 'llm-token-stats-collection-fixture', 'llm-token-stats-wasm-gateway'):
+            if direct and name.endswith('-consumer'):
+                continue
             print('等待 Kubernetes 工作负载就绪：' + name, flush=True)
             self.kubectl('-n', self.namespace, 'rollout', 'status', ('statefulset/' if name.endswith('-observer') else 'deployment/') + name,
                           '--timeout=180s', timeout=195)
         resource = self.render_filter()
         self.wait_wasm()
         return resource
+
+    @contextlib.contextmanager
+    def paused_workload(self, component):
+        # Signal sent inside a PID namespace can be ignored by PID 1. Pause
+        # exactly the broker container belonging to this run from its kind node.
+        name = 'llm-token-stats-' + component
+        pod, = self.pods(name)
+        container, = [c for c in pod['status']['containerStatuses'] if c['name'] == name]
+        runtime, cid = container['containerID'].split('://', 1)
+        require(runtime == 'containerd' and re.fullmatch('[0-9a-f]{64}', cid), '未知容器运行时')
+        command = ['docker', 'exec', pod['spec']['nodeName'], 'ctr', '-n', 'k8s.io', 'tasks']
+        run([*command, 'pause', cid])
+        try:
+            yield
+        finally:
+            run([*command, 'resume', cid])
+
+    def check_direct(self):
+        app = 'llm-token-stats-observer-spool'
+        pods = self.pods(app)
+        workload = 'statefulset/llm-token-stats-observer'
+        require(not self.pods('llm-token-stats-kafka') and not self.pods('llm-token-stats-consumer'),
+                '直写用例必须在无 Kafka 和 Consumer 的命名空间运行')
+
+        def pending():
+            total = 0
+            for pod in self.pods(app):
+                metrics = self.kubectl('-n', self.namespace, 'exec', pod['metadata']['name'], '-c', 'observer',
+                                       '--', 'wget', '-qO-', 'http://127.0.0.1:9091/metrics')
+                match = re.search(r'^metering_spool_doris_pending_events (\d+)$', metrics, re.M)
+                if not match:
+                    return -1
+                total += int(match[1])
+            return total
+
+        def traffic(count):
+            ids = [str(uuid.uuid4()) for _ in range(count)]
+            with self.forwarding():
+                for request_id in ids:
+                    status, _, _ = self.request('/v1/chat/completions', {'model': 'fixture', 'stream': False,
+                                                'messages': [{'role': 'user', 'content': 'direct spool test'}]}, request_id)
+                    require(status == 200, 'Doris 停写时业务失败')
+            return ids
+
+        def received(ids):
+            quoted = ','.join("'" + value + "'" for value in ids)
+            return self.sql('SELECT logical_request_id,event_type FROM metering.events_raw WHERE kafka_topic IS NULL '
+                            'AND observer_source_id IS NOT NULL AND logical_request_id IN (' + quoted + ');').splitlines()
+
+        def expected(ids):
+            return sorted(i + '\t' + t for i in ids for t in ('request_started', 'usage_observed'))
+
+        steady = traffic(3)
+        wait_for('直写明细可见', lambda: sorted(received(steady)) == expected(steady), 120)
+        wait_for('直写本地队列清空', lambda: pending() == 0, 90)
+        with self.paused_workload('doris'):
+            outage = traffic(3)
+            wait_for('Doris 停写期间六条事件落盘', lambda: pending() == 6, 60)
+            self.kubectl('-n', self.namespace, 'delete', 'pod', *[p['metadata']['name'] for p in pods])
+            self.kubectl('-n', self.namespace, 'rollout', 'status', workload, '--timeout=180s')
+            require({p['metadata']['uid'] for p in pods}.isdisjoint(p['metadata']['uid'] for p in self.pods(app)),
+                    'Observer Pod 未替换')
+            wait_for('原卷积压跨 Pod 恢复', lambda: pending() == 6, 60)
+        wait_for('Doris 恢复后逐条补齐', lambda: sorted(received(outage)) == expected(outage), 180)
+        wait_for('补发后直写队列清空', lambda: pending() == 0, 90)
+        quoted = ','.join("'" + value + "'" for value in steady + outage)
+        usage = self.sql('SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens) FROM metering.usage_effective '
+                         'WHERE logical_request_id IN (' + quoted + ');').strip()
+        require(usage == '6\t60\t24', '直写有效用量不匹配：' + usage)
+        notifications = self.sql('SELECT COUNT(*) FROM metering.summary_dirty_notifications '
+                                 "WHERE reason='INGEST' AND kafka_topic IS NULL;").strip()
+        require(int(notifications) > 0, '缺少直写汇总通知')
+        return {'direct_ingestion': {'forwarded_requests': 6, 'recovered_events': 6,
+                                     'input_tokens': 60, 'output_tokens': 24,
+                                     'notifications': int(notifications)}}
 
     def check_spool_recovery(self):
         app = 'llm-token-stats-observer-spool'
@@ -687,21 +779,6 @@ class Harness:
             return total
 
         wait_for('故障前积压清空', lambda: pending() == 0, 60)
-        @contextlib.contextmanager
-        def paused(broker):
-            # Signal sent inside a PID namespace can be ignored by PID 1. Pause
-            # exactly the broker container belonging to this run from its kind node.
-            name = 'llm-token-stats-' + broker
-            pod, = self.pods(name)
-            container, = [c for c in pod['status']['containerStatuses'] if c['name'] == name]
-            runtime, cid = container['containerID'].split('://', 1)
-            require(runtime == 'containerd' and re.fullmatch('[0-9a-f]{64}', cid), '未知容器运行时')
-            command = ['docker', 'exec', pod['spec']['nodeName'], 'ctr', '-n', 'k8s.io', 'tasks']
-            run([*command, 'pause', cid])
-            try:
-                yield
-            finally:
-                run([*command, 'resume', cid])
 
         def traffic(count):
             ids = [str(uuid.uuid4()) for _ in range(count)]
@@ -716,12 +793,12 @@ class Harness:
             quoted = ','.join("'" + value + "'" for value in ids)
             return self.sql('SELECT logical_request_id,event_type FROM metering.events_raw WHERE logical_request_id IN (' + quoted + ');').splitlines()
 
-        with paused('kafka-secondary'):
+        with self.paused_workload('kafka-secondary'):
             partial = traffic(24)
             wait_for('单分区故障时健康分区仍投递', lambda: pending() > 0 and 0 < len(received(partial)) < 48, 90)
         wait_for('单分区恢复后补齐', lambda: sorted(received(partial)) == sorted(i + '\t' + t for i in partial for t in ('request_started','usage_observed')), 180)
         wait_for('单分区积压清空', lambda: pending() == 0, 60)
-        with paused('kafka-secondary'), paused('kafka'):
+        with self.paused_workload('kafka-secondary'), self.paused_workload('kafka'):
             ids = traffic(3)
             wait_for('六条采集事件刷盘', lambda: pending() == 6, 60)
             self.kubectl('-n', self.namespace, 'delete', 'pod', *[p['metadata']['name'] for p in pods])
@@ -737,7 +814,7 @@ class Harness:
         limited = name + '-limited'
         data = self.get('-n', self.namespace, 'get', 'configmap', name)['data']
         cfg = json.loads(data['observer.json'])
-        cfg['kafka']['spool_max_bytes'] = 1
+        cfg['observer']['spool_max_bytes'] = 1
         self.apply({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': limited, 'namespace': self.namespace},
                     'data': {'observer.json': json.dumps(cfg)}})
 
@@ -802,6 +879,9 @@ class Harness:
             resource = self.prepare_mesh()
             summary.update(kafka_topic=self.topic, doris_database=self.database)
             if 'deployment' in groups:
+                if getattr(self.args, 'observer_output_mode', 'kafka') == 'doris':
+                    self.run_group(summary, 'deployment', self.check_direct)
+                    return
                 self.run_group(summary, 'deployment', lambda: self.check_deployment(resource))
             if 'ecds' in groups:
                 from k8s_ecds import checks
@@ -878,10 +958,13 @@ def main(argv=None, *, action=None):
                         help='精确选择 Go 顶层用例，可重复指定；运行其全部子用例')
     parser.add_argument('--group', dest='groups', action='append', default=[], choices=TEST_GROUPS,
                         help='选择专项组，可重复指定；integration 表示全部 Go 集成用例')
+    parser.add_argument('--observer-output-mode', choices=['kafka', 'doris'], default='kafka')
     parser.add_argument('--list-tests', action='store_true', help='仅列出 Go 顶层用例和专项组，不构建或连接集群')
     args = parser.parse_args(argv)
     if args.action != 'test' and (args.tests or args.groups or args.list_tests):
         parser.error('筛选和列举参数仅用于 test，清理只需指定相同的集群与命名空间')
+    if args.observer_output_mode == 'doris' and (args.groups != ['deployment'] or args.tests or args.action != 'test'):
+        parser.error('Doris 直写使用 --observer-output-mode doris --group deployment')
     if args.list_tests:
         if args.tests or args.groups:
             parser.error('--list-tests 不与 --test 或 --group 同用')

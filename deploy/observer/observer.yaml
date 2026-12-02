@@ -20,15 +20,16 @@ spec:
           ports: [{name: grpc, containerPort: 9090}, {name: health, containerPort: 9091}, {name: http-wasm, containerPort: 9093}]
           envFrom:
             - secretRef: {name: llm-token-stats-observer-lookups, optional: true}
+            - secretRef: {name: llm-token-stats-observer-doris, optional: true}
           env:
             - name: LOG_LEVEL
               value: info
             - name: POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             - name: KAFKA_USERNAME
-              valueFrom: {secretKeyRef: {name: llm-token-stats-kafka-sasl, key: username}}
+              valueFrom: {secretKeyRef: {name: llm-token-stats-kafka-sasl, key: username, optional: true}}
             - name: KAFKA_PASSWORD
-              valueFrom: {secretKeyRef: {name: llm-token-stats-kafka-sasl, key: password}}
+              valueFrom: {secretKeyRef: {name: llm-token-stats-kafka-sasl, key: password, optional: true}}
           # 配合 10 GiB 解析预算预留运行时、Producer 及连接内存；按实测调整。
           resources: {requests: {cpu: '2', memory: 2Gi}, limits: {cpu: '8', memory: 12Gi}}
           readinessProbe: {httpGet: {path: /readyz, port: health}}
@@ -38,7 +39,7 @@ spec:
         - name: config
           configMap: {name: llm-token-stats-observer}
         - name: kafka-tls
-          secret: {secretName: llm-token-stats-kafka-tls}
+          secret: {secretName: llm-token-stats-kafka-tls, optional: true}
 ---
 apiVersion: v1
 kind: Service

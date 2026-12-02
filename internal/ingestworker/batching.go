@@ -70,9 +70,10 @@ func (w *Worker) processPartition(ctx context.Context, fp kgo.FetchTopicPartitio
 				total += len(rs[n].Value) + len(rs[n].Key)
 				n++
 			}
+			limits := config.BatchLimits{Rows: w.Cfg.Consumer.Rows, Bytes: w.Cfg.Consumer.Bytes, FlushMS: w.Cfg.Consumer.FlushMS}
 			if n == 0 {
 				err = consumer.ErrPause
-			} else if !force && n == len(rs) && n < w.Cfg.Consumer.Rows && total < w.Cfg.Consumer.Bytes && w.clockNow().Before(started.Add(config.Duration(w.Cfg.Consumer.FlushMS))) {
+			} else if !force && !limits.Ready(n, int64(total), n < len(rs), w.clockNow().Sub(started)) {
 				w.mu.Lock()
 				if w.owned[fp.Partition] {
 					// Copy only the uncommitted tail; do not retain a whole fetched

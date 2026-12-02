@@ -9,8 +9,9 @@
 | `001_init.sql` | 原始事件、持久冲突、拒收诊断；事件冲突、事件明细、请求诊断及有效用量四个逻辑视图 |
 | `002_consumer_coordination.sql` | 重算通知、消费批次凭据、消费起点及缺口四张表 |
 | `003_usage_summaries.sql` | 统一请求统计投影、日/月异步物化视图、刷新任务/输入/状态三张表 |
+| `004_observer_direct.sql` | Observer 直写的拒绝记录和批次凭据 |
 
-最终共 10 张实体表、5 个逻辑视图、2 个异步物化视图。完整职责和字段见[数据库字典](../../docs/doris-database-schema.md)。名称快照、全部字段和注释直接随初始化创建。旧日/月实体表、旧临时分区发布状态和转发视图不再创建，也不提供 PostgreSQL usage 迁移。
+最终共 12 张实体表、5 个逻辑视图、2 个异步物化视图。完整职责和字段见[数据库字典](../../docs/doris-database-schema.md)。名称快照、全部字段和注释直接随初始化创建。旧日/月实体表、旧临时分区发布状态和转发视图不再创建，也不提供 PostgreSQL usage 迁移。
 
 旧开发结构需要选择隔离空库重建；初始化不会自动删库或转换旧数据。`IF NOT EXISTS` 只支持重复执行相同结构，不会更新已有对象。Consumer 的 `doris.database` 与 DSN 数据库名必须一致；本地默认 `metering_development`，Kubernetes 验证使用独立库。
 
@@ -26,7 +27,7 @@ docker compose -f deploy/doris/compose.yaml exec doris mysql -uroot -h127.0.0.1 
 # 各 FE 均需持久开启动态分区；确认 BE 为 Alive 后初始化。
 docker compose -f deploy/doris/compose.yaml exec doris mysql -uroot -h127.0.0.1 -P9030 \
   -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
-for migration in 001_init.sql 002_consumer_coordination.sql 003_usage_summaries.sql; do
+for migration in 001_init.sql 002_consumer_coordination.sql 003_usage_summaries.sql 004_observer_direct.sql; do
   python3 scripts/render_doris_sql.py --database metering_development --single-be \
     "migrations/doris/metering/$migration" | \
     docker compose -f deploy/doris/compose.yaml exec -T doris \
@@ -58,7 +59,7 @@ kubectl exec doris-0 -- mysql -uroot -h127.0.0.1 -P9030 \
   -e 'SHOW FRONTENDS; SHOW BACKENDS;'
 kubectl exec doris-0 -- mysql -uroot -h127.0.0.1 -P9030 \
   -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
-for migration in 001_init.sql 002_consumer_coordination.sql 003_usage_summaries.sql; do
+for migration in 001_init.sql 002_consumer_coordination.sql 003_usage_summaries.sql 004_observer_direct.sql; do
   python3 scripts/render_doris_sql.py --database metering_development --single-be \
     "migrations/doris/metering/$migration" | \
     kubectl exec -i doris-0 -- mysql --default-character-set=utf8mb4 -uroot -h127.0.0.1 -P9030 || exit 1
@@ -68,3 +69,5 @@ kubectl exec doris-0 -- mysql -uroot -h127.0.0.1 -P9030 \
 ```
 
 这些命令面向隔离开发环境。服务启动不自动以 root 改表；生产初始化使用独立账号和 Secret，并单独完成容量与 G0–G5 验收。
+
+已有库启用 Observer 直写前，使用 `scripts/render_doris_sql.py` 将 [升级 SQL](../../migrations/doris/upgrades/004_observer_direct.sql) 渲染到目标库并执行。通过 `SHOW ALTER TABLE COLUMN FROM <database>` 及 `DESC <database>.events_raw` 确认新增列和 Kafka 坐标可空，再切换 Observer。新库按表中的初始化顺序执行，并在最后执行 `004_observer_direct.sql`。

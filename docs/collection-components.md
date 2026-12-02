@@ -1,6 +1,6 @@
 # 网关采集组件运行说明
 
-更新日期：2026-11-13。[实现计划](spec/plan/gateway-collection-implementation.md)已落地到三个可构建组件。业务仍直接经过网关到模型服务；Wasm 旁路发送有界片段，Observer 解析后使用原生 Producer 写 Kafka，Consumer 确认 Doris 可见性后提交 offset。仅产生 `request_started`、`usage_observed`，未知值保留 null/unknown。
+Wasm 旁路发送有界片段，Observer 解析并把事件提交到本地 SQLite。默认由 Kafka Consumer 写入 Doris，确认可见后提交 offset。也可以配置 Observer 从本地队列直接批量写入 Doris。业务请求直接经过网关到模型服务。采集产生 `request_started` 和 `usage_observed`，未知值保留 null/unknown。
 
 本轮命令、故障处理及资源归零证据见[本地验证记录](spec/plan/gateway-collection-verification.md)，实际镜像 digest 见[镜像记录](../deploy/local/images.lock.json)。
 
@@ -309,20 +309,20 @@ kubectl --context CONTEXT -n metering set env cronjob/llm-token-stats-usage-work
 
 Wasm 的 `metrics_enabled` 默认 `false`，关闭插件自定义 Prometheus Counter/Gauge 的注册及更新，不关闭额度保护、usage、TTFT/TPOT 或 Observer 指标。启用后资源 Gauge 每秒汇总。隔离 Kubernetes 回归显式设为 `true` 以核验插件激活及 Host 筛选；容量对照使用默认关闭配置。
 
-Observer 的 `receive_queue_batches=4096`、`receive_queue_bytes=134217728` 为实例级接收队列总额度，每共享传输最多 128 个待处理批次。先预留解码对象及载荷的保守字节，成功入队后返回累计确认；解析和最终事件处理不阻塞接收确认，满队列只终止采集传输，不重发。累计确认不表示 Kafka 已持久化。
+Observer 的 `receive_queue_batches=4096`、`receive_queue_bytes=134217728` 为实例级接收队列总额度，每共享传输最多 128 个待处理批次。先预留解码对象及载荷的保守字节，成功入队后返回累计确认；解析和最终事件处理不阻塞接收确认，满队列只终止采集传输，不重发。累计确认只表明采集帧已入接收队列。
 
-Kafka Producer 使用以下实例配置，应用 pending 与 franz-go 采用相同条数和字节限制：
+Observer 使用下列参数配置待落盘队列与 Kafka 投递。Kafka 在途额度沿用条数和字节上限。
 
-| kafka 字段 | 默认值 | 含义 |
+| 配置字段 | 默认值 | 含义 |
 | --- | ---: | --- |
-| spool_dir | /var/lib/llm-token-stats/observer | 本副本独占的持久卷目录 |
-| spool_max_bytes | 17179869184 | 待发 key 和事件总字节上限，另需为数据库页面、索引和 WAL 留空间 |
-| producer_max_records | 16384 | 待投递事件总条数，JSON 编码前领取槽 |
-| producer_max_bytes | 67108864 | 待投递 key/value 总字节 |
-| producer_batch_bytes | 1048576 | native 单分区批次上限，不超过总字节上限 |
-| producer_linger_ms | 5 | 批次等待窗口；0 表示使用默认值 |
-| producer_delivery_timeout_ms | 10000 | native 事件投递期限 |
-| producer_watchdog_timeout_ms | 12000 | 超龄检查期限，必须晚于投递期限；缺省为投递期限加 2000 ms |
+| observer.spool_dir | /var/lib/llm-token-stats/observer | 本副本独占的持久卷目录 |
+| observer.spool_max_bytes | 17179869184 | 待发 key 和事件总字节上限，另需为数据库页面、索引和 WAL 留空间 |
+| observer.queue_max_records | 16384 | 入口队列条数，JSON 编码前领取槽 |
+| observer.queue_max_bytes | 67108864 | 入口队列 key/value 总字节 |
+| kafka.producer_batch_bytes | 1048576 | native 单分区批次上限，不超过总字节上限 |
+| kafka.producer_linger_ms | 5 | 批次等待窗口；0 表示使用默认值 |
+| kafka.producer_delivery_timeout_ms | 10000 | native 事件投递期限 |
+| kafka.producer_watchdog_timeout_ms | 12000 | 超龄检查期限，必须晚于投递期限；缺省为投递期限加 2000 ms |
 
 这些队列独立于 Wasm Pod 额度，所有故障继续 fail-open，未知用量保留 null。条数/字节/批量和期限须一起调整；逻辑额度不能替代网关 RSS 增量对照。
 
@@ -331,3 +331,15 @@ Wasm 构建现在同时执行 SDK 的真实 TinyGo/Wasm 缓冲所有权回归，
 ## 可选请求体输入计数
 
 新增 request_body_max_bytes、request_tokenizer_workers、request_tokenizer_queue_requests 和 request_tokenizer_queue_bytes 配置，均只作用于 Observer。分词不进入响应解析路径，只写正式请求事件的 usage.input_tokens（estimated/unknown）；响应仍只使用服务端 usage，估算不进入有效用量汇总。配置、事件顺序和升级步骤见[请求输入 token 估算](request-body-tokens.md)。
+
+### Observer 直写 Doris
+
+Observer 的 `observer.output_mode` 默认为 `kafka`。设置为 `doris` 后，新事件在同一 SQLite 事务队列提交，再由后台通过 Stream Load 写入 Doris。每副本按 `observer.doris_batch` 独立攒批。三个参数分别是 `max_batch_rows`（默认 5000）、`max_batch_bytes`（默认 4 MiB，按编码后的 key 与 value 计）和 `flush_interval_ms`（默认 15000，从最老事件刷盘开始计时）。先触发的阈值决定何时写出，每个副本同时处理一个 Doris 批次。连接地址、库名和凭据通过当前 Observer 配置文件的 `doris` 配置指定，配置样例见 [Observer 直写配置](../configs/observer.doris.production.example.json)。
+
+`observer.spool_dir`、`spool_max_bytes`、`queue_max_records`、`queue_max_bytes` 分别控制落盘目录、待发数据容量和落盘前的内存队列条数及字节。旧 Kafka 下的 spool 与 Producer 限额字段仍可读。新旧字段并存时值须一致。两个投递目标共享此容量。直写会为冻结批次和 SQLite WAL 预留额外文件系统空间。满盘后保留已提交的积压，新增事件丢弃并计数，业务请求仍继续转发。
+
+直写在首次调用 Doris 前固定批次成员、校验结果、写入时间和来源 ID。它依次确认明细或拒绝记录、冲突标记、日期通知和批次凭据均可见，才删除对应本地记录。崩溃后从原 PVC 恢复，凭据已可见的批次可直接回收。证据与用量按现有业务逻辑去重。汇总刷新仍由 usage-worker 消费日期通知。
+
+上线时先执行 [Doris 升级脚本](../migrations/doris/upgrades/004_observer_direct.sql) 并等待 `SHOW ALTER TABLE COLUMN` 中的 `events_raw` schema change 完成。然后更新 Observer 配置并滚动重启。保留旧目标连接配置和凭据，直至每个 Observer 的该目标积压归零。Kafka 切直写时还须核对 Consumer 已把各分区提交到 topic 末尾，并确认批次凭据可见，然后下线 Kafka 和 Consumer。直写切回 Kafka 时先准备好 Kafka 和 Consumer，再滚动重启 Observer，保留 Doris 配置直至旧积压归零。回滚到不支持直写的二进制前先排空直写记录。迁移目标库时也要先排空对应积压。
+
+重点跟踪 `spool_kafka_pending_events`、`spool_doris_pending_events`、各目标的 `pending_bytes`、`oldest_age_ms`、`retry_total` 和 `reclaimed_total`。直写批次另记录条数、字节、耗时与最后成功时间。保留原 PVC 是补发条件。生产存储容量和故障恢复时长按各副本实际流量及 Doris 恢复吞吐估算。

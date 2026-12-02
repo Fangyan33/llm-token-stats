@@ -20,16 +20,20 @@ SQL_STRING = r"'((?:''|\\.|[^'\\])*)'"
 # Purpose lives in each CREATE TABLE COMMENT. These notes describe ownership,
 # dependencies and current implementation status without inventing DB FKs.
 NOTES = {
-    'events_raw': ('Consumer', '冲突核验、明细视图、统计投影', '一条规范事件内容变体',
+    'observer_ingest_rejections': ('Observer', '运维诊断', '一条来源卷记录和摘要',
+                                   '北京时间动态日分区', '已实现', '保留拒绝原因及摘要。'),
+    'observer_batch_receipts': ('Observer', '本地积压恢复及回收', '一个来源卷的冻结批次',
+                               '按来源卷分 4 桶', '已实现', '确认批次的明细、冲突及通知已可见。'),
+    'events_raw': ('Consumer 或直写 Observer', '冲突核验、明细视图、统计投影', '一条规范事件内容变体',
                    '北京时间请求日期动态分区，保留前 12 个完整月加当月，由 Worker 按月首清理；按观察 ID 分 16 桶',
                    '已实现', '开始事件与结果事件是同一请求的两个事实，不能计为两次调用。Unique Key 使同内容重放幂等，payload_hash 使不同内容保留。'),
-    'request_conflict_ids': ('Consumer 批次处理及补偿巡检', 'requests、request_statistics', '一个存在冲突的观察请求',
+    'request_conflict_ids': ('Consumer 或直写 Observer 批次处理及 Consumer 补偿巡检', 'requests、request_statistics', '一个存在冲突的观察请求',
                              '按观察 ID 分 16 桶；长期保留，当前不自动清理', '已实现',
                              '原始冲突证据过期后仍隔离请求，防止剩余变体重新进入有效统计。'),
     'ingest_rejections': ('Consumer', '运维诊断及消费核验', '一个 Kafka 坐标和原始内容摘要',
                          '北京时间 Kafka 消息日期动态分区，保留前 12 个完整月加当月；按 topic/分区分 8 桶', '已实现',
                          '永久非法消息确认诊断写入后才能越过；未知 schema 会暂停分区，不按普通拒收跳过。原始消息不落库。'),
-    'summary_dirty_notifications': ('Consumer；初始化任务', 'usage-worker', '某日期的一条幂等重算通知',
+    'summary_dirty_notifications': ('Consumer、直写 Observer、初始化任务', 'usage-worker', '某日期的一条幂等重算通知',
                                     '按日期/通知 ID 分 4 桶；独立于原始分区保留，当前不自动清理', '已实现',
                                     '新增事件、冲突、初始化或修复触发重算。通知不是用量增量，也不是已消费布尔位；Worker 仅确认成功任务捕获的通知集合。'),
     'consumer_batch_receipts': ('拥有对应分区的 Consumer', 'Consumer 恢复、水位巡检及汇总覆盖核验', '一个冻结 Kafka 批次及其通知集合凭据',
@@ -232,7 +236,7 @@ def document(relations, live):
     view_columns = sum(len(r['columns']) for r in relations.values() if r['kind'] == 'VIEW')
     out = ['# Doris 数据库表与字段说明', '',
            '本文描述当前唯一采集模型，面向开发、运维和数据使用者。实体表的类型、键、说明来自仓库 DDL；视图类型及可空性按 SQL 和既有类型推导，需在目标 Doris 4.1.3 核验。整数显示宽度和 DECIMALV3 名称归一化为 SQL 类型。', '',
-           f'覆盖 {table_count} 张实体表、{table_columns} 个实体字段，以及 {view_count} 个逻辑视图、{view_columns} 个逻辑视图字段，以及 {mv_count} 个异步物化视图。当前本地 Consumer 写入 metering_development；迁移仅定义当前最终结构，不提供旧开发库的原地升级。', '',
+           f'覆盖 {table_count} 张实体表、{table_columns} 个实体字段，以及 {view_count} 个逻辑视图、{view_columns} 个逻辑视图字段，以及 {mv_count} 个异步物化视图。本地 Consumer 与直写 Observer 均可写入 metering_development。新库从初始化脚本创建，存量库可执行单独的直写升级脚本。', '',
            '## 使用口径', '',
            '- 一个观察请求最多包含 request_started、usage_observed 两类事件；查询调用量按 observation_id 统计，不能按事件行数统计。logical_request_id 保存可空、可重复的客户端 ID，x_request_id 保存网关可见的 X-Request-Id。',
            '- 原始用量 NULL 表示未知，0 表示已知零。输入/输出及缓存、推理子项不能重复相加。usage_eligible 表示统计候选，不表示收费资格。',
@@ -246,7 +250,8 @@ def document(relations, live):
     for name, relation in relations.items():
         out.append('| [' + name + '](#' + name + ') | ' + ('实体表' if relation['kind'] == 'TABLE' else ('异步物化视图' if relation['kind'] == 'MATERIALIZED VIEW' else '逻辑视图')) + ' | ' + cell(relation['purpose']) + ' | ' + NOTES[name][4] + ' |')
     out.extend(['', '## 数据流与逻辑关联', '', '```mermaid', 'flowchart TD',
-                '  Kafka --> Consumer', '  Consumer --> events_raw', '  Consumer --> ingest_rejections',
+                '  Kafka --> Consumer', '  Observer --> events_raw', '  Observer --> observer_ingest_rejections',
+                '  Observer --> summary_dirty_notifications', '  Observer --> observer_batch_receipts', '  Consumer --> events_raw', '  Consumer --> ingest_rejections',
                 '  Consumer --> request_conflict_ids', '  Consumer --> summary_dirty_notifications',
                 '  Consumer --> consumer_batch_receipts', '  Consumer --> consumer_partition_origins',
                 '  Consumer --> consumer_partition_gaps', '  events_raw --> event_conflicts',
@@ -278,7 +283,7 @@ def document(relations, live):
             out.append('| ' + ' | '.join(cell(v) for v in (col['name'], typ, '是' if nullable else '否', default, key, col['comment'])) + ' |')
         out.append('')
     out.extend(['## 初始化与文档再生成', '',
-                '新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。旧开发库需选用新库重建，初始化工具不会自动删库或转换旧数据。', '',
+                '新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。现有 Kafka 模式数据库使用 upgrades/004_observer_direct.sql 原地升级。初始化工具只创建最终结构。', '',
                 '修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：', '', '```sh',
                 'python3 scripts/doris_schema.py document --database metering_schema_test > docs/doris-database-schema.md',
                 'make test', '```', '',

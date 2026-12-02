@@ -97,10 +97,11 @@ def migrate_storage():
   if running:subprocess.run(['docker','start',*running],check=False,stdout=subprocess.DEVNULL)
   raise
  print('Storage copied to persistent volumes; backup retained at '+str(backup),flush=True)
-def infra_up():
- external_host()
- migrate_storage()
- run('up','-d','kafka','doris')
+def infra_up(direct=False):
+ if not direct:
+  external_host()
+  migrate_storage()
+ run('up','-d',*(['doris'] if direct else ['kafka','doris']))
  for _ in range(90):
   result=subprocess.run([*BASE,'exec','-T','doris','mysql','-uroot','-h127.0.0.1','-P9030','-e','SHOW BACKENDS;'],text=True,capture_output=True)
   rows=result.stdout.strip().splitlines()
@@ -121,24 +122,31 @@ def infra_up():
    raise RuntimeError('Existing Doris schema differs from the current model; initialize an isolated empty database') from error
  for name in MIGRATIONS:
   run('exec','-T','doris','mysql','--default-character-set=utf8mb4','-uroot','-h127.0.0.1','-P9030',input=render_sql((ROOT/'migrations/doris/metering'/name).read_text(),database,single_be=True))
+ if direct:return
  for _ in range(45):
   result=subprocess.run([*BASE,'exec','-T','kafka','/opt/kafka/bin/kafka-topics.sh','--bootstrap-server','kafka:9092','--create','--if-not-exists','--topic',json.loads((ROOT/'deploy/local/observer.json').read_text())['kafka']['topic'],'--partitions','24','--replication-factor','1','--config','retention.ms=259200000','--config','cleanup.policy=delete'],capture_output=True)
   if result.returncode==0:break
   time.sleep(2)
  else:raise RuntimeError('Kafka readiness timeout')
-def up():
- for name in ['observer','consumer','fixture','gateway-observer-v1.wasm']:
+def up(direct=False):
+ apps=['fixture','observer'] if direct else ['fixture','observer','consumer']
+ if direct:
+  os.environ.setdefault('OBSERVER_CONFIG_FILE','./observer.doris.json')
+ for name in [*apps,'gateway-observer-v1.wasm']:
   if not (ROOT/'dist'/name).is_file():raise RuntimeError('Run make build wasm first')
  expected=render_gateway()
- run('stop','gateway','observer','consumer')
- infra_up()
- run('up','-d','fixture','observer','consumer')
+ if direct:
+  run('stop','gateway','observer')
+ else:
+  run('stop','gateway','observer','consumer')
+ infra_up(direct)
+ run('up','-d',*apps)
  # Mounted executables/artifacts may change without a Compose configuration change.
- run('restart','fixture','observer','consumer')
+ run('restart',*apps)
  wait_download(expected)
  run('up','-d','--force-recreate','gateway')
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('action',choices=['up','infra-up','stop']);args=p.parse_args()
- if args.action=='up':up()
- elif args.action=='infra-up':infra_up()
+ p=argparse.ArgumentParser();p.add_argument('action',choices=['up','infra-up','stop']);p.add_argument('--observer-output-mode',choices=['kafka','doris'],default='kafka');args=p.parse_args()
+ if args.action=='up':up(args.observer_output_mode=='doris')
+ elif args.action=='infra-up':infra_up(args.observer_output_mode=='doris')
  else:run('stop')

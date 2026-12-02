@@ -95,6 +95,25 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(env['KAFKA_ADVERTISED_LISTENERS'],
                          'PLAINTEXT://llm-token-stats-kafka-0.llm-token-stats-kafka.isolated.svc.cluster.local:9092')
 
+    def test_direct_package_resources_omit_kafka_and_consumer(self):
+        args = self.args('--observer-output-mode', 'doris')
+        images = {name: image for name, image in self.images().items() if name not in ('kafka', 'consumer')}
+        resources = (bundle.infrastructure(args, images) + bundle.configurations(args)
+                     + bundle.initialization(args, images) + bundle.applications(args, images)
+                     + bundle.summary_resources(args, images))
+        self.assertFalse([r for r in resources if any(token in r['metadata']['name']
+                         for token in ('kafka', 'consumer'))])
+        config = next(r for r in resources if r['kind'] == 'ConfigMap' and
+                      r['metadata']['name'] == 'llm-token-stats-observer')
+        observer = json.loads(config['data']['observer.json'])
+        self.assertEqual(observer['observer']['output_mode'], 'doris')
+        self.assertNotIn('kafka', observer)
+        sts = next(r for r in resources if r['kind'] == 'StatefulSet' and
+                   r['metadata']['name'] == 'llm-token-stats-observer')
+        self.assertIn({'secretRef': {'name': 'llm-token-stats-observer-doris'}},
+                      sts['spec']['template']['spec']['containers'][0]['envFrom'])
+        self.assertTrue(any(r['kind'] == 'CronJob' for r in resources))
+
     def test_configs_share_topic_database_and_migrations_in_required_order(self):
         args = self.args('--namespace', 'isolated', '--database', 'offline_data', '--topic', 'offline-events')
         objects = {r['metadata']['name']: r for r in bundle.configurations(args)}
@@ -266,7 +285,7 @@ class DistributionTests(unittest.TestCase):
             self.assertIn(bundle.file_sha256(args.output / 'envoyfilter.yaml') + '  envoyfilter.yaml',
                           (args.output / 'SHA256SUMS').read_text())
             migrations = args.output / 'migrations'
-            self.assertEqual(sorted(path.name for path in migrations.iterdir()), list(bundle.MIGRATIONS))
+            self.assertEqual(sorted(path.name for path in migrations.glob('*.sql')), list(bundle.MIGRATIONS))
             expected_sql = {}
             for name in bundle.MIGRATIONS:
                 source = (ROOT / 'migrations/doris/metering' / name).read_text(encoding='utf-8')

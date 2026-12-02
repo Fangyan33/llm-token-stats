@@ -2,7 +2,7 @@
 
 本文描述当前唯一采集模型，面向开发、运维和数据使用者。实体表的类型、键、说明来自仓库 DDL；视图类型及可空性按 SQL 和既有类型推导，需在目标 Doris 4.1.3 核验。整数显示宽度和 DECIMALV3 名称归一化为 SQL 类型。
 
-覆盖 10 张实体表、128 个实体字段，以及 5 个逻辑视图、215 个逻辑视图字段，以及 2 个异步物化视图。当前本地 Consumer 写入 metering_development；迁移仅定义当前最终结构，不提供旧开发库的原地升级。
+覆盖 12 张实体表、144 个实体字段，以及 5 个逻辑视图、215 个逻辑视图字段，以及 2 个异步物化视图。本地 Consumer 与直写 Observer 均可写入 metering_development。新库从初始化脚本创建，存量库可执行单独的直写升级脚本。
 
 ## 使用口径
 
@@ -29,6 +29,8 @@
 | [summary_mv_refresh_runs](#summary_mv_refresh_runs) | 实体表 | 物化视图刷新任务审计与恢复 | 已实现 |
 | [summary_mv_refresh_inputs](#summary_mv_refresh_inputs) | 实体表 | 物化视图日刷新输入集合；成功任务才确认这些通知 | 已实现 |
 | [summary_mv_refresh_state](#summary_mv_refresh_state) | 实体表 | 日月物化视图覆盖与最近成功状态 | 已实现 |
+| [observer_ingest_rejections](#observer_ingest_rejections) | 实体表 | Observer 直写校验拒绝记录 | 已实现 |
+| [observer_batch_receipts](#observer_batch_receipts) | 实体表 | Observer 直写批次的持久完成凭据 | 已实现 |
 | [event_conflicts](#event_conflicts) | 逻辑视图 | 同一观察请求及事件 ID 的内容冲突诊断 | 已实现 |
 | [event_details](#event_details) | 逻辑视图 | 事件业务字段明细投影 | 已实现 |
 | [requests](#requests) | 逻辑视图 | 跨在线日期合并开始与结果事件的请求级诊断投影 | 已实现 |
@@ -42,6 +44,10 @@
 ```mermaid
 flowchart TD
   Kafka --> Consumer
+  Observer --> events_raw
+  Observer --> observer_ingest_rejections
+  Observer --> summary_dirty_notifications
+  Observer --> observer_batch_receipts
   Consumer --> events_raw
   Consumer --> ingest_rejections
   Consumer --> request_conflict_ids
@@ -77,7 +83,7 @@ flowchart TD
 | 属性 | 说明 |
 | --- | --- |
 | 类型 | 实体表，Unique Key Merge-on-Write |
-| 写入者 | Consumer |
+| 写入者 | Consumer 或直写 Observer |
 | 读取者 | 冲突核验、明细视图、统计投影 |
 | 数据粒度 | 一条规范事件内容变体 |
 | 唯一键 | request_date, observation_id, event_id, payload_hash |
@@ -154,10 +160,12 @@ flowchart TD
 | raw_usage_truncated | TINYINT | 否 | 未声明 | — | 原始用量 JSON 是否因界限截断：1 是、0 否 |
 | anomaly_codes | ARRAY<VARCHAR(64)> | 否 | 未声明 | — | 固定、排序且去重的异常码数组；不包含任意错误文本 |
 | event_json | STRING | 否 | 未声明 | — | 通过契约校验的规范事件 JSON，用于重放和冲突核验，不含正文或原始密钥 |
-| kafka_topic | VARCHAR(249) | 否 | 未声明 | — | 事件或处理证据所属的 Kafka topic 名称 |
-| kafka_partition | INT | 否 | 未声明 | — | Kafka 分区编号，offset 只在同一 topic 和分区内比较 |
-| kafka_offset | BIGINT | 否 | 未声明 | — | 消息在 Kafka 分区内的 offset，0 是有效位置 |
+| kafka_topic | VARCHAR(249) | 是 | 未声明 | — | Kafka topic，仅 Kafka 投递填写 |
+| kafka_partition | INT | 是 | 未声明 | — | Kafka 分区，仅 Kafka 投递填写 |
+| kafka_offset | BIGINT | 是 | 未声明 | — | Kafka offset，仅 Kafka 投递填写 |
 | ingested_at | DATETIME(3) | 否 | 未声明 | — | Consumer 冻结批次的入库审计时间，北京时间，不作为请求统计日期 |
+| observer_source_id | CHAR(32) | 是 | 未声明 | — | Observer 持久卷来源 ID |
+| observer_record_id | BIGINT | 是 | 未声明 | — | 来源卷内 SQLite 记录 ID |
 
 ## request_conflict_ids
 
@@ -168,7 +176,7 @@ flowchart TD
 | 属性 | 说明 |
 | --- | --- |
 | 类型 | 实体表，Unique Key Merge-on-Write |
-| 写入者 | Consumer 批次处理及补偿巡检 |
+| 写入者 | Consumer 或直写 Observer 批次处理及 Consumer 补偿巡检 |
 | 读取者 | requests、request_statistics |
 | 数据粒度 | 一个存在冲突的观察请求 |
 | 唯一键 | observation_id |
@@ -218,7 +226,7 @@ flowchart TD
 | 属性 | 说明 |
 | --- | --- |
 | 类型 | 实体表，Unique Key Merge-on-Write |
-| 写入者 | Consumer；初始化任务 |
+| 写入者 | Consumer、直写 Observer、初始化任务 |
 | 读取者 | usage-worker |
 | 数据粒度 | 某日期的一条幂等重算通知 |
 | 唯一键 | stat_date, notification_id |
@@ -395,6 +403,60 @@ GAP、未生成、过期与已确认零请求分别展示。
 | status | VARCHAR(16) | 否 | 未声明 | — | PENDING、RUNNING、UNCERTAIN、FAILED、SUCCEEDED、GAP 或 EXPIRED |
 | record_json | STRING | 否 | 未声明 | — | 最新成功版本、覆盖、活动任务及月依赖的日版本集合 |
 | updated_at | DATETIME(3) | 否 | 未声明 | — | 北京时间 最近状态变更时间 |
+
+## observer_ingest_rejections
+
+**作用：** Observer 直写校验拒绝记录。
+
+保留拒绝原因及摘要。
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 实体表，Unique Key Merge-on-Write |
+| 写入者 | Observer |
+| 读取者 | 运维诊断 |
+| 数据粒度 | 一条来源卷记录和摘要 |
+| 唯一键 | record_date, observer_source_id, observer_record_id, payload_hash |
+| 分区、分桶及保留 | 北京时间动态日分区 |
+| 实现状态 | 已实现 |
+| 定义来源 | [004_observer_direct.sql](../migrations/doris/metering/004_observer_direct.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| record_date | DATE | 否 | 未声明 | 唯一键 | 北京时间落盘日期 |
+| observer_source_id | CHAR(32) | 否 | 未声明 | 唯一键 | PVC 中持久化的来源 ID |
+| observer_record_id | BIGINT | 否 | 未声明 | 唯一键 | 来源卷内的 SQLite 记录 ID |
+| payload_hash | CHAR(64) | 否 | 未声明 | 唯一键 | 原始事件摘要 |
+| reason | VARCHAR(128) | 否 | 未声明 | — | 拒绝原因码 |
+| record_at | DATETIME(3) | 否 | 未声明 | — | 北京时间落盘时间 |
+| ingested_at | DATETIME(3) | 否 | 未声明 | — | 北京时间批次冻结时间 |
+
+## observer_batch_receipts
+
+**作用：** Observer 直写批次的持久完成凭据。
+
+确认批次的明细、冲突及通知已可见。
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 实体表，Unique Key Merge-on-Write |
+| 写入者 | Observer |
+| 读取者 | 本地积压恢复及回收 |
+| 数据粒度 | 一个来源卷的冻结批次 |
+| 唯一键 | observer_source_id, batch_id |
+| 分区、分桶及保留 | 按来源卷分 4 桶 |
+| 实现状态 | 已实现 |
+| 定义来源 | [004_observer_direct.sql](../migrations/doris/metering/004_observer_direct.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| observer_source_id | CHAR(32) | 否 | 未声明 | 唯一键 | PVC 中持久化的来源 ID |
+| batch_id | CHAR(64) | 否 | 未声明 | 唯一键 | 确定性冻结批次 ID |
+| first_record_id | BIGINT | 否 | 未声明 | — | 批次第一条本地记录 ID |
+| last_record_id | BIGINT | 否 | 未声明 | — | 批次最后一条本地记录 ID |
+| notification_count | BIGINT | 否 | 未声明 | — | 已确认日期通知数 |
+| notification_digest | CHAR(64) | 否 | 未声明 | — | 已确认日期通知集合摘要 |
+| confirmed_at | DATETIME(3) | 否 | 未声明 | — | 批次冻结时间 |
 
 ## event_conflicts
 
@@ -819,7 +881,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 ## 初始化与文档再生成
 
-新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。旧开发库需选用新库重建，初始化工具不会自动删库或转换旧数据。
+新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。现有 Kafka 模式数据库使用 upgrades/004_observer_direct.sql 原地升级。初始化工具只创建最终结构。
 
 修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：
 

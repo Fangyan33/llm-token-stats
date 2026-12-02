@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 import re
 
-MIGRATIONS = ('001_init.sql', '002_consumer_coordination.sql', '003_usage_summaries.sql')
+MIGRATIONS = ('001_init.sql', '002_consumer_coordination.sql', '003_usage_summaries.sql', '004_observer_direct.sql')
 
 
 def database_name(value):

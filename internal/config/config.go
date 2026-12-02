@@ -120,7 +120,38 @@ func (c LookupCache) settings(prefix string) (LookupCacheSettings, error) {
 	}, nil
 }
 
+type BatchLimits struct {
+	Rows    int `json:"max_batch_rows"`
+	Bytes   int `json:"max_batch_bytes"`
+	FlushMS int `json:"flush_interval_ms"`
+}
+
+func (b BatchLimits) Ready(rows int, bytes int64, nextDoesNotFit bool, age time.Duration) bool {
+	return rows >= b.Rows || bytes >= int64(b.Bytes) || nextDoesNotFit || age >= Duration(b.FlushMS)
+}
+
+func (b *BatchLimits) defaults(r *configdiag.Report, code, prefix string) {
+	if b.Rows == 0 {
+		b.Rows = 5000
+	}
+	if b.Bytes == 0 {
+		b.Bytes = 4 << 20
+	}
+	if b.FlushMS == 0 {
+		b.FlushMS = 15000
+	}
+	r.Number(int64(b.Rows), 1, 20000, code, prefix+".max_batch_rows")
+	r.Number(int64(b.Bytes), 32768, 16<<20, code, prefix+".max_batch_bytes")
+	r.Number(int64(b.FlushMS), 1, 600000, code, prefix+".flush_interval_ms")
+}
+
 type Observer struct {
+	OutputMode                    string        `json:"output_mode,omitempty"`
+	DorisBatch                    BatchLimits   `json:"doris_batch"`
+	SpoolDir                      string        `json:"spool_dir,omitempty"`
+	SpoolMaxBytes                 int64         `json:"spool_max_bytes,omitempty"`
+	QueueMaxRecords               int           `json:"queue_max_records,omitempty"`
+	QueueMaxBytes                 int           `json:"queue_max_bytes,omitempty"`
 	ClusterName                   string        `json:"cluster_name"`
 	DeploymentEnvironment         string        `json:"deployment_environment"`
 	ServiceLookup                 Lookup        `json:"service_lookup"`
@@ -192,12 +223,18 @@ func Read(path string) (Config, error) {
 		return c, configdiag.Source(err, path)
 	}
 	r := &configdiag.Report{Source: path}
-	r.Check(kafkaTopicName.MatchString(c.Kafka.Topic) && c.Kafka.Topic != "." && c.Kafka.Topic != "..", "config_kafka", "kafka.topic", "invalid_topic", "1..249 ASCII letters, digits, '.', '_' or '-'; not '.' or '..'")
-	r.Check(len(c.Kafka.Brokers) > 0, "config_kafka", "kafka.bootstrap_servers", "empty_list", "at least one broker")
+	r.Merge(c.KafkaEndpoint())
 	if err := r.Err(); err != nil {
 		return c, err
 	}
 	return c, nil
+}
+
+func (c Config) KafkaEndpoint() error {
+	r := &configdiag.Report{}
+	r.Check(kafkaTopicName.MatchString(c.Kafka.Topic) && c.Kafka.Topic != "." && c.Kafka.Topic != "..", "config_kafka", "kafka.topic", "invalid_topic", "1..249 ASCII letters, digits, '.', '_' or '-'; not '.' or '..'")
+	r.Check(len(c.Kafka.Brokers) > 0, "config_kafka", "kafka.bootstrap_servers", "empty_list", "at least one broker")
+	return r.Err()
 }
 
 // Kafka topic names are configurable so isolated deployments do not share data.
@@ -205,6 +242,18 @@ var kafkaTopicName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)
 
 func (c *Config) ObserverDefaults() error {
 	r := &configdiag.Report{}
+	if c.Observer.OutputMode == "" {
+		c.Observer.OutputMode = "kafka"
+	}
+	r.Check(c.Observer.OutputMode == "kafka" || c.Observer.OutputMode == "doris", "config_observer", "observer.output_mode", "invalid_output_mode", "kafka or doris")
+	c.Observer.DorisBatch.defaults(r, "config_observer", "observer.doris_batch")
+	if c.Doris.Database == "" {
+		c.Doris.Database = "metering"
+	}
+	mergeSpool(r, &c.Kafka.SpoolDir, c.Observer.SpoolDir, "spool_dir", "spool_dir")
+	mergeSpool(r, &c.Kafka.SpoolMaxBytes, c.Observer.SpoolMaxBytes, "spool_max_bytes", "spool_max_bytes")
+	mergeSpool(r, &c.Kafka.ProducerMaxRecords, c.Observer.QueueMaxRecords, "queue_max_records", "producer_max_records")
+	mergeSpool(r, &c.Kafka.ProducerMaxBytes, c.Observer.QueueMaxBytes, "queue_max_bytes", "producer_max_bytes")
 	r.Merge(c.Kafka.ProducerDefaults())
 	r.Merge(c.Observer.RequestTokenDefaults())
 	if c.Observer.ReceiveQueueBatches == 0 {
@@ -275,6 +324,14 @@ func (c *Config) ObserverDefaults() error {
 	validateStrings(r, c.Observer.Details, 0, 128, "config_observer", "observer.response_code_details_allowlist")
 	return r.Err()
 }
+func mergeSpool[T comparable](r *configdiag.Report, legacy *T, current T, field, oldField string) {
+	var unset T
+	if current == unset {
+		return
+	}
+	r.Check(*legacy == unset || *legacy == current, "config_observer", "observer."+field, "conflicting_legacy_value", "same value as kafka."+oldField)
+	*legacy = current
+}
 func (c *Config) ConsumerDefaults() error {
 	if c.Consumer.Health == "" {
 		c.Consumer.Health = ":9092"
@@ -282,23 +339,14 @@ func (c *Config) ConsumerDefaults() error {
 	if c.Consumer.Group == "" {
 		c.Consumer.Group = "llm-metering-doris-v1"
 	}
-	if c.Consumer.Rows == 0 {
-		c.Consumer.Rows = 5000
-	}
-	if c.Consumer.Bytes == 0 {
-		c.Consumer.Bytes = 4 << 20
-	}
-	if c.Consumer.FlushMS == 0 {
-		c.Consumer.FlushMS = 15000
-	}
 	if c.Doris.Database == "" {
 		c.Doris.Database = "metering"
 	}
 	r := &configdiag.Report{}
 	r.Check(text(c.Consumer.Group, 128), "config_consumer", "consumer.group_id", "invalid_text", "nonempty UTF-8 string of at most 128 bytes")
-	r.Number(int64(c.Consumer.Rows), 1, 20000, "config_consumer", "consumer.max_batch_rows")
-	r.Number(int64(c.Consumer.Bytes), 32768, 16<<20, "config_consumer", "consumer.max_batch_bytes")
-	r.Number(int64(c.Consumer.FlushMS), 1, 600000, "config_consumer", "consumer.flush_interval_ms")
+	limits := BatchLimits{c.Consumer.Rows, c.Consumer.Bytes, c.Consumer.FlushMS}
+	limits.defaults(r, "config_consumer", "consumer")
+	c.Consumer.Rows, c.Consumer.Bytes, c.Consumer.FlushMS = limits.Rows, limits.Bytes, limits.FlushMS
 	r.Check(DatabaseName(c.Doris.Database), "config_consumer", "doris.database", "invalid_identifier", "ASCII letter followed by up to 63 letters, digits or underscores")
 	validateStrings(r, c.Consumer.AcceptedConfigs, 1, 1024, "config_consumer", "consumer.accepted_config_versions")
 	validateStrings(r, c.Consumer.Flags, 0, 128, "config_consumer", "consumer.response_flags_allowlist")
@@ -342,7 +390,9 @@ func readComponent(path string, observer bool) (Config, error) {
 		}
 	}
 	r := &configdiag.Report{Source: path}
-	r.Merge(err)
+	if !observer || c.Observer.OutputMode != "doris" {
+		r.Merge(err)
+	}
 	if observer {
 		r.Merge(c.ObserverDefaults())
 	} else {

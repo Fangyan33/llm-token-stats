@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestProducerDefaultsAndCoupledLimits(t *testing.T) {
 	c := Kafka{}
@@ -24,5 +29,32 @@ func TestProducerDefaultsAndCoupledLimits(t *testing.T) {
 	c = Kafka{ProducerMaxBytes: 32768, ProducerDeliveryMS: 20000}
 	if err := c.ProducerDefaults(); err != nil || c.ProducerBatchBytes > c.ProducerMaxBytes || c.ProducerWatchdogMS != 22000 {
 		t.Fatal("dependent defaults not derived", c, err)
+	}
+}
+
+func TestObserverDirectConfigAndLegacySpool(t *testing.T) {
+	t.Setenv("POD_UID", "test-pod")
+	raw, err := os.ReadFile("../../configs/observer.doris.production.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "observer.json")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ReadObserver(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Observer.OutputMode != "doris" || cfg.Observer.DorisBatch.Rows != 5000 || cfg.Kafka.SpoolMaxBytes != 16<<30 || len(cfg.Kafka.Brokers) != 0 {
+		t.Fatalf("unexpected defaults: %+v", cfg.Observer.DorisBatch)
+	}
+	if _, err := ReadConsumer(path); err == nil {
+		t.Fatal("Consumer accepted a configuration without Kafka")
+	}
+
+	cfg.Kafka.SpoolMaxBytes = 1024
+	if err := cfg.ObserverDefaults(); configdiag.Find(err) == nil || configdiag.Find(err).Issues[0].Field != "observer.spool_max_bytes" {
+		t.Fatalf("conflicting legacy value: %v", err)
 	}
 }

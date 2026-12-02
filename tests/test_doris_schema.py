@@ -45,7 +45,7 @@ class DorisSchemaTests(unittest.TestCase):
     def test_all_current_objects_and_columns_have_annotations(self):
         tables = [r for r in self.relations.values() if r['kind'] == 'TABLE']
         views = [r for r in self.relations.values() if r['kind'] == 'VIEW']
-        self.assertEqual((len(tables), sum(len(r['columns']) for r in tables)), (10, 128))
+        self.assertEqual((len(tables), sum(len(r['columns']) for r in tables)), (12, 144))
         self.assertEqual((len(views), sum(len(r['columns']) for r in views)), (5, 215))
         materialized = [r for r in self.relations.values() if r['kind'] == 'MATERIALIZED VIEW']
         self.assertEqual([r['name'] for r in materialized], ['usage_daily_mv', 'usage_monthly_mv'])
@@ -78,7 +78,7 @@ class DorisSchemaTests(unittest.TestCase):
                     'consumer_partition_origins': 4, 'consumer_partition_gaps': 4,
                     'usage_daily_mv': 8, 'usage_monthly_mv': 8,
                     'summary_mv_refresh_runs': 4, 'summary_mv_refresh_inputs': 4,
-                    'summary_mv_refresh_state': 4}
+                    'summary_mv_refresh_state': 4, 'observer_ingest_rejections': 8, 'observer_batch_receipts': 4}
         actual = {}
         for name in schema.INITIALIZATIONS:
             for statement in schema.statements((schema.DDL / name).read_text()):

@@ -42,7 +42,7 @@ class LocalCollectionTests(unittest.TestCase):
         self.assertEqual(starts, [('up', '-d', 'kafka', 'doris')])
         metadata.assert_called_once_with('metering_development')
         statements = [call.kwargs['input'] for call in compose.call_args_list if call.kwargs.get('input')]
-        self.assertEqual(len(statements), 3)
+        self.assertEqual(len(statements), 4)
         self.assertIn('CREATE DATABASE IF NOT EXISTS metering_development\n'
                       'PROPERTIES ("replication_allocation" = "tag.location.default:1");', statements[0])
 
@@ -66,7 +66,7 @@ class LocalCollectionTests(unittest.TestCase):
             local.infra_up()
         calendar.assert_called_once_with('metering_development')
         statements = [c.kwargs['input'] for c in commands.call_args_list if c.kwargs.get('input')]
-        self.assertEqual(len(statements), 3)
+        self.assertEqual(len(statements), 4)
         self.assertTrue(all('DROP ' not in s and 'ALTER ' not in s and 'CREATE OR REPLACE' not in s for s in statements))
 
     def test_old_calendar_is_rejected_before_migrations(self):

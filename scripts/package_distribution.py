@@ -92,7 +92,7 @@ def service(name, namespace, ports, headless=False):
 
 
 def output_mode(args):
-    return getattr(args, 'observer_output_mode', 'kafka')
+    return getattr(args, 'observer_output_mode', 'doris')
 
 
 def infrastructure(args, images):
@@ -160,9 +160,9 @@ def configurations(args):
     consumer['consumer']['group_id'] = args.group
     consumer['doris'].update(database=args.database, fe_url=f'http://llm-token-stats-doris.{ns}.svc.cluster.local:8040')
     observer['observer']['output_mode'] = output_mode(args)
+    observer['doris'] = copy.deepcopy(consumer['doris'])
     if output_mode(args) == 'doris':
         del observer['kafka']
-        observer['doris'] = copy.deepcopy(consumer['doris'])
     # all-in-one 的 FE 会重定向到容器回环地址，因此直接访问 BE 的 Stream Load 端口。
     credentials = {
         'DORIS_DSN': (f'root@tcp(llm-token-stats-doris.{ns}.svc.cluster.local:9030)/{args.database}'
@@ -334,6 +334,22 @@ def summary_resources(args, images):
                                          'template': template}}})]
 
 
+def render_kafka_option(args, images, output):
+    kafka = copy.copy(args)
+    kafka.observer_output_mode = 'kafka'
+    directory = output / 'options/kafka'
+    write_yaml(directory / '10-infrastructure.yaml', [
+        r for r in infrastructure(kafka, images) if r['metadata']['name'] == 'llm-token-stats-kafka'])
+    configs = {r['metadata']['name']: r for r in configurations(kafka)}
+    write_yaml(directory / '20-config.yaml', [
+        configs[name] for name in ('llm-token-stats-consumer', 'llm-token-stats-consumer-credentials')])
+    write_yaml(directory / '30-init.yaml', [
+        r for r in initialization(kafka, images) if r['metadata']['name'] == 'llm-token-stats-kafka-init'])
+    write_yaml(directory / '40-applications.yaml', [
+        r for r in applications(kafka, images) if r['metadata']['name'] == 'llm-token-stats-consumer'])
+    write_yaml(directory / '50-observer.yaml', [configs['llm-token-stats-observer']])
+
+
 def render_manifests(args, images, output, wasm_file=None):
     gateway_config = gateway_configuration(args)
     ns = args.namespace
@@ -346,6 +362,7 @@ def render_manifests(args, images, output, wasm_file=None):
             ('40-applications', applications(args, images)),
             ('50-usage-worker', summary_resources(args, images))):
         write_yaml(output / 'k8s' / (filename + '.yaml'), resources)
+    render_kafka_option(args, images, output)
     migrations = output / 'migrations'
     migrations.mkdir(exist_ok=True)
     upgrade_dir = migrations / 'upgrades'
@@ -422,10 +439,8 @@ def package(args):
     images = {'observer': 'llm-token-stats-observer:' + tag, 'consumer': 'llm-token-stats-consumer:' + tag,
               'usage-worker': 'llm-token-stats-usage-worker:' + tag,
               **RUNTIME_IMAGES}
-    if output_mode(args) == 'doris':
-        del images['kafka'], images['consumer']
     archived_images = images if args.include_dependency_images else {
-        name: images[name] for name in ('observer', 'consumer', 'usage-worker') if name in images}
+        name: images[name] for name in ('observer', 'consumer', 'usage-worker')}
     external_images = {name: image for name, image in images.items() if name not in archived_images}
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.metering-package-', dir=target.parent) as directory:
@@ -442,6 +457,7 @@ def package(args):
                     'archived_images': archived_images, 'external_images': external_images,
                     'image_details': records, 'wasm_sha256': wasm_sha,
                     'doris_migrations': list(MIGRATIONS), 'observer_output_mode': output_mode(args),
+                    'optional_manifests': {'kafka': 'options/kafka'},
                     'namespace': args.namespace, 'gateway_namespace': args.gateway_namespace,
                     'accepted_request_hosts': gateway_config['accepted_request_hosts'],
                     'gateway_selector': labels, 'gateway_filter_name': args.envoyfilter_name,
@@ -475,7 +491,8 @@ def parser():
     p.add_argument('--include-dependency-images', action='store_true',
                    help='同时归档 Kafka、Doris、Istio proxyv2 镜像；默认归档 Observer、Consumer、usage-worker')
     p.add_argument('--build-network', default='host', help='Docker 构建网络，默认 host；可指定 default')
-    p.add_argument('--observer-output-mode', choices=['kafka', 'doris'], default='kafka')
+    p.add_argument('--observer-output-mode', choices=['doris'], default='doris',
+                   help='基础清单使用 Doris 直写，Kafka 资源随包提供于 options/kafka')
     p.add_argument('--observer-storage', default='20Gi')
     p.add_argument('--storage-class', help='省略时使用目标集群默认 StorageClass；空串表示手工绑定 PV')
     p.add_argument('--kafka-storage', default='10Gi')

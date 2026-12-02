@@ -54,6 +54,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_namespace_storage_and_all_pod_images_are_self_contained(self):
         args = self.args('--namespace', 'isolated', '--storage-class', 'offline-storage', '--observer-storage', '32Gi')
+        args.observer_output_mode = 'kafka'
         resources = (bundle.infrastructure(args, self.images()) + bundle.configurations(args)
                      + bundle.initialization(args, self.images()) + bundle.applications(args, self.images())
                      + bundle.summary_resources(args, self.images()))
@@ -96,7 +97,7 @@ class DistributionTests(unittest.TestCase):
                          'PLAINTEXT://llm-token-stats-kafka-0.llm-token-stats-kafka.isolated.svc.cluster.local:9092')
 
     def test_direct_package_resources_omit_kafka_and_consumer(self):
-        args = self.args('--observer-output-mode', 'doris')
+        args = self.args()
         images = {name: image for name, image in self.images().items() if name not in ('kafka', 'consumer')}
         resources = (bundle.infrastructure(args, images) + bundle.configurations(args)
                      + bundle.initialization(args, images) + bundle.applications(args, images)
@@ -116,6 +117,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_configs_share_topic_database_and_migrations_in_required_order(self):
         args = self.args('--namespace', 'isolated', '--database', 'offline_data', '--topic', 'offline-events')
+        args.observer_output_mode = 'kafka'
         objects = {r['metadata']['name']: r for r in bundle.configurations(args)}
         observer = json.loads(objects['llm-token-stats-observer']['data']['observer.json'])
         consumer = json.loads(objects['llm-token-stats-consumer']['data']['consumer.json'])
@@ -270,6 +272,38 @@ class DistributionTests(unittest.TestCase):
                     patch.object(bundle, 'run', side_effect=run):
                 bundle.package(args)
             manifest = json.loads((args.output / 'manifest.json').read_text())
+            self.assertEqual(manifest['observer_output_mode'], 'doris')
+            self.assertEqual(manifest['optional_manifests'], {'kafka': 'options/kafka'})
+            def objects(directory):
+                resources = {}
+                for file in sorted(directory.glob('*.yaml')):
+                    for part in file.read_text().split('---\n'):
+                        if part.strip():
+                            item = decode_yaml(part)
+                            key = item['kind'], item['metadata']['name']
+                            self.assertNotIn(key, resources)
+                            resources[key] = item
+                return resources
+
+            base = objects(args.output / 'k8s')
+            optional = objects(args.output / 'options/kafka')
+            observer = ('ConfigMap', 'llm-token-stats-observer')
+            self.assertEqual(set(base) & set(optional), {observer})
+            self.assertFalse(any('kafka' in name or 'consumer' in name for _, name in base))
+            self.assertEqual(set(optional) - {observer}, {
+                ('Service', 'llm-token-stats-kafka'), ('StatefulSet', 'llm-token-stats-kafka'),
+                ('Job', 'llm-token-stats-kafka-init'), ('ConfigMap', 'llm-token-stats-consumer'),
+                ('Secret', 'llm-token-stats-consumer-credentials'),
+                ('Deployment', 'llm-token-stats-consumer')})
+            default = json.loads(base[observer]['data']['observer.json'])
+            switched = json.loads(optional[observer]['data']['observer.json'])
+            self.assertEqual(default['observer']['output_mode'], 'doris')
+            self.assertNotIn('kafka', default)
+            self.assertEqual(switched['observer']['output_mode'], 'kafka')
+            self.assertEqual(switched['doris'], default['doris'])
+            self.assertEqual(switched['kafka'], json.loads(
+                optional['ConfigMap', 'llm-token-stats-consumer']['data']['consumer.json'])['kafka'])
+            self.assertIn('  options/kafka/50-observer.yaml\n', (args.output / 'SHA256SUMS').read_text())
             self.assertEqual(manifest['gateway_filter_name'], 'llm-token-stats-envoyfilter-wasm')
             self.assertEqual(manifest['archived_images'], {
                 c: 'llm-token-stats-' + c + ':version' for c in ('observer', 'consumer', 'usage-worker')})
@@ -299,6 +333,7 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(archive.extractfile('package/envoyfilter.yaml').read().decode(), text)
                 for name, sql in expected_sql.items():
                     self.assertEqual(archive.extractfile('package/migrations/' + name).read().decode('utf-8'), sql)
+                self.assertIn('package/options/kafka/50-observer.yaml', archive.getnames())
                 for mode in ('disabled', 'enabled'):
                     self.assertIn('package/gateway/' + mode + '/envoyfilter.yaml',
                                   archive.getnames())

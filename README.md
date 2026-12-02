@@ -93,7 +93,7 @@ make package # Host 默认匹配全部合法 DNS 域名
 make package PACKAGE_ARGS="--accepted-request-host api.company.com --accepted-request-host '*.company.com'"
 # 指定目标集群、命名空间、StorageClass 和输出目录：
 make package PACKAGE_DIR=dist/target-package \
-  PACKAGE_ARGS='--accepted-request-host api.company.com --context kind-kind --namespace metering --cluster-name kind --storage-class standard'
+  PACKAGE_ARGS='--accepted-request-host api.company.com --namespace metering --cluster-name kind --storage-class standard'
 # 需要离线携带 Kafka、Doris、Istio proxyv2 镜像时显式开启：
 make package PACKAGE_DIR=dist/package-with-dependencies \
   PACKAGE_ARGS='--accepted-request-host api.company.com --include-dependency-images'
@@ -101,15 +101,15 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
 
 `make package` 编译 Wasm、构建 Observer / Consumer / usage-worker 镜像，再通过 `docker save` 将这三个应用镜像保存到 `dist/package/images/images.tar`，默认使用 `linux/amd64`。默认不拉取、不检查、不归档 Kafka、Doris 和 Istio proxyv2 镜像。指定 `--include-dependency-images` 后，额外归档 Kafka 3.9.2、Doris 4.1.3、ECDS 候选评估镜像 Istio proxyv2 1.14.6；缺少的依赖镜像会自动拉取，已有镜像会检查平台。
 
-两种模式都保留 Kafka / Doris 的单节点部署 YAML、初始化 Job 和全部配置。默认包部署前，目标节点需能拉取 Kafka / Doris 镜像，或已预先导入对应镜像；Istio 继续复用已有网关。`manifest.json` 的 `images` 记录全部镜像引用，`archived_images` 记录实际归档内容，`external_images` 记录需要目标环境准备的镜像。
+默认部署使用 Doris 直写。Kafka 的 broker、Consumer 和切换配置随包放在 `options/kafka/`。应用镜像归档包含 Consumer，供离线启用 Kafka 选项。默认部署需要在目标节点准备 Doris 镜像，启用 Kafka 时再准备 Kafka 镜像。Istio 复用已有网关。`manifest.json` 记录镜像及可选清单路径。
 
 省略 `--accepted-request-host` 时，打包默认写入 `accepted_request_hosts: ["*"]`，匹配全部合法 DNS Host。显式提供参数时完整覆盖默认值，多个域名或模式重复传参，支持精确域名、`*.company.com`（任意层级子域名，不含根域名）和 `*`；通配符需加引号，避免被 Shell 展开。脚本在构建或导出镜像前校验并规范化名单，拒绝显式空名单、非法项、重复项、超限及非 ASCII 字符。规范化后的名单写入启用态 EnvoyFilter 和 `manifest.json`。
 
 镜像构建使用本仓库 Kubernetes 测试所用的 host 网络，并传入代理环境变量；需要切换网络时可指定 `--build-network default`。服务镜像版本取自当前 Git tag / commit hash，Wasm 随 Observer 镜像分发。包内还包含镜像 ID、Wasm 摘要和全包文件校验和。输出目录非空时，打包脚本会拒绝覆盖，可通过 `PACKAGE_DIR` 指定新目录。
 
-包内 `k8s/` 包含已渲染的完整 YAML：Namespace、持久化的单节点 Kafka / Doris、Observer StatefulSet、Consumer Deployment 与 Service、全部 ConfigMap / Secret、Kafka topic 初始化 Job，以及 Doris `001/002/003` 迁移和初始化 Job。
+包内 `k8s/` 提供默认部署所需的 Namespace、Doris、Observer StatefulSet、usage-worker 和各自的配置、凭据与初始化 Job。`options/kafka/` 提供 Kafka Service 和 StatefulSet、topic 初始化 Job、Consumer Deployment 及其 ConfigMap 和 Secret，并提供切换 Observer 的 ConfigMap。全部清单均已渲染。
 
-包根目录 `migrations/` 另提供 `001_init.sql`、`002_consumer_coordination.sql`、`003_usage_summaries.sql` 三个独立 DDL 文件，按此顺序执行。库名按打包参数 `--database` 渲染，副本分配沿用目标库及集群策略，三个文件均纳入 `SHA256SUMS`。
+包根目录 `migrations/` 提供按顺序执行的 `001_init.sql` 至 `004_observer_direct.sql`，以及 `upgrades/` 中的存量升级 SQL。库名按 `--database` 渲染，副本分配沿用目标库及集群策略。迁移与可选清单均纳入 `SHA256SUMS`。
 
 启用归属查询 API 时，`service_lookup.credential_env` 只填写环境变量名 `METERING_SERVICE_LOOKUP_TOKEN`，真实密钥放入 `llm-token-stats-observer-lookups` Secret 的同名键；不要将密钥直接填进 `credential_env`。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，URI 为空时无需提供凭据。修改 ConfigMap / Secret 后重启 Observer。
 
@@ -133,8 +133,7 @@ docker load -i images/images.tar
 
 kubectl apply -f k8s/
 kubectl -n metering wait --for=condition=complete \
-  job/llm-token-stats-kafka-init job/llm-token-stats-doris-init --timeout=20m
-kubectl -n metering rollout status deployment/llm-token-stats-consumer --timeout=5m
+  job/llm-token-stats-doris-init --timeout=20m
 kubectl -n metering rollout status statefulset/llm-token-stats-observer --timeout=5m
 
 # 先应用汇总的关闭态 EnvoyFilter，确认 Wasm 下载摘要与过滤器顺序后启用。
@@ -142,13 +141,28 @@ kubectl apply -f envoyfilter.yaml
 kubectl apply -f gateway/enabled/
 ```
 
+Kafka 的启用方式由打包参数 `--observer-output-mode kafka` 改为部署可选清单。先部署 broker、topic 和 Consumer，最后应用 Observer 的切换配置并重启。若已按环境修改 Observer 参数，将相同修改同步到可选 ConfigMap 后再应用。
+
+```sh
+kubectl apply -f options/kafka/10-infrastructure.yaml \
+  -f options/kafka/20-config.yaml -f options/kafka/30-init.yaml
+kubectl -n metering wait --for=condition=complete job/llm-token-stats-kafka-init --timeout=20m
+kubectl apply -f options/kafka/40-applications.yaml
+kubectl -n metering rollout status deployment/llm-token-stats-consumer --timeout=5m
+kubectl apply -f options/kafka/50-observer.yaml
+kubectl -n metering rollout restart statefulset/llm-token-stats-observer
+kubectl -n metering rollout status statefulset/llm-token-stats-observer --timeout=5m
+```
+
+切换配置会保留 Doris 连接，原卷上的 Doris 积压可以继续补发。切回直写时，先在当前 Observer 配置中将 `observer.output_mode` 改为 `doris` 并重启，同时保留 Kafka 连接。待各 Observer 的 Kafka 积压归零且 Consumer 消费完毕后，再恢复默认 ConfigMap 并下线 Kafka 相关组件。
+
 目标集群需事先安装兼容的 Istio 控制面与采集网关数据面，配置好业务路由和鉴权，并准备足够的 PV / StorageClass。启用前确认所有匹配网关均使用兼容 ECDS 的代理版本。Istio 1.13.x 已复现宿主崩溃。打包过程不会自动部署到集群。打包成功、清单校验通过后，仍需完成生产 G0 至 G5 验收。
 
 ### GitHub Release 下载包
 
 [构建检查](.github/workflows/collection.yaml)和[发布工作流](.github/workflows/release.yaml)仅在推送 `v*` tag 时触发。普通分支推送与 PR 不触发，也不配置手动启动入口。发布工作流检出该 tag，运行 `make test` 和 `make package`，校验包内摘要，压缩后上传到该 tag 的 GitHub Release。当前发布平台为 `linux/amd64`，使用 Go 1.25.0 和 TinyGo 0.40.1；无需镜像仓库或额外 PAT，发布使用工作流自带的 `GITHUB_TOKEN` 和 `contents: write` 权限。
 
-Release 默认携带 Observer / Consumer / usage-worker 镜像和嵌入的 Wasm，保留 Kafka / Doris 部署 YAML，不携带 Kafka、Doris、Istio proxyv2 镜像。目标环境需能拉取或预先导入依赖镜像。
+Release 默认携带 Observer / Consumer / usage-worker 镜像和嵌入的 Wasm，提供默认 Doris 清单和 `options/kafka/` 可选清单，不携带 Kafka、Doris、Istio proxyv2 镜像。目标环境需能拉取或预先导入依赖镜像。
 
 GitHub Runner 无需访问目标 Kubernetes 集群，也不需要 Pod 身份；业务域名参数可按需限定，省略时匹配全部合法 DNS Host。在仓库 Settings → Secrets and variables → Actions → Variables 配置以下 Repository variables：
 
@@ -676,4 +690,4 @@ Observer、Consumer、usage-worker 通过环境变量 `LOG_LEVEL=debug|info|warn
 
 ### Observer 异步直写 Doris
 
-生产配置可参考 [Observer 直写样例](configs/observer.doris.production.example.json)。在 Observer 配置中设置 `observer.output_mode=doris` 并提供独立 Doris DSN，使用 [Observer StatefulSet](deploy/observer/observer.yaml) 时通过 `llm-token-stats-observer-doris` Secret 注入 DSN。新部署可通过 `make package PACKAGE_ARGS='--observer-output-mode doris'` 生成无 Kafka 和 Consumer 的离线包。Compose 联调使用 `make local-up LOCAL_COLLECTION_ARGS='--observer-output-mode doris'`，已有联调栈可用 `OBSERVER_CONFIG_FILE` 指向同时保留旧目标配置的文件。查看 [攒批参数、存量升级与切换步骤](docs/collection-components.md#observer-直写-doris)。
+生产配置可参考 [Observer 直写样例](configs/observer.doris.production.example.json)。在 Observer 配置中设置 `observer.output_mode=doris` 并提供独立 Doris DSN，使用 [Observer StatefulSet](deploy/observer/observer.yaml) 时通过 `llm-token-stats-observer-doris` Secret 注入 DSN。新部署使用 `make package` 生成的默认 Doris 直写清单，Kafka 资源位于 `options/kafka/`。Compose 联调使用 `make local-up LOCAL_COLLECTION_ARGS='--observer-output-mode doris'`，已有联调栈可用 `OBSERVER_CONFIG_FILE` 指向同时保留旧目标配置的文件。查看 [攒批参数、存量升级与切换步骤](docs/collection-components.md#observer-直写-doris)。

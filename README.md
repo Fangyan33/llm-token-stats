@@ -1,12 +1,12 @@
 # LLM Token Stats
 
-LLM Token Stats 在网关旁路观察大模型请求和响应，提取模型返回的 token usage，经 Kafka 写入 Doris，供用量统计和分析使用。系统保留请求明细、用量状态和消费恢复记录，目前支持 Chat Completions 的 JSON 与 SSE 响应。
+LLM Token Stats 在网关旁路观察大模型请求和响应，提取模型返回的 token usage，由 Observer 先落盘，再直接或经 Kafka 和 Consumer 写入 Doris，供用量统计和分析使用。系统保留请求明细、用量状态和消费恢复记录，目前支持 Chat Completions 的 JSON 与 SSE 响应。
 
 业务请求直接经过网关到模型服务，采集通过独立的有界通道进行，采集失败时放行业务。未知用量保留 `null/unknown`，不按零用量计算。请求和响应正文只在采集过程中临时处理，不写入 Kafka、数据库或日志。
 
 当前协议已移除 application_id。Wasm 仅从 Authorization: Bearer 提取临时 api_key，并发送入口 authority。Observer 使用配置的 cluster_name/deployment_environment，通过服务和客户查询接口解析归属。
 
-两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Kafka 写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。两个接口默认各缓存成功结果 30 分钟，瞬时故障时最多再沿用 15 分钟；认证或业务明确错误清除旧值，历史快照保持不变。缓存通过各自的 `cache` 配置调整，修改后重启 Observer。具体说明见[归属接口说明](docs/spec/plan/host-service-provider-implementation.md)。
+两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 随事件写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。两个接口默认各缓存成功结果 30 分钟，瞬时故障时最多再沿用 15 分钟；认证或业务明确错误清除旧值，历史快照保持不变。缓存通过各自的 `cache` 配置调整，修改后重启 Observer。具体说明见[归属接口说明](docs/spec/plan/host-service-provider-implementation.md)。
 
 
 当前请求标识分为：Observer 生成的内部 `observation_id`、Wasm 从 `logical_request_id_headers` 有序列表提取的可空客户端 `logical_request_id`，以及网关可见的 `x_request_id`。候选列表缺省或为空时不采集客户端 ID；最多 8 个头，取首个非空且匹配 `[A-Za-z0-9._:-]{1,128}` 的单值，跳过缺失、非法或重复头，不截断、不补值。配置示例按 `x-client-request-id`、`request_id` 排序。客户端 ID 可重复，内部关联和计数统一使用 `observation_id`；采集插件不再注入 `X-Metering-Request-Id`。Kafka 事件保持唯一的 `schema_version=1` 契约，当前模型直接采用上述字段语义。详情见[采集标识契约](docs/gateway-request-collection-implementation.md#22-请求标识及时间)。
@@ -24,7 +24,9 @@ flowchart LR
     Gateway --- Wasm[网关内 Wasm 插件]
     Gateway -. 加载时 HTTP 下载 Wasm .-> Observer
     Wasm -. 有界 gRPC 观察流 .-> Observer
-    Observer -->|原生 Kafka Producer| Kafka
+    Observer --> Spool[本副本 PVC 上的 SQLite]
+    Spool -->|离线包默认：Observer 直写| Doris
+    Spool -->|可选：Observer 原生 Producer| Kafka
     Kafka --> Consumer
     Consumer -->|Stream Load / SQL 确认可见性| Doris
 ```
@@ -33,7 +35,7 @@ flowchart LR
 | --- | --- | --- |
 | Istio / Envoy 网关 | 执行鉴权、路由和业务转发，向 Wasm 提供入口 Host、路由和 Bearer 凭证 | 复用现有入口网关；本地使用 `istio/proxyv2:1.13.5` 中的 Envoy |
 | Gateway Observer Wasm | 按 POST 与精确路径白名单选择请求，`route_name: "*"` 忽略路由名；默认跳过请求正文，可显式开启请求体分片采集；有界旁路发送响应片段，在共享 gRPC 流中复用多个观察 | 已实现；在网关内加载和运行，不单独部署，也不直接连接 Kafka |
-| Observer | 接收观察流，分配请求 ID，解析 JSON / SSE usage，生成 `request_started`、`usage_observed` 事件，通过原生 Producer 发送 Kafka | 已实现；入口为 `cmd/observer/`，提供 gRPC、两类归属查询占位、健康检查、指标及独立 HTTP Wasm 下载端口 |
+| Observer | 接收观察流，分配请求 ID，解析 JSON / SSE usage，生成 `request_started`、`usage_observed` 事件，提交到 SQLite 后异步直写 Doris 或发送 Kafka | 已实现；入口为 `cmd/observer/`，提供 gRPC、两类归属查询占位、健康检查、指标及独立 HTTP Wasm 下载端口 |
 | Kafka | 缓冲结构化事件，按分区保存消费位置，为 Consumer 重放提供数据 | 外部基础设施；本地由 Compose 启动 |
 | Consumer | 校验事件与摘要，去重并保留冲突证据；将明细、拒绝诊断、日期通知和批次凭据写入 Doris，确认全部可见后提交 offset | 已实现；入口为 `cmd/consumer/`，多个副本使用同一 consumer group 分摊分区 |
 | Doris | 保存事件、请求视图、冲突标记和消费协调状态，支持 SQL 查询 | 已提供迁移；本地使用单 FE / BE，生产使用独立集群 |
@@ -207,7 +209,7 @@ Observer 镜像将同一份 `dist/gateway-observer-v1.wasm` 放在 `/usr/share/m
 }
 ```
 
-Observer 每个副本独占 RWO PVC（默认 20Gi），使用 SQLite 保存已刷盘的事件。Kafka 确认后按记录回收；刷盘前故障仍可能漏采。通过 `metering_spool_pending_events`、`metering_spool_pending_bytes`、`metering_spool_oldest_age_ms` 观察积压，通过 `metering_producer_dropped_total`、`metering_spool_retry_total` 和 `metering_spool_reclaimed_total` 区分入口损失、投递重试和回收。
+Observer 每个副本独占 RWO PVC（默认 20Gi），使用 SQLite 保存已刷盘的事件。直写模式在 Doris 批次完成凭据可见后回收，Kafka 模式在 Kafka 确认后按记录回收；刷盘前故障仍可能漏采。通过 `metering_spool_pending_events`、`metering_spool_pending_bytes`、`metering_spool_oldest_age_ms` 观察积压，通过 `metering_producer_dropped_total`、对应目标的 `metering_spool_doris_retry_total` 或 `metering_spool_kafka_retry_total` 和 `metering_spool_reclaimed_total` 区分入口损失、投递重试和回收。
 
 从旧 Deployment 升级时先创建 headless Service 和 StatefulSet，保留旧业务 Service 的选择器。等待新 Pod Ready，通过其独立地址发送采集并确认刷盘、回收，再将原业务 Service 选择器切换到 `app=llm-token-stats-observer-spool`。同步更新按 Pod 标签匹配的网格和网络策略。等旧 Pod 的活动观察和在途记录清零再下线旧 Deployment。缩容前先让目标序号停止接收新连接、排空活跃流和磁盘积压，再减少副本数并保留 PVC。删除 PVC 会删除其中的待发事件。
 
@@ -691,3 +693,5 @@ Observer、Consumer、usage-worker 通过环境变量 `LOG_LEVEL=debug|info|warn
 ### Observer 异步直写 Doris
 
 生产配置可参考 [Observer 直写样例](configs/observer.doris.production.example.json)。在 Observer 配置中设置 `observer.output_mode=doris` 并提供独立 Doris DSN，使用 [Observer StatefulSet](deploy/observer/observer.yaml) 时通过 `llm-token-stats-observer-doris` Secret 注入 DSN。新部署使用 `make package` 生成的默认 Doris 直写清单，Kafka 资源位于 `options/kafka/`。Compose 联调使用 `make local-up LOCAL_COLLECTION_ARGS='--observer-output-mode doris'`，已有联调栈可用 `OBSERVER_CONFIG_FILE` 指向同时保留旧目标配置的文件。查看 [攒批参数、存量升级与切换步骤](docs/collection-components.md#observer-直写-doris)。
+
+直写时，已落盘的事件在 SQLite 中等候。默认每批最多选取 5,000 条载入内存，积压可以超过 20,000 条。Doris 恢复后，Observer 会从原 PVC 逐批补写；攒批等待时间到期会触发尾批发送。每次 Stream Load 请求的服务端超时为 30 秒，HTTP 客户端超时为 60 秒，整个批次的一次处理共用 300 秒。确认失败会保留冻结批次并退避重试，后续批次在本副本的 PVC 上等待。详见[积压示例、超时与补写条件](docs/collection-components.md#observer-直写-doris)。

@@ -1,6 +1,6 @@
 # 网关采集组件运行说明
 
-Wasm 旁路发送有界片段，Observer 解析并把事件提交到本地 SQLite。默认由 Kafka Consumer 写入 Doris，确认可见后提交 offset。也可以配置 Observer 从本地队列直接批量写入 Doris。业务请求直接经过网关到模型服务。采集产生 `request_started` 和 `usage_observed`，未知值保留 null/unknown。
+Wasm 旁路发送有界片段，Observer 解析并把事件提交到本地 SQLite。离线包默认由 Observer 从本地队列直接批量写入 Doris。选择 Kafka 模式时，Consumer 写入 Doris 并确认可见后提交 offset。业务请求直接经过网关到模型服务。采集产生 `request_started` 和 `usage_observed`，未知值保留 null/unknown。
 
 本轮命令、故障处理及资源归零证据见[本地验证记录](spec/plan/gateway-collection-verification.md)，实际镜像 digest 见[镜像记录](../deploy/local/images.lock.json)。
 
@@ -334,11 +334,31 @@ Wasm 构建现在同时执行 SDK 的真实 TinyGo/Wasm 缓冲所有权回归，
 
 ### Observer 直写 Doris
 
-Observer 的 `observer.output_mode` 默认为 `kafka`。设置为 `doris` 后，新事件在同一 SQLite 事务队列提交，再由后台通过 Stream Load 写入 Doris。每副本按 `observer.doris_batch` 独立攒批。三个参数分别是 `max_batch_rows`（默认 5000）、`max_batch_bytes`（默认 4 MiB，按编码后的 key 与 value 计）和 `flush_interval_ms`（默认 15000，从最老事件刷盘开始计时）。先触发的阈值决定何时写出，每个副本同时处理一个 Doris 批次。连接地址、库名和凭据通过当前 Observer 配置文件的 `doris` 配置指定，配置样例见 [Observer 直写配置](../configs/observer.doris.production.example.json)。
+手写配置省略 `observer.output_mode` 时，程序取值为 `kafka`。`make package` 生成的默认清单显式设置为 `doris`。设置为 `doris` 后，新事件在同一 SQLite 事务队列提交，再由后台通过 Stream Load 写入 Doris。每副本按 `observer.doris_batch` 独立攒批。三个参数分别是 `max_batch_rows`（默认 5000）、`max_batch_bytes`（默认 4 MiB，按编码后的 key 与 value 计）和 `flush_interval_ms`（默认 15000，从最老事件刷盘开始计时）。先触发的阈值决定何时写出，每个副本同时处理一个 Doris 批次。连接地址、库名和凭据通过当前 Observer 配置文件的 `doris` 配置指定，配置样例见 [Observer 直写配置](../configs/observer.doris.production.example.json)。
 
 `observer.spool_dir`、`spool_max_bytes`、`queue_max_records`、`queue_max_bytes` 分别控制落盘目录、待发数据容量和落盘前的内存队列条数及字节。旧 Kafka 下的 spool 与 Producer 限额字段仍可读。新旧字段并存时值须一致。两个投递目标共享此容量。直写会为冻结批次和 SQLite WAL 预留额外文件系统空间。满盘后保留已提交的积压，新增事件丢弃并计数，业务请求仍继续转发。
 
-直写在首次调用 Doris 前固定批次成员、校验结果、写入时间和来源 ID。它依次确认明细或拒绝记录、冲突标记、日期通知和批次凭据均可见，才删除对应本地记录。崩溃后从原 PVC 恢复，凭据已可见的批次可直接回收。证据与用量按现有业务逻辑去重。汇总刷新仍由 usage-worker 消费日期通知。
+**攒批位置与恢复示例**
+
+Observer 先将编码后的事件放入有界内存入口队列，后台分批提交到本副本 PVC 上 SQLite 的 `pending` 表。发送器先按本地记录 ID 顺序读取大小和时间，满足攒批条件后才把选中记录的 key 和事件内容读入内存，校验并编码。在首次访问 Doris 前，发送器把批次成员、校验结果、写入时间和来源 ID 固定下来，将冻结结果存入 SQLite 的 `direct_batch` 表。原始待发记录保留到确认后回收。[入口与提交](../internal/producer/spool.go#L118) · [选择与冻结](../internal/producer/direct.go#L68)
+
+例如，一个副本有 20,500 条已提交的有效事件。假设没有先前冻结的小批次、没有新事件加入，所有记录均已等待超过 `flush_interval_ms`，且字节上限没有提前触发。设置 `max_batch_rows=5000` 时，Doris 恢复后会依次写入四批各 5,000 条，再写最后 500 条。尾批已经等够时间，轮到它时即可发送。行数限制只作用于单批，积压容量受 `spool_max_bytes` 和卷可用空间约束；超过攒批等待时间的记录继续保留。
+
+**写入较慢时的超时与重试**
+
+| 限制 | 当前值 | 作用范围 |
+| --- | ---: | --- |
+| Stream Load 服务端超时 | 30 秒 | Observer 在每次导入请求中发送的 `timeout` 请求头 |
+| HTTP 客户端超时 | 60 秒 | 一次 HTTP 调用，包括连接、重定向和响应读取 |
+| Observer 单批单次处理预算 | 300 秒 | 从读取或构建冻结批次开始，所有表的导入、完成凭据查询、事务可见性与行键核验共享剩余时间 |
+
+这三个值目前固定在代码中。`observer.doris_batch.flush_interval_ms` 只控制攒批等待时间。HTTP 调用及 SQL 核验均受本次批次剩余预算约束。[HTTP 客户端](../internal/doris/store.go#L53) · [Stream Load 与事务核验](../internal/doris/store.go#L184) · [批次处理预算](../internal/producer/direct.go#L182)
+
+Doris 返回 `Publish Timeout` 且加载行数核对通过，或 HTTP 超时导致结果未知时，Observer 在剩余预算内按原 label 查询导入事务。事务达到 `VISIBLE` 后再核对行键。Doris 明确拒绝导入、加载行数不符或事务已中止时，本次尝试提前结束。处理失败或到期仍无法确认时，整批保留在 SQLite，按带抖动的指数退避自动重试。每个副本串行处理 Doris 批次，一批持续失败会挡住该副本的后续批次。[事务处理](../internal/doris/store.go#L224) · [重试退避](../internal/producer/spool.go#L176)
+
+每次处理先查 Doris 的 `observer_batch_receipts`。如果上次已完成写入、只是本地回收前进程退出，重启挂回原 PVC 后查到匹配凭据即可回收。如果查询成功且凭据不存在，就沿用冻结批次和原 label，依次确认明细或拒绝记录、冲突标记、日期通知和完成凭据均可见，再在同一个 SQLite 事务中删除该批待发记录与冻结结果。凭据查询出错也保留整批。汇总仍由 usage-worker 根据日期通知刷新。[凭据查询](../internal/doris/store.go#L258) · [重试与回收](../internal/producer/direct.go#L182)
+
+只要原 PVC 完好、Observer 能继续运行、Doris 恢复可写且各批次能完成入库校验，已提交到 SQLite 的有效事件就会继续逐批补写。业务转发和采集帧 ACK 均不等刷盘或写库。入口已满、落盘前进程退出、卷空间不足或 SQLite 提交失败时，新事件可能漏采。
 
 上线时先执行 [Doris 升级脚本](../migrations/doris/upgrades/004_observer_direct.sql) 并等待 `SHOW ALTER TABLE COLUMN` 中的 `events_raw` schema change 完成。然后更新 Observer 配置并滚动重启。保留旧目标连接配置和凭据，直至每个 Observer 的该目标积压归零。Kafka 切直写时还须核对 Consumer 已把各分区提交到 topic 末尾，并确认批次凭据可见，然后下线 Kafka 和 Consumer。直写切回 Kafka 时先准备好 Kafka 和 Consumer，再滚动重启 Observer，保留 Doris 配置直至旧积压归零。回滚到不支持直写的二进制前先排空直写记录。迁移目标库时也要先排空对应积压。
 

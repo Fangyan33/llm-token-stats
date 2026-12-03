@@ -4,7 +4,7 @@
 
 修订日期：2026-10-19。插件、SDK 扩展、Observer、Consumer 已实现并完成公开旧版 Envoy/Kafka/Doris 本地联调；生产完整门槛未验收。实现结果与已确认的请求头 Continue 调整见[运行说明](collection-components.md)。本文与[开发实现方案](gateway-request-collection-implementation.md)共同构成采集子项的实施依据。
 
-归属接口及占位已实现，详见[实现计划](spec/plan/host-service-provider-implementation.md)。当前 Start 只携带 Host 与临时 Bearer token，两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Kafka 写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。
+归属接口及占位已实现，详见[实现计划](spec/plan/host-service-provider-implementation.md)。当前 Start 只携带 Host 与临时 Bearer token，两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 随事件写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。
 
 ## 1. 交付物与变更规则
 
@@ -77,11 +77,11 @@ rewrite_timeout_ms=2000 是到期判定点，实际恢复还受 100 ms tick、�
 
 ## 5. Consumer 提交与恢复屏障
 
-单分区单 owner、顺序处理，跨分区并行数量与批次总内存有界。Kafka 重试只发生在消费/写库端；采集侧丢弃的事件不能恢复。已支持 schema 的永久非法记录写有限拒收诊断；未知版本暂停该分区。没有可用 Kafka 时间戳或坐标无法形成合法诊断行时暂停，不猜日期，不提交。
+Kafka 模式有两处恢复点。Observer 从本副本 PVC 的 SQLite 异步投递，发送失败或结果未知时保留记录并退避重试，收到 Kafka 成功确认后回收。Consumer 从已提交 offset 恢复，每分区由一个 owner 顺序处理，跨分区并行数量与批次总内存有界。刷盘前丢失的观察片段或事件无法由这两处恢复。已支持 schema 的永久非法记录写有限拒收诊断；未知版本暂停该分区。没有可用 Kafka 时间戳或坐标无法形成合法诊断行时暂停，不猜日期，不提交。
 
 1. 固定本次 topic/partition、首末 offset、各行分类、事件规范字节、SHA-256、UTC 日期和整批 Stream Load 内容；同一执行期事务完成前不增删批次、不重新取当前时间改写 ingested_at；重启后重新冻结生成的新写入时间允许改变，事件本身的时间、规范内容与摘要不变。
 2. events_raw 与 ingest_rejections 各自使用表名前缀加规范元组（topic、partition、首末 offset、该表冻结 Stream Load 正文字节的 SHA-256）的 SHA-256 作为 label，总长不超过128字符。单执行期重试沿用 label 和内容；重启后批次范围或写入时间变化生成新 label，避免相同 offset 范围对应不同正文。Unique Key 负责跨 label 幂等；已有 label 仍须检查事务可见与行数，不能把 Label Already Exists 当成功。
-3. 两表非原子；任何必要事务未确认可见，不提交这段 offset。Publish Timeout、确认丢失、HTTP 重定向失败均先确认原事务，禁止生成新内容重发同 label。只向部署登记的 FE/BE 目标转发数据库凭据。
+3. 两表非原子；任何必要事务未确认可见，不提交这段 offset。Publish Timeout、确认丢失、HTTP 重定向失败均先确认原事务，禁止生成新内容重发同 label。
 4. 原始行可见后，用批次涉及的 UUID 在全部在线分区回查事件摘要、开始时间、UTC 日期与身份摘要。将所有发现的冲突写入 request_conflict_ids 并确认可见；已有标记永不撤回。按数据库 snapshot 回查，不以本地缓存代替。
 5. 从 Consumer 首次上线即执行步骤4及通知登记，即使汇总 Worker 尚未启用。将新事件日期及冲突 UUID 全部受影响日期的幂等通知写入 Doris summary_dirty_notifications，确认集合可见后写 consumer_batch_receipts 并确认可见；任一步失败都不提交。通知与水位恢复规则见[Doris 协调设计](doris-summary-coordination.md)。重复通知不累计用量，不依赖 PostgreSQL 事务。
 6. 最后提交该分区连续成功段的下一 offset。提交失败时不回滚 Doris/dirty；重放按相同屏障再走一遍。rebalance 已撤销 owner 不再启动写入或提交；已启动的冻结批次允许确认状态，交给新 owner 重放。
@@ -95,6 +95,8 @@ rewrite_timeout_ms=2000 是到期判定点，实际恢复还受 100 ms tick、�
 | dirty 成功，提交失败/进程退出 | 新 owner 从未提交 offset 重走屏障；可额外重算 | 保留或已提交，均须支持重放 |
 | 原始证据到期前仍无法写标记 | 停止有效统计发布，记录覆盖缺口；不假装冲突已解除 | 保留 |
 | Kafka offset 已超保留期 | 显式登记丢失范围与数据缺口，按运维决策恢复新流量 | 不自动跳到最新 |
+
+直写 Observer 与 Kafka Consumer 共用 Doris Stream Load HTTP 客户端。重定向时，客户端移除目标 URL 自带的用户信息，给下一跳重新设置来自 Doris DSN 的 Basic Auth 凭据，包括跨主机跳转。客户端未按已登记的 FE/BE 名单筛选目标。HTTPS 降级、请求方法改变或超过三跳等情况会记录告警，重定向回调仍交由 HTTP 客户端继续处理。[客户端实现](../internal/doris/store.go#L53)
 
 Doris 与 Kafka 不使用分布式事务，此处依靠固定事件、幂等表、Doris 持久通知/批次凭据和最终提交构成恢复闭环；不能承诺瞬时跨系统一致。并发 Consumer 同 UUID 的变体可由后写可见者或补偿巡检识别；对外有效统计必须检查冲突维护水位，汇总按捕获通知集合重算并核验发布版本。采集与汇总不依赖 PostgreSQL；Auth 的身份库独立保留。
 

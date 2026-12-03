@@ -23,7 +23,7 @@
 | 用量来源 | 有效的服务 usage 优先，缺失字段分别估算或标记未知 |
 | 用量定稿 | 每个可见请求形成一份计量结果，不提供历史补查、补报或事后变更 |
 | 故障策略 | 业务不等待观察者或 Kafka，旁路拥塞/失败就放弃采集；未知不等于零 |
-| 采集侧 | 不设用于故障恢复的事件缓冲、落盘、积压和补传队列 |
+| 采集侧 | Wasm 有界发送观察片段；Observer 将定稿的事件提交到本副本 PVC 上的 SQLite，后台投递并在确认后回收 |
 | Kafka | 事件保留 72 小时，仅供已入队事件的消费者恢复与重放 |
 | 正文 | 仅在处理过程中临时使用，不持久化 |
 | 时间归属 | 归属网关 Wasm 观察到请求头的开始时间；存储和默认报表使用 UTC |
@@ -75,7 +75,7 @@ istio/istio tag 1.13.5
 
 Envoy → gRPC ALS 接收器 → Kafka producer → Kafka 可以传递访问日志元数据，但普通 ALS 不提供用于估算的完整请求/响应正文。仅靠它不能完成本方案的 LLM token 计量。
 
-一期不增加 ALS 接收器作为必需组件，不采用 stdout → 节点日志文件 → 日志采集器的计量链路，避免引入已排除的落盘与补传。
+一期不增加 ALS 接收器作为必需组件，不采用 stdout → 节点日志文件 → 日志采集器的计量链路。
 
 ## 3. 观察者架构：业务不经过统计服务
 
@@ -89,14 +89,16 @@ flowchart LR
     W --> G[ingressgateway: router]
     G --> A[服务 A]
     W -. 异步 gRPC，失败丢弃 .-> O[独立观察者服务]
-    O -->|Kafka producer| K[Kafka：72 小时]
+    O --> S[本副本 PVC 上的 SQLite]
+    S -->|Observer 直写| D
+    S -->|Observer 投递 Kafka| K[Kafka：72 小时]
     K --> C[独立 Doris Consumer]
     C --> D[Doris 一年明细与日/月汇总]
 ~~~
 
 **业务：调用方 → ingressgateway ext_authz → 网关内 Wasm/router → A。**Auth 是新增同步鉴权调用，只接收请求头属性、不代理业务正文；Wasm 位于既有 Envoy 进程内，独立观察者服务不在业务路由中。
 
-**计量数据链路：Wasm 回调 → 异步 gRPC 观察流 → Observer 解析和估算 → Kafka producer → Kafka → 独立 Doris Consumer → Doris。**一期由独立 Go usage-worker 生成日/月汇总，默认 K8s CronJob 每分钟调度，单个发布者串行执行；通知、水位及任务状态全部保存在 Doris，采集与汇总无需额外 PostgreSQL。原始分区由 Doris 动态管理；归档是[后续可选设计](archive-optional-design.md)。
+**计量数据链路：Wasm 回调 → 异步 gRPC 观察流 → Observer 生成事件并提交到 SQLite。离线包默认由 Observer 直写 Doris，也可配置为经 Kafka 和独立 Consumer 写入 Doris。**一期由独立 Go usage-worker 生成日/月汇总，默认 K8s CronJob 每分钟调度，单个发布者串行执行；通知、水位及任务状态全部保存在 Doris，采集与汇总无需额外 PostgreSQL。原始分区由 Doris 动态管理；归档是[后续可选设计](archive-optional-design.md)。
 
 不把 VirtualService 的业务目的地改为 Observer，不为统计修改上游重试、取消或超时策略，也不将镜像请求发送给模型再推理一次。鉴权结果决定请求是否进入业务路由；计量统计结果不参与鉴权、路由或响应生成。
 
@@ -115,7 +117,7 @@ flowchart LR
 | Wasm 响应正文回调 | 有界复制当前片段，附流内序号、方向及偏移，异步提交；立即返回 Continue |
 | Wasm 结束回调 | 报告可观察的终态与最后序号；不等待观察者响应，不延长业务流生命周期 |
 | Observer | 已实现有效 Start 后生成 UUIDv4 并回传 ACK，接收片段、解析 JSON/SSE、检查缺段和提取上报 usage；有界 token 估算仍是后续设计 |
-| Observer 内 producer | 只把结构化计量事件写入 Kafka；不把正文片段写入 Kafka |
+| Observer 内 producer | 将编码后的计量事件提交到 SQLite，后台按配置直写 Doris 或发送 Kafka，正文片段仅临时处理 |
 | Doris Consumer | 独立消费 Kafka，校验与规范化事件、计算内容摘要、写入 Doris 并在确认后提交 offset；不负责归档或重新估算 |
 
 Wasm 不做重型 tokenizer 运算，不缓存完整长响应。除对目标流式请求设置 `stream_options.include_usage=true`、在及时取得 Observer ID 时添加计量查询 ID 响应头外，不修改其他业务字段或响应正文，也不发送本地错误来代替业务响应。Observer 不承担转发业务、代替模型生成、管理重试或传播取消。
@@ -166,11 +168,11 @@ Wasm 随 Observer 镜像发布，由其独立 HTTP 下载端口提供固定文�
 
 若必须保留对 A 的逐尝试计量，需要在 A 已有 inbound Envoy 等可见每次尝试的位置再部署只读观察插件，并验证现有请求关联信息。这里仍只观察 A，不展开 B、C；不能假设所有服务已有 sidecar，或未核查关联能力就宣称逐尝试已覆盖。该扩展是独立接入项，不是一期网关插件已经具备的能力。
 
-### 3.7 Observer 到 Kafka
+### 3.7 Observer 部署与投递
 
-Observer 以 Kubernetes 1.22 支持的普通 Deployment / Service 部署，用 Kafka 原生 producer 写 topic。配置 TLS/SASL、写权限，并确保能访问 bootstrap 及 broker 返回的 advertised.listeners 地址。[Kafka producer 配置][4]
+Observer 以 StatefulSet 部署，由 Service 接收采集流量。每个副本独占一个 ReadWriteOnce PVC，默认申请 20 GiB。Pod 重建时挂回原卷，后台继续投递已提交到 SQLite 的事件。Kafka 模式使用原生 producer 写 topic，需配置相应的认证与写权限，并能访问 bootstrap 及 broker 返回的 advertised.listeners 地址。[Kafka producer 配置][4]
 
-Observer/Kafka 不可用只丢计量，不改变业务流。业务没有新代理一跳，资源仍需为旁路正文吞吐、活跃解析状态和 tokenizer 计算单独测算。
+业务请求和采集帧 ACK 均不等待 SQLite、Kafka 或 Doris。业务没有新代理一跳，资源仍需为旁路正文吞吐、活跃解析状态和 tokenizer 计算单独测算。
 
 ### 3.8 Kafka 到 Doris
 
@@ -178,7 +180,7 @@ Doris Consumer 是与 Observer 分开部署的 Go Deployment，不在业务请�
 
 ## 4. 一次请求最多产生两条记录
 
-“记录”指 Kafka 原始事件，不是 OpenAI SSE 数据块、gRPC 正文片段或两次模型调用。正常情况下，一次逻辑请求只产生**开始事件和最终结果事件**；Observer 写 Kafka，Wasm 不直接写。
+“记录”指 Kafka 原始事件，不是 OpenAI SSE 数据块、gRPC 正文片段或两次模型调用。正常情况下，一次逻辑请求只产生**开始事件和最终结果事件**。Observer 按所选模式投递。
 
 | 事件 | 发送时点 | 记录内容 |
 | --- | --- | --- |
@@ -208,7 +210,7 @@ observation_id = 7f6c2a90-4b13-4b68-9d21-67283e0c5f44
 - 收到 Start 但 Observer 在结果发送前退出或观察流丢失，可能只有开始事件；不会伪造完成结果。
 - 若 Observer 仍能完成定稿，但 End 缺失，结果事件的 `terminal_observed=false`、`request_finished_at_ms=null`；可见用量标为上报、部分或未知，不能写成正常完成。
 - 收到 End 但最终 usage 缺失或无效时，仍发送同一条结果事件，标明估算、部分或未知；未知不等于零。
-- 开始与结果事件独立发送，可能只成功写入一条。结果事件自带身份和开始时间快照，因此没有开始事件也能解释结果；入队前丢失的结果及其用量不能靠重放恢复。
+- 开始与结果事件独立发送，可能只成功写入一条。结果事件自带身份和开始时间快照，因此没有开始事件也能解释结果；SQLite 提交前丢失的结果及其用量不能靠重放恢复。
 - 网关隐藏重试不计为可见的额外执行，不凭尝试数推断 token。若未来在 A 侧逐尝试观察，应另定关联及去重规则，不能与网关结果重复累计。
 
 ### 4.3 一次定稿与去重
@@ -217,19 +219,13 @@ Observer 在正文仍可见时完成计量；有效服务上报优先，缺失�
 
 两条事件按请求 ID 关联，不依赖先后入库顺序。开始事件仅证明该事件曾成功入队，不证明结果必达；结果事件中的 `terminal_observed` 才表示是否收到有效 End。无独立网关基数时，不能用“有结果 / 有开始”的比例冒充真实采集完整率。
 
-## 5. 无采集缓冲的精确定义
+## 5. 旁路采集与事件恢复边界
 
-不设业务事件待发送队列，不写本地日志、WAL 或 spool，不在故障恢复后后台补传。没有空闲发送执行容量就放弃事件，不排队等待 Kafka 恢复。
+Wasm 只在有界内存中发送观察片段。片段丢失、Observer 活跃解析状态丢失、入口队列已满、SQLite 提交失败或提交前进程退出，都可能造成漏采。请求和响应正文仅供临时解析。恢复从编码后的事件成功提交到本副本 SQLite 事务开始。
 
-解析状态、临时正文、序列化内存和网络在途数据属于必要瞬时内存，设置硬性资源上限及发送期限，不承担故障积压。
+Kafka 模式使用 `acks=all`。收到成功确认后，Observer 删除对应的本地记录。断连、超时或结果未知时，Observer 保留原记录，按带抖动的指数退避重新投递。若 broker 已写入但确认丢失，重试可能产生物理重复。事件进入 Kafka 后，Consumer 可在 topic 的保留窗口内重放，并在 Doris 确认可见后提交 offset。
 
-Kafka producer 自带内存、批处理和重试机制，必须配置为有界发送，避免默认行为形成后台积压：不为攒批主动等待，禁止跨故障持续重试，超时事件不在恢复后重新提交。具体参数按客户端语言和版本验证，不能宣称 producer 零内存。[Kafka producer 配置][4]
-
-Kafka 可采用 acks=all 配合 min.insync.replicas；确认等待在计量发送任务内，不阻塞业务响应。客户端超时可能是 broker 已写入但确认丢失，应标记发送结果不确定，不能全部当作确认丢失。
-
-Wasm 到 Observer 的丢失同样不可恢复。旁路流的在途内存和 Observer 活跃请求解析状态仅用于当前处理，不能作为可恢复积压。
-
-**72 小时仅保护已进入 Kafka 的事件，无法恢复写入前丢失的数据。**不得靠重新调用模型补出原请求用量。
+直写模式按批次投递。Doris 不可用时，已提交事件留在原卷。恢复后 Observer 先查冻结批次的完成凭据，已确认的批次直接回收，尚未完成的批次按冻结内容重试。每副本串行处理，一批持续失败会阻塞该副本后续批次。容量已满时保留原积压，新事件可能漏采。[攒批、确认与恢复](collection-components.md#observer-直写-doris)
 
 ## 6. 用量归一化与估算
 
@@ -341,15 +337,16 @@ Doris Unique Key 的 Merge-on-Write 用于同内容重放幂等，不承载多�
 | 真实 Auth 超时或不可用（独立待实施方案） | 返回 503 | 不进入采集；Auth 记录具体内部错误，对外只返回固定错误码 |
 | 真实 Auth 数据源故障但其有效缓存可用（待实施） | 按缓存结果继续鉴权 | 鉴权允许的请求照常进入采集；缓存不得超出原 TTL |
 | 客户查询未实现/失败或 Bearer 输入非法 | 按独立鉴权结果继续 | 标 `identity_status=invalid`、`usage_eligible=false` 并记录解析状态，保留已观察用量，不采信客户端自报 ID |
-| Observer 不可用/变慢 | 原路径继续，不等待旁路 | 达上限或超时后取消观察流，丢弃，不积压补传 |
+| Observer 不可用/变慢 | 原路径继续，不等待旁路 | Wasm 超限或超时会放弃受影响的观察片段；已提交到 SQLite 的事件留在原卷 |
 | Wasm 可被 fail_open 处理的运行故障 | 绕过插件，原链路继续 | 本次或后续观察缺失 |
 | Wasm 配置/初始化错误 | 可能导致配置拒绝或启动失败 | 不能用 fail_open 掩盖，必须发布前验证 |
 | Wasm 回调计算或复制过重 | 可能增加网关延迟和资源压力 | 硬上限、关闭观察和灰度回退；不得声称零影响 |
 | Observer 解析/估算超限 | 原路径继续 | 放弃超限计算，计量标部分或未知 |
-| Kafka 写入失败 | 原路径继续 | Observer 丢事件，不落盘、不补传 |
-| Observer 进程退出 | 业务连接仍由 Envoy 与 A 承载 | 活跃计量状态丢失，不伪造完整结果 |
+| Kafka 写入失败 | 原路径继续 | Observer 保留原卷记录并退避重试，成功确认后回收 |
+| Observer 进程退出 | 业务连接仍由 Envoy 与 A 承载 | 活跃状态及尚未刷盘的事件可能丢失；挂回原 PVC 后继续投递已提交事件 |
 | Envoy 自身退出 | 原业务连接仍可能失败 | 未上报片段/终态丢失 |
-| 消费者/数据库故障 | 原路径继续 | 已入 Kafka 的事件在 72 小时内恢复 |
+| Kafka 模式下 Consumer 或 Doris 故障 | 原路径继续 | Consumer 从已提交 offset 重放仍在 Kafka 保留窗口内的记录 |
+| 直写模式下 Doris 故障 | 原路径继续 | 已提交事件留在 PVC，Observer 重试当前批次，确认后继续处理后续积压 |
 | 用户取消 | 既有业务链路处理 | 只记录可见结果，不改变取消语义 |
 | 事件重放 | 无业务影响 | 去重后统计不增加 |
 

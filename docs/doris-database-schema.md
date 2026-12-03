@@ -34,8 +34,8 @@
 | [event_conflicts](#event_conflicts) | 逻辑视图 | 同一观察请求及事件 ID 的内容冲突诊断 | 已实现 |
 | [event_details](#event_details) | 逻辑视图 | 事件业务字段明细投影 | 已实现 |
 | [requests](#requests) | 逻辑视图 | 跨在线日期合并开始与结果事件的请求级诊断投影 | 已实现 |
-| [usage_effective](#usage_effective) | 逻辑视图 | 无请求冲突的有效统计候选用量明细 | 已实现 |
-| [request_statistics](#request_statistics) | 逻辑视图 | 按北京时间请求日期组织的日汇总输入投影 | 已实现 |
+| [usage_effective](#usage_effective) | 逻辑视图 | 输入与输出 token 均已知的响应用量明细 | 已实现 |
+| [request_statistics](#request_statistics) | 逻辑视图 | 按北京时间请求日期组织的请求诊断投影 | 已实现 |
 | [usage_daily_mv](#usage_daily_mv) | 异步物化视图 | 日用量异步物化视图；含未知归属，按已结束日期手动刷新 | 已实现，生产验收待完成 |
 | [usage_monthly_mv](#usage_monthly_mv) | 异步物化视图 | 月用量嵌套异步物化视图；直接累加已确认日统计 | 已实现，生产验收待完成 |
 
@@ -61,11 +61,11 @@ flowchart TD
   events_raw --> requests
   request_conflict_ids --> requests
   event_details --> requests
-  event_details --> usage_effective
-  requests --> usage_effective
+  events_raw --> usage_effective
+  request_conflict_ids --> usage_effective
   events_raw --> request_statistics
   request_conflict_ids --> request_statistics
-  request_statistics --> usage_daily_mv
+  usage_effective --> usage_daily_mv
   usage_daily_mv --> usage_monthly_mv
   summary_dirty_notifications --> summary_mv_refresh_inputs
   summary_mv_refresh_inputs --> summary_mv_refresh_runs
@@ -177,7 +177,7 @@ flowchart TD
 | --- | --- |
 | 类型 | 实体表，Unique Key Merge-on-Write |
 | 写入者 | Consumer 或直写 Observer 批次处理及 Consumer 补偿巡检 |
-| 读取者 | requests、request_statistics |
+| 读取者 | requests、request_statistics、usage_effective |
 | 数据粒度 | 一个存在冲突的观察请求 |
 | 唯一键 | observation_id |
 | 分区、分桶及保留 | 按观察 ID 分 16 桶；长期保留，当前不自动清理 |
@@ -383,7 +383,7 @@ flowchart TD
 
 **作用：** 日月物化视图覆盖与最近成功状态。
 
-GAP、未生成、过期与已确认零请求分别展示。
+分别记录覆盖缺口、待生成、过期和刷新成功的空结果。空结果表示该期没有有效用量记录。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -492,7 +492,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
 | 写入者 | 逻辑视图，无独立写入 |
-| 读取者 | 明细查询、requests、usage_effective |
+| 读取者 | 明细查询、requests |
 | 数据粒度 | 一个无同事件内容冲突的事件 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 无物理存储，继承基础表在线范围 |
@@ -579,7 +579,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
 | 写入者 | 逻辑视图，无独立写入 |
-| 读取者 | 请求诊断、usage_effective |
+| 读取者 | 请求诊断 |
 | 数据粒度 | 一个观察请求，跨在线日期聚合 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 无物理存储，查询会涉及全部在线日期证据 |
@@ -625,16 +625,16 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 ## usage_effective
 
-**作用：** 无请求冲突的有效统计候选用量明细。
+**作用：** 输入与输出 token 均已知的响应用量明细。
 
-连接 event_details 与 requests，按当前质量口径重算资格并排除 has_conflict=1 的事件，包含历史客户未知但用量有效的请求；统计候选不是收费资格。
+直接筛选 events_raw 中输入与输出 token 均非 NULL 的响应事件，保留零值，按 request_conflict_ids 排除已标记的观察。模型取 response_model。观察完整性不影响入选，日汇总直接累加这些记录。
 
 | 属性 | 说明 |
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
 | 写入者 | 逻辑视图，无独立写入 |
-| 读取者 | 有效统计候选明细查询 |
-| 数据粒度 | 一个无请求冲突的统计候选结果事件 |
+| 读取者 | 用量明细查询、usage_daily_mv |
+| 数据粒度 | 一条未命中持久冲突标记的结果事件 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 无物理存储，继承基础表在线范围 |
 | 实现状态 | 已实现 |
@@ -712,7 +712,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 ## request_statistics
 
-**作用：** 按北京时间请求日期组织的日汇总输入投影。
+**作用：** 按北京时间请求日期组织的请求诊断投影。
 
 保留未知归属，按质量重算历史 statistics_usage_eligible，不修改原始事件。
 
@@ -720,7 +720,7 @@ GAP、未生成、过期与已确认零请求分别展示。
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
 | 写入者 | 逻辑投影 |
-| 读取者 | usage_daily_mv |
+| 读取者 | 请求诊断 |
 | 数据粒度 | 日期加观察请求 ID |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 继承原始日分区范围 |
@@ -792,28 +792,20 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| stat_date | DATE | 否 | —（派生） | — | 日统计或重算通知对应的 北京时间 请求日期 |
-| cluster_name | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置固定的集群名称，业务请求不能覆盖 |
-| deployment_environment | VARCHAR(65533) | 否 | —（派生） | — | Observer 固定部署环境：prd、stg 或 dev |
-| user_id | VARCHAR(65533) | 是 | —（派生） | — | 客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户 |
-| customer_id | VARCHAR(65533) | 是 | —（派生） | — | 客户统计维度；未知保持 NULL，客户报表需过滤未知归属 |
-| provider_id | VARCHAR(65533) | 是 | —（派生） | — | 供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求 |
-| api_key_id | VARCHAR(65533) | 是 | —（派生） | — | 稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属 |
-| service_id | VARCHAR(65533) | 是 | —（派生） | — | 服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求 |
+| request_date | DATE | 否 | —（派生） | — | 北京时间请求日期 |
+| cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置固定的集群名称，业务请求不能覆盖 |
+| deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 固定部署环境：prd、stg 或 dev |
+| user_id | VARCHAR(512) | 是 | —（派生） | — | 客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户统计维度；未知保持 NULL，客户报表需过滤未知归属 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求 |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属 |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求 |
 | service_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL |
 | customer_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL |
 | provider_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL |
-| model | STRING | 否 | —（派生） | — | 统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知 |
-| usage_source | STRING | 否 | —（派生） | — | 统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类 |
-| request_count | BIGINT | 否 | —（派生） | — | 该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求 |
-| started_request_count | BIGINT | 否 | —（派生） | — | 该分组中恰有一条 request_started 事件的观察请求数 |
-| usage_observed_request_count | BIGINT | 否 | —（派生） | — | 该分组中恰有一条 usage_observed 事件的观察请求数 |
-| usage_missing_request_count | BIGINT | 否 | —（派生） | — | 该分组中未观察到 usage_observed 事件的观察请求数 |
-| eligible_usage_request_count | BIGINT | 否 | —（派生） | — | 该分组中有唯一结果、statistics_usage_eligible=1 且输入输出用量均非 NULL 的请求数 |
-| ineligible_usage_request_count | BIGINT | 否 | —（派生） | — | 该分组中未满足有效用量统计条件的请求数，与有效请求数合计为 request_count |
-| http_2xx_request_count | BIGINT | 否 | —（派生） | — | 该分组中网关可见 HTTP 状态为 200 至 299 的请求数 |
-| http_error_request_count | BIGINT | 否 | —（派生） | — | 该分组中网关可见 HTTP 状态大于等于 400 的请求数 |
-| terminal_missing_request_count | BIGINT | 否 | —（派生） | — | 该分组中 terminal_observed 为 0 或 NULL 的请求数 |
+| model | VARCHAR(1024) | 是 | —（派生） | — | 响应模型，缺失为 NULL |
+| usage_source | VARCHAR(16) | 是 | —（派生） | — | 响应输入和输出 token 的来源，当前契约为 reported |
+| usage_record_count | BIGINT | 否 | —（派生） | — | 参与汇总的有效响应记录数 |
 | input_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 有效统计候选的输入 token 总量之和；无已知贡献保持 NULL，已知零保持 0 |
 | output_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 有效统计候选的输出 token 总量之和；无已知贡献保持 NULL，已知零保持 0 |
 | total_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 有效统计候选的输入加输出 token 总量之和；全部未知保持 NULL，不包含子项重复相加 |
@@ -845,28 +837,20 @@ GAP、未生成、过期与已确认零请求分别展示。
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| stat_month | DATE | 否 | —（派生） | — | 统计月对应的 北京时间 自然月首日 |
-| cluster_name | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置固定的集群名称，业务请求不能覆盖 |
-| deployment_environment | VARCHAR(65533) | 否 | —（派生） | — | Observer 固定部署环境：prd、stg 或 dev |
-| user_id | VARCHAR(65533) | 是 | —（派生） | — | 客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户 |
-| customer_id | VARCHAR(65533) | 是 | —（派生） | — | 客户统计维度；未知保持 NULL，客户报表需过滤未知归属 |
-| provider_id | VARCHAR(65533) | 是 | —（派生） | — | 供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求 |
-| api_key_id | VARCHAR(65533) | 是 | —（派生） | — | 稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属 |
-| service_id | VARCHAR(65533) | 是 | —（派生） | — | 服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求 |
+| request_month | DATE | 否 | —（派生） | — | 统计月对应的 北京时间 自然月首日 |
+| cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置固定的集群名称，业务请求不能覆盖 |
+| deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 固定部署环境：prd、stg 或 dev |
+| user_id | VARCHAR(512) | 是 | —（派生） | — | 客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户统计维度；未知保持 NULL，客户报表需过滤未知归属 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求 |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属 |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求 |
 | service_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL |
 | customer_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL |
 | provider_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL |
-| model | STRING | 否 | —（派生） | — | 统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知 |
-| usage_source | STRING | 否 | —（派生） | — | 统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类 |
-| request_count | BIGINT | 否 | —（派生） | — | 该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求 |
-| started_request_count | BIGINT | 否 | —（派生） | — | 该分组中恰有一条 request_started 事件的观察请求数 |
-| usage_observed_request_count | BIGINT | 否 | —（派生） | — | 该分组中恰有一条 usage_observed 事件的观察请求数 |
-| usage_missing_request_count | BIGINT | 否 | —（派生） | — | 该分组中未观察到 usage_observed 事件的观察请求数 |
-| eligible_usage_request_count | BIGINT | 否 | —（派生） | — | 该分组中有唯一结果、statistics_usage_eligible=1 且输入输出用量均非 NULL 的请求数 |
-| ineligible_usage_request_count | BIGINT | 否 | —（派生） | — | 该分组中未满足有效用量统计条件的请求数，与有效请求数合计为 request_count |
-| http_2xx_request_count | BIGINT | 否 | —（派生） | — | 该分组中网关可见 HTTP 状态为 200 至 299 的请求数 |
-| http_error_request_count | BIGINT | 否 | —（派生） | — | 该分组中网关可见 HTTP 状态大于等于 400 的请求数 |
-| terminal_missing_request_count | BIGINT | 否 | —（派生） | — | 该分组中 terminal_observed 为 0 或 NULL 的请求数 |
+| model | VARCHAR(1024) | 是 | —（派生） | — | 响应模型，缺失为 NULL |
+| usage_source | VARCHAR(16) | 是 | —（派生） | — | 响应输入和输出 token 的来源，当前契约为 reported |
+| usage_record_count | BIGINT | 否 | —（派生） | — | 参与汇总的有效响应记录数 |
 | input_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 有效统计候选的输入 token 总量之和；无已知贡献保持 NULL，已知零保持 0 |
 | output_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 有效统计候选的输出 token 总量之和；无已知贡献保持 NULL，已知零保持 0 |
 | total_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 有效统计候选的输入加输出 token 总量之和；全部未知保持 NULL，不包含子项重复相加 |

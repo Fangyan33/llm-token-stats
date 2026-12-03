@@ -29,11 +29,11 @@ WHERE user_id = 'user-123'
   AND request_headers['x-team-id'] = 'team-a';
 
 -- 已结束日期的用户用量；根据实际报表范围增加客户、服务等过滤。
-SELECT stat_date, cluster_name, deployment_environment, customer_id, user_id,
-       SUM(request_count) AS requests, SUM(total_tokens) AS total_tokens
+SELECT request_date, cluster_name, deployment_environment, customer_id, user_id,
+       SUM(usage_record_count) AS usage_record_count, SUM(total_tokens) AS total_tokens
 FROM metering.usage_daily_mv
 WHERE user_id = 'user-123'
-GROUP BY stat_date, cluster_name, deployment_environment, customer_id, user_id;
+GROUP BY request_date, cluster_name, deployment_environment, customer_id, user_id;
 ```
 
-日/月物化视图在现有八个维度上增加 `user_id`，User-Agent 和扩展头用于明细查询。未知用户保持 `NULL` 分组，整体统计继续包含这些请求；统计资格、未知用量和已知零值的口径保持一致。月统计直接累计相同用户维度的日结果，由 Worker 按完整九个维度核对。刷新仍采用已结束日期的异步计算；查询时结合刷新状态判断覆盖范围。原有服务或客户总计查询继续通过 `SUM` 跨用户分组汇总。
+日/月物化视图在现有八个维度上增加 `user_id`，User-Agent 和扩展头用于明细查询。未知用户保持 `NULL` 分组，整体统计继续包含这些请求；只有输入、输出 token 都已知的响应才计入，零值有效。月统计直接累计相同用户维度的日结果，由 Worker 按完整九个维度核对。刷新仍采用已结束日期的异步计算；查询时结合刷新状态判断覆盖范围。原有服务或客户总计查询继续通过 `SUM` 跨用户分组汇总。

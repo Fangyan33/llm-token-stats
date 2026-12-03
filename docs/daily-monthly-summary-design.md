@@ -9,45 +9,40 @@ SET time_zone = 'Asia/Shanghai';
 -- 北京时间 2026-11-22 全天，一条观察请求一行，冲突请求保留诊断标记。
 SELECT * FROM metering.requests WHERE request_date = '2026-11-22';
 -- 已由 Worker 刷新的北京时间日汇总；未知值保持 NULL。
-SELECT * FROM metering.usage_daily_mv WHERE stat_date = '2026-11-22';
+SELECT * FROM metering.usage_daily_mv WHERE request_date = '2026-11-22';
 -- 北京时间自然月；当前月累计到昨日。
-SELECT * FROM metering.usage_monthly_mv WHERE stat_month = '2026-11-01';
+SELECT * FROM metering.usage_monthly_mv WHERE request_month = '2026-11-01';
 ```
 
 ## 数据流与维度
 
 ```mermaid
 flowchart LR
-  events_raw --> request_statistics
-  request_conflict_ids --> request_statistics
-  request_statistics --> usage_daily_mv
+  events_raw --> usage_effective
+  request_conflict_ids --> usage_effective
+  usage_effective --> usage_daily_mv
   usage_daily_mv --> usage_monthly_mv
   summary_dirty_notifications --> usage-worker
   usage-worker --> usage_daily_mv
   usage-worker --> usage_monthly_mv
 ```
 
-`request_statistics` 是请求级逻辑投影：日期加 observation_id 一行，先合并开始和结果事件、判断内容/身份/名称/开始时间及持久冲突，再进行分组。一个请求计一次，同内容重放不累计，冲突整请求排除。
+日视图直接读取 `usage_effective`。每条输入和输出 token 均有值的响应贡献一条记录，按持久冲突标记排除冲突。请求开始事件只用于请求诊断。
 
 两层物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id 九个维度。服务、供应商、API Key 等报表从相同基础粒度再次 GROUP BY；不混存重复的总计行。
 
 未知客户、服务或供应商保留 NULL。客户/API Key 报表要求对应 ID 已知；服务/供应商报表按已知服务/供应商 ID 查询，包含客户未知但归属服务已知的请求。
 
-两层物化视图同时提供 `service_name`、`customer_name`、`provider_name`。同一 ID 的名称不可修改，日视图从请求快照取 `MAX`，月视图从日结果取 `MAX`；名称不加入汇总键，九个维度及请求数、用量统计口径保持一致。全未知名称保持 NULL，Worker 的月/日对账同时校验名称与指标。
+两层物化视图同时提供 `service_name`、`customer_name`、`provider_name`。同一 ID 的名称不可修改，日视图从请求快照取 `MAX`，月视图从日结果取 `MAX`；名称不加入汇总键，九个维度及有效用量记录的统计口径保持一致。全未知名称保持 NULL，Worker 的月/日对账同时校验名称与指标。
 
 ## 用量资格和指标
 
-Observer 的 `usage_eligible` 不再依赖客户身份。观察完整、终态有效、输入输出用量已知且不存在质量异常时才能为 true；identity_invalid 只作为归属诊断，不能单独否决有效用量。下游仍需排除请求冲突，资格不表示收费。
+日视图按北京时间请求日期 `request_date` 分组；月视图以自然月首日 `request_month` 分组。模型取 `response_model`，缺失归入 NULL 组。来源取响应的输入 token 来源：按事件契约，输入和输出均有值时均为 reported。
 
-历史事件按相同规则计算 `statistics_usage_eligible`：使用结果事件的 observation_status、terminal_observed、usage_status、输入输出和 anomaly_codes；只允许 invalid_model、identity_invalid 这两类非否决异常。原始 usage_eligible、event_json 和 payload_hash 保持原值，避免制造重放冲突。
-
-日视图保存请求数、开始/结果/缺失结果数、有效/无效用量数、HTTP 状态计数、终态缺失数、输入输出及各 token 子项合计、各子项已知请求数。月视图对这些指标 SUM，不能用日分组行数作为请求数。
-
-- request_count = usage_observed_request_count + usage_missing_request_count。
-- request_count = eligible_usage_request_count + ineligible_usage_request_count。
-- started_request_count <= request_count；各子项 known_requests <= eligible_usage_request_count。
-- token 使用 DECIMAL(38,0)，先提升类型再相加；全未知保持 NULL，已知零保持 0。
-- total_tokens 为有效输入加输出，不再次累加缓存、推理子项。
+- `usage_record_count` 统计有效响应明细行数。月视图累加日记录数。同一组只有开始事件或用量缺失时，不产生汇总行。
+- 观察不完整或缺少结束标记时，输入和输出均已报告的响应仍然计入。HTTP 状态和采集端的 `usage_eligible` 不参与筛选。
+- 输入、输出及其合计采用 DECIMAL(38,0)。`total_tokens` 等于输入加输出。
+- 缓存读、缓存写、推理和服务端报告总量独立求和，每项保留已知记录数。全组未上报的子项为 NULL，明确报告的零保留为 0。
 
 ## 时间范围和生命周期
 
@@ -71,4 +66,4 @@ Observer 的 `usage_eligible` 不再依赖客户身份。观察完整、终态�
 
 ## 验证边界
 
-`make test` 验证契约和单元/竞态测试；`make summary-test` 使用独立 Doris 库验证日/月嵌套、历史资格、NULL/零、冲突撤回、空结果替换、自然月清理及任务恢复。`make k8s-test` 在 Kubernetes 验证采集真实链路及故障回归。生产资源、执行预算和 G0–G5 验收仍需在目标环境完成。
+`make test` 验证契约和单元/竞态测试；`make summary-test` 使用独立 Doris 库验证日/月嵌套、有效响应记录数、NULL/零、冲突撤回、空结果替换、自然月清理及任务恢复。`make k8s-test` 在 Kubernetes 验证采集真实链路及故障回归。生产资源、执行预算和 G0–G5 验收仍需在目标环境完成。

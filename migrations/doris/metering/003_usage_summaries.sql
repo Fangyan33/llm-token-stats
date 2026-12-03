@@ -4,8 +4,8 @@
 
 SET time_zone = 'Asia/Shanghai';
 
--- 日统计输入视图：按 北京时间 请求日期和观察 ID 合并开始与结果事件，派生模型、用量来源及统计资格。
--- 保留未知归属和冲突标识，供日物化视图排除冲突后按九个维度聚合；资格判断不修改原始事件。
+-- 请求诊断视图：按 北京时间 请求日期和观察 ID 合并开始与结果事件，派生模型、用量来源及统计资格。
+-- 保留未知归属和冲突标识，供请求诊断查询；资格判断不修改原始事件。
 CREATE VIEW IF NOT EXISTS metering.request_statistics (
     request_date COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
     observation_id COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
@@ -95,11 +95,11 @@ FROM (
 ) a
 LEFT JOIN metering.request_conflict_ids c ON a.observation_id = c.observation_id;
 
--- 日用量物化视图：从请求统计投影按日期及九个维度汇总无冲突请求数、有效 token 和质量指标。
+-- 日用量物化视图：按请求日期及九个维度汇总有效响应记录数与 token 用量。
 -- 同一 ID 的名称固定，三个名称字段按 MAX 带出，不加入分组；全未知名称保持 NULL。
 -- 由 usage-worker 仅刷新已结束日期；公共统计保留未知归属，客户及 API Key 报表需过滤对应未知 ID。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
-    stat_date COMMENT '日统计或重算通知对应的 北京时间 请求日期',
+    request_date COMMENT '北京时间请求日期',
     cluster_name COMMENT 'Observer 配置固定的集群名称，业务请求不能覆盖',
     deployment_environment COMMENT 'Observer 固定部署环境：prd、stg 或 dev',
     user_id COMMENT '客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户',
@@ -110,17 +110,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
     service_name COMMENT '分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL',
     customer_name COMMENT '分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL',
     provider_name COMMENT '分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL',
-    model COMMENT '统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知',
-    usage_source COMMENT '统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类',
-    request_count COMMENT '该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求',
-    started_request_count COMMENT '该分组中恰有一条 request_started 事件的观察请求数',
-    usage_observed_request_count COMMENT '该分组中恰有一条 usage_observed 事件的观察请求数',
-    usage_missing_request_count COMMENT '该分组中未观察到 usage_observed 事件的观察请求数',
-    eligible_usage_request_count COMMENT '该分组中有唯一结果、statistics_usage_eligible=1 且输入输出用量均非 NULL 的请求数',
-    ineligible_usage_request_count COMMENT '该分组中未满足有效用量统计条件的请求数，与有效请求数合计为 request_count',
-    http_2xx_request_count COMMENT '该分组中网关可见 HTTP 状态为 200 至 299 的请求数',
-    http_error_request_count COMMENT '该分组中网关可见 HTTP 状态大于等于 400 的请求数',
-    terminal_missing_request_count COMMENT '该分组中 terminal_observed 为 0 或 NULL 的请求数',
+    model COMMENT '响应模型，缺失为 NULL',
+    usage_source COMMENT '响应输入和输出 token 的来源，当前契约为 reported',
+    usage_record_count COMMENT '参与汇总的有效响应记录数',
     input_tokens COMMENT '有效统计候选的输入 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
     output_tokens COMMENT '有效统计候选的输出 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
     total_tokens COMMENT '有效统计候选的输入加输出 token 总量之和；全部未知保持 NULL，不包含子项重复相加',
@@ -136,44 +128,36 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
 BUILD DEFERRED
 REFRESH AUTO ON MANUAL
 COMMENT '日用量异步物化视图；含未知归属，按已结束日期手动刷新'
-PARTITION BY (stat_date)
+PARTITION BY (request_date)
 DISTRIBUTED BY HASH(customer_id, api_key_id, service_id) BUCKETS 8
 PROPERTIES (
     "use_for_rewrite" = "false",
     "refresh_partition_num" = "1"
 ) AS
-SELECT request_date AS stat_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
+SELECT request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
        MAX(service_name) AS service_name, MAX(customer_name) AS customer_name, MAX(provider_name) AS provider_name,
-       model, usage_source,
-       COUNT(*) AS request_count,
-       SUM(CASE WHEN start_variants = 1 THEN 1 ELSE 0 END) AS started_request_count,
-       SUM(CASE WHEN usage_variants = 1 THEN 1 ELSE 0 END) AS usage_observed_request_count,
-       SUM(CASE WHEN usage_variants = 0 THEN 1 ELSE 0 END) AS usage_missing_request_count,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN 1 ELSE 0 END) AS eligible_usage_request_count,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN 0 ELSE 1 END) AS ineligible_usage_request_count,
-       SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS http_2xx_request_count,
-       SUM(CASE WHEN http_status >= 400 THEN 1 ELSE 0 END) AS http_error_request_count,
-       SUM(CASE WHEN terminal_observed IS NULL OR terminal_observed = 0 THEN 1 ELSE 0 END) AS terminal_missing_request_count,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN CAST(input_tokens AS DECIMAL(38, 0)) END) AS input_tokens,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN CAST(output_tokens AS DECIMAL(38, 0)) END) AS output_tokens,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN CAST(input_tokens AS DECIMAL(38, 0)) + CAST(output_tokens AS DECIMAL(38, 0)) END) AS total_tokens,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN CAST(cached_read_tokens AS DECIMAL(38, 0)) END) AS cached_read_tokens,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN CAST(cached_write_tokens AS DECIMAL(38, 0)) END) AS cached_write_tokens,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN CAST(reasoning_tokens AS DECIMAL(38, 0)) END) AS reasoning_tokens,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN CAST(reported_total_tokens AS DECIMAL(38, 0)) END) AS reported_total_tokens,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND cached_read_tokens IS NOT NULL THEN 1 ELSE 0 END) AS cached_read_known_requests,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND cached_write_tokens IS NOT NULL THEN 1 ELSE 0 END) AS cached_write_known_requests,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND reasoning_tokens IS NOT NULL THEN 1 ELSE 0 END) AS reasoning_known_requests,
-       SUM(CASE WHEN usage_variants = 1 AND statistics_usage_eligible = 1 AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND reported_total_tokens IS NOT NULL THEN 1 ELSE 0 END) AS reported_total_known_requests
-FROM metering.request_statistics
-WHERE has_conflict = 0
-GROUP BY request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source;
+       response_model AS model,
+       input_tokens_source AS usage_source,
+       COUNT(*) AS usage_record_count,
+       SUM(CAST(input_tokens AS DECIMAL(38, 0))) AS input_tokens,
+       SUM(CAST(output_tokens AS DECIMAL(38, 0))) AS output_tokens,
+       SUM(CAST(input_tokens AS DECIMAL(38, 0)) + CAST(output_tokens AS DECIMAL(38, 0))) AS total_tokens,
+       SUM(CAST(cached_read_tokens AS DECIMAL(38, 0))) AS cached_read_tokens,
+       SUM(CAST(cached_write_tokens AS DECIMAL(38, 0))) AS cached_write_tokens,
+       SUM(CAST(reasoning_tokens AS DECIMAL(38, 0))) AS reasoning_tokens,
+       SUM(CAST(reported_total_tokens AS DECIMAL(38, 0))) AS reported_total_tokens,
+       COUNT(cached_read_tokens) AS cached_read_known_requests,
+       COUNT(cached_write_tokens) AS cached_write_known_requests,
+       COUNT(reasoning_tokens) AS reasoning_known_requests,
+       COUNT(reported_total_tokens) AS reported_total_known_requests
+FROM metering.usage_effective
+GROUP BY request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, response_model, input_tokens_source;
 
 -- 月用量嵌套物化视图：直接按自然月及相同九个维度累加日物化视图的指标，不重新扫描原始事件。
 -- 三个名称字段继续按 MAX 带出，与日统计使用相同口径，不加入分组。
 -- 由 usage-worker 在相关日统计成功后刷新，当前月累计到昨日；全未知用量保持 NULL，已知零保持 0。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
-    stat_month COMMENT '统计月对应的 北京时间 自然月首日',
+    request_month COMMENT '统计月对应的 北京时间 自然月首日',
     cluster_name COMMENT 'Observer 配置固定的集群名称，业务请求不能覆盖',
     deployment_environment COMMENT 'Observer 固定部署环境：prd、stg 或 dev',
     user_id COMMENT '客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户',
@@ -184,17 +168,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
     service_name COMMENT '分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL',
     customer_name COMMENT '分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL',
     provider_name COMMENT '分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL',
-    model COMMENT '统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知',
-    usage_source COMMENT '统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类',
-    request_count COMMENT '该分组无冲突的已观察观察请求数，包含客户未知及用量不完整请求',
-    started_request_count COMMENT '该分组中恰有一条 request_started 事件的观察请求数',
-    usage_observed_request_count COMMENT '该分组中恰有一条 usage_observed 事件的观察请求数',
-    usage_missing_request_count COMMENT '该分组中未观察到 usage_observed 事件的观察请求数',
-    eligible_usage_request_count COMMENT '该分组中有唯一结果、statistics_usage_eligible=1 且输入输出用量均非 NULL 的请求数',
-    ineligible_usage_request_count COMMENT '该分组中未满足有效用量统计条件的请求数，与有效请求数合计为 request_count',
-    http_2xx_request_count COMMENT '该分组中网关可见 HTTP 状态为 200 至 299 的请求数',
-    http_error_request_count COMMENT '该分组中网关可见 HTTP 状态大于等于 400 的请求数',
-    terminal_missing_request_count COMMENT '该分组中 terminal_observed 为 0 或 NULL 的请求数',
+    model COMMENT '响应模型，缺失为 NULL',
+    usage_source COMMENT '响应输入和输出 token 的来源，当前契约为 reported',
+    usage_record_count COMMENT '参与汇总的有效响应记录数',
     input_tokens COMMENT '有效统计候选的输入 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
     output_tokens COMMENT '有效统计候选的输出 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
     total_tokens COMMENT '有效统计候选的输入加输出 token 总量之和；全部未知保持 NULL，不包含子项重复相加',
@@ -210,24 +186,16 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
 BUILD DEFERRED
 REFRESH AUTO ON MANUAL
 COMMENT '月用量嵌套异步物化视图；直接累加已确认日统计'
-PARTITION BY (stat_month)
+PARTITION BY (request_month)
 DISTRIBUTED BY HASH(customer_id, api_key_id, service_id) BUCKETS 8
 PROPERTIES (
     "use_for_rewrite" = "false",
     "refresh_partition_num" = "1"
 ) AS
-SELECT DATE_TRUNC(stat_date, 'month') AS stat_month, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
+SELECT DATE_TRUNC(request_date, 'month') AS request_month, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
        MAX(service_name) AS service_name, MAX(customer_name) AS customer_name, MAX(provider_name) AS provider_name,
        model, usage_source,
-       SUM(request_count) AS request_count,
-       SUM(started_request_count) AS started_request_count,
-       SUM(usage_observed_request_count) AS usage_observed_request_count,
-       SUM(usage_missing_request_count) AS usage_missing_request_count,
-       SUM(eligible_usage_request_count) AS eligible_usage_request_count,
-       SUM(ineligible_usage_request_count) AS ineligible_usage_request_count,
-       SUM(http_2xx_request_count) AS http_2xx_request_count,
-       SUM(http_error_request_count) AS http_error_request_count,
-       SUM(terminal_missing_request_count) AS terminal_missing_request_count,
+       SUM(usage_record_count) AS usage_record_count,
        SUM(input_tokens) AS input_tokens,
        SUM(output_tokens) AS output_tokens,
        SUM(total_tokens) AS total_tokens,
@@ -240,7 +208,7 @@ SELECT DATE_TRUNC(stat_date, 'month') AS stat_month, cluster_name, deployment_en
        SUM(reasoning_known_requests) AS reasoning_known_requests,
        SUM(reported_total_known_requests) AS reported_total_known_requests
 FROM metering.usage_daily_mv
-GROUP BY DATE_TRUNC(stat_date, 'month'), cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source;
+GROUP BY DATE_TRUNC(request_date, 'month'), cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source;
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_runs (
     period_type VARCHAR(8) NOT NULL COMMENT '统计期类型 DAY 或 MONTH',

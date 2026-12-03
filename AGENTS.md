@@ -45,9 +45,7 @@ Go 使用标准 `testing`，文件命名为 `*_test.go`、函数命名为 `TestX
 
 网关链路变更保留 `make wasm` 的构建和 ABI 检查（`make k8s-test` 已包含）；涉及加载、传输或 fail-open 的改动必须选择对应故障场景。汇总逻辑改动另执行相关 `make summary-test`。验证报告应列出实际运行的组和用例，所选用例必须全部通过，禁止将定向通过称为全量通过；本地通过不代表生产 G0–G5 验收完成。
 
-## 提交与 Pull Request
-
-历史提交使用简短的中英文主题，例如 `Doris 采集与汇总协调设计`，没有统一 Conventional Commits 格式。提交聚焦一项变更，标题说明具体结果。PR 说明问题、行为变化、验证命令及结果；关联已有 issue，并说明协议或迁移的兼容性、上线顺序及未验证项。
+每次E2E测试完成以后，都使用 `kubectl delete namespaces <本次测试创建的namespace>` 清理测试资源 
 
 ## 采集边界与配置安全
 

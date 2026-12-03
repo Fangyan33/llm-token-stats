@@ -201,7 +201,7 @@ func TestUserDailyMonthlySummaries(t *testing.T) {
 			t.Fatal("refresh", err)
 		}
 		for _, view := range []string{"usage_daily_mv", "usage_monthly_mv"} {
-			rows, err := db.Query("SELECT user_id,SUM(request_count),SUM(total_tokens) FROM metering_development."+view+" WHERE cluster_name=? GROUP BY user_id", cluster)
+			rows, err := db.Query("SELECT user_id,SUM(usage_record_count),SUM(total_tokens) FROM metering_development."+view+" WHERE cluster_name=? GROUP BY user_id", cluster)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -325,8 +325,7 @@ FROM (
 LEFT JOIN metering.request_conflict_ids m ON a.observation_id = m.observation_id
 LEFT JOIN metering.event_details d ON a.observation_id = d.observation_id AND d.event_type = 'usage_observed';
 
--- 有效用量明细视图：连接事件明细和请求诊断，筛选观察完整、终态有效、输入输出已知且无请求冲突的结果事件。
--- 按当前质量规则判断统计资格，允许客户未知但用量有效的请求；原始未知值保持 NULL，统计资格不表示收费资格。
+-- 有效用量明细视图直接读取输入、输出 token 均已知的响应事件，并排除已有持久冲突标记的观察。
 CREATE VIEW IF NOT EXISTS metering.usage_effective (
     request_date COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
     observation_id COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
@@ -396,10 +395,24 @@ CREATE VIEW IF NOT EXISTS metering.usage_effective (
     raw_usage_truncated COMMENT '原始用量 JSON 是否因界限截断：1 是、0 否',
     anomaly_codes COMMENT '固定、排序且去重的异常码数组；不包含任意错误文本'
 ) AS
-SELECT d.* FROM metering.event_details d
-JOIN metering.requests r ON d.observation_id = r.observation_id
-WHERE d.event_type = 'usage_observed' AND d.observation_status = 'complete'
-  AND d.terminal_observed = 1 AND d.usage_status = 'known'
-  AND d.input_tokens IS NOT NULL AND d.output_tokens IS NOT NULL
-  AND SIZE(ARRAY_EXCEPT(d.anomaly_codes, ['invalid_model', 'identity_invalid'])) = 0
-  AND r.has_conflict = 0;
+SELECT v.request_date, v.observation_id, v.event_id, v.payload_hash,
+       v.schema_version, v.event_type, v.x_request_id, v.logical_request_id, v.user_id, v.user_agent, v.request_headers,
+       v.observation_scope, v.producer_id, v.gateway_instance_id, v.config_version,
+       v.adapter_id, v.route_name, v.request_host, v.cluster_name,
+       v.deployment_environment, v.mapping_status, v.mapping_version, v.customer_mapping_status,
+       v.customer_mapping_version, v.service_id, v.service_name, v.provider_name,
+       v.customer_name, v.api_key_id, v.customer_id, v.provider_id,
+       v.identity_status, v.request_started_at_ms, v.response_streaming, v.first_output_elapsed_us, v.last_output_elapsed_us, v.observation_ended_at_ms, v.request_finished_at_ms,
+       v.event_created_at_ms, v.request_model, v.response_model, v.http_status,
+       v.upstream_attempt_count, v.response_flags, v.response_code_details, v.business_outcome,
+       v.terminal_observed, v.observation_status, v.usage_status, v.usage_eligible,
+       v.input_tokens, v.input_tokens_source, v.output_tokens, v.output_tokens_source,
+       v.cached_read_tokens, v.cached_read_tokens_source, v.cached_write_tokens, v.cached_write_tokens_source,
+       v.reasoning_tokens, v.reasoning_tokens_source, v.reported_total_tokens, v.reported_total_tokens_source,
+       CASE WHEN v.response_streaming = 1 AND v.first_output_elapsed_us >= 0 THEN CAST(v.first_output_elapsed_us AS DOUBLE) / 1000.0 END AS ttft_ms,
+       CASE WHEN v.response_streaming = 1 AND v.first_output_elapsed_us >= 0 AND v.last_output_elapsed_us >= v.first_output_elapsed_us AND v.terminal_observed = 1 AND v.observation_status = 'complete' AND v.usage_status <> 'conflict' AND v.output_tokens_source = 'reported' AND v.output_tokens > 1 THEN CAST(v.last_output_elapsed_us - v.first_output_elapsed_us AS DOUBLE) / 1000.0 / NULLIF(v.output_tokens - 1, 0) END AS tpot_ms,
+       v.raw_usage_json, v.raw_usage_truncated, v.anomaly_codes
+FROM metering.events_raw v
+LEFT ANTI JOIN metering.request_conflict_ids m ON v.observation_id = m.observation_id
+WHERE v.event_type = 'usage_observed'
+  AND v.input_tokens IS NOT NULL AND v.output_tokens IS NOT NULL;

@@ -71,3 +71,7 @@ kubectl exec doris-0 -- mysql -uroot -h127.0.0.1 -P9030 \
 这些命令面向隔离开发环境。服务启动不自动以 root 改表；生产初始化使用独立账号和 Secret，并单独完成容量与 G0–G5 验收。
 
 已有库启用 Observer 直写前，使用 `scripts/render_doris_sql.py` 将 [升级 SQL](../../migrations/doris/upgrades/004_observer_direct.sql) 渲染到目标库并执行。通过 `SHOW ALTER TABLE COLUMN FROM <database>` 及 `DESC <database>.events_raw` 确认新增列和 Kafka 坐标可空，再切换 Observer。新库按表中的初始化顺序执行，并在最后执行 `004_observer_direct.sql`。
+
+已有库更新有效用量明细视图时，使用上述渲染工具生成并执行 [005_usage_effective.sql](../../migrations/doris/upgrades/005_usage_effective.sql)。此脚本原地更新视图，可重复执行。按 request_date 限定查询日期可裁剪响应事件分区，冲突排除依据 request_conflict_ids 中已有的标记。
+
+已有北京时间库切换日/月汇总时，暂停 usage-worker，等待现有刷新结束并完成未决任务恢复。先执行 005，再渲染并执行 [006_usage_summaries.sql](../../migrations/doris/upgrades/006_usage_summaries.sql)。006 清空覆盖状态并重建两个物化视图，保留原始事件、刷新审计和通知。切换使用新字段的查询方并启动新版 Worker，按在线原始分区重算历史；重算期间可通过刷新状态判断日期覆盖。日、月分别查询 `request_date`、`request_month`，记录数使用 `usage_record_count`。

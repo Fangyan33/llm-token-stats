@@ -369,7 +369,7 @@ ACK 与 Kafka 发送完全解耦；即便两条事件只有一条成功入 Kafka
 
 ### 7.2 事件与请求视图
 
-迁移创建 `event_conflicts`、`event_details`、`requests`、`usage_effective` 和 `request_statistics` 五个逻辑视图。`event_conflicts` 按请求 ID 和事件 ID 跨在线日期诊断内容冲突；`event_details` 直接从原表排除这些事件冲突并投影业务字段。`requests.has_conflict` 还检查多开始/结果变体、开始时间/日期、身份与名称快照及持久冲突标记。`request_statistics` 提供按日期组织的物化视图输入。普通视图不存储副本，查询成本来自原表扫描、聚合和关联。
+迁移创建 `event_conflicts`、`event_details`、`requests`、`usage_effective` 和 `request_statistics` 五个逻辑视图。`event_conflicts` 按请求 ID 和事件 ID 跨在线日期诊断内容冲突；`event_details` 直接从原表排除这些事件冲突并投影业务字段。`requests.has_conflict` 还检查多开始/结果变体、开始时间/日期、身份与名称快照及持久冲突标记。`request_statistics` 提供按日期组织的请求诊断，日汇总直接读取 usage_effective。普通视图不存储副本，查询成本来自原表扫描、聚合和关联。
 
 `requests` 一行代表一个已记录请求，不能直接对事件表 `COUNT(*)` 当调用量。有开始事件而没有结果事件时，`usage_status=not_observed`，token 为 NULL，不意味着零用量。`usage_effective` 只用于当前有效用量核验；未知、部分、冲突与未观察到的状态仍需分别展示。
 

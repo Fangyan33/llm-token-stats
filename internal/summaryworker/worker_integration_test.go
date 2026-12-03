@@ -229,7 +229,14 @@ func TestDorisNestedSummaries(t *testing.T) {
 		return id
 	}
 	id := insert("usage-known", yesterday, true)
-	insert("usage-zero", yesterday, false)
+	insert("usage-zero", yesterday, false, func(event *events.Event) {
+		event.ObservationStatus = events.Ptr("partial")
+		event.BusinessOutcome = events.Ptr("stream_incomplete")
+		event.TerminalObserved = false
+		event.RequestFinishedAtMs = nil
+		event.UsageEligible = false
+		event.AnomalyCodes = events.Add(event.AnomalyCodes, "missing_end")
+	})
 	insert("usage-zero", yesterday, false)
 	insert("usage-unknown", yesterday, true, func(event *events.Event) {
 		event.ServiceID = nil
@@ -266,16 +273,16 @@ func TestDorisNestedSummaries(t *testing.T) {
 	if e = worker.Run(ctx, "", ""); e != nil {
 		t.Fatal(e)
 	}
-	var requests, eligible int
+	var requests int
 	var tokens sql.NullInt64
-	if e = store.DB.QueryRowContext(ctx, "SELECT SUM(request_count),SUM(eligible_usage_request_count),SUM(total_tokens) FROM "+store.table("usage_daily_mv")+" WHERE stat_date=?", yesterday.Format("2006-01-02")).Scan(&requests, &eligible, &tokens); e != nil {
+	if e = store.DB.QueryRowContext(ctx, "SELECT SUM(usage_record_count),SUM(total_tokens) FROM "+store.table("usage_daily_mv")+" WHERE request_date=?", yesterday.Format("2006-01-02")).Scan(&requests, &tokens); e != nil {
 		t.Fatal(e)
 	}
-	if requests != 4 || eligible != 3 || !tokens.Valid || tokens.Int64 != 1500 {
-		t.Fatalf("totals requests=%d eligible=%d tokens=%+v", requests, eligible, tokens)
+	if requests != 3 || !tokens.Valid || tokens.Int64 != 1500 {
+		t.Fatalf("totals requests=%d tokens=%+v", requests, tokens)
 	}
 	for _, query := range []struct{ table, column string }{
-		{"events_raw", "request_date"}, {"requests", "request_date"}, {"usage_daily_mv", "stat_date"},
+		{"events_raw", "request_date"}, {"requests", "request_date"}, {"usage_daily_mv", "request_date"},
 	} {
 		rows, err := store.DB.QueryContext(ctx, "EXPLAIN SELECT * FROM "+store.table(query.table)+" WHERE "+query.column+"=?", yesterday.Format("2006-01-02"))
 		if err != nil {
@@ -311,8 +318,8 @@ func TestDorisNestedSummaries(t *testing.T) {
 	// Fixed names survive both aggregation levels without splitting a stable ID group.
 	// Unknown customers retain known service/provider names; all-unknown names stay NULL.
 	for _, period := range []struct{ view, column, date string }{
-		{"usage_daily_mv", "stat_date", yesterday.Format("2006-01-02")},
-		{"usage_monthly_mv", "stat_month", statwindow.Month(yesterday).Format("2006-01-02")},
+		{"usage_daily_mv", "request_date", yesterday.Format("2006-01-02")},
+		{"usage_monthly_mv", "request_month", statwindow.Month(yesterday).Format("2006-01-02")},
 	} {
 		for _, test := range []struct {
 			predicate string
@@ -321,11 +328,10 @@ func TestDorisNestedSummaries(t *testing.T) {
 		}{
 			{"customer_id IS NOT NULL AND usage_source='reported'", [3]sql.NullString{{String: "模型服务 A", Valid: true}, {String: "客户 A", Valid: true}, {String: "供应商 A", Valid: true}}, 2},
 			{"customer_id IS NULL AND usage_source='reported'", [3]sql.NullString{{String: "模型服务 A", Valid: true}, {}, {String: "供应商 A", Valid: true}}, 1},
-			{"usage_source='unknown'", [3]sql.NullString{}, 1},
 		} {
 			var names [3]sql.NullString
 			var count int
-			query := "SELECT service_name,customer_name,provider_name,request_count FROM " + store.table(period.view) + " WHERE " + period.column + "=? AND " + test.predicate
+			query := "SELECT service_name,customer_name,provider_name,usage_record_count FROM " + store.table(period.view) + " WHERE " + period.column + "=? AND " + test.predicate
 			if e = store.DB.QueryRowContext(ctx, query, period.date).Scan(&names[0], &names[1], &names[2], &count); e != nil {
 				t.Fatal(e)
 			}
@@ -335,7 +341,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 		}
 	}
 	var count int
-	store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+store.table("usage_daily_mv")+" WHERE stat_date>=?", today.Format("2006-01-02")).Scan(&count)
+	store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+store.table("usage_daily_mv")+" WHERE request_date>=?", today.Format("2006-01-02")).Scan(&count)
 	if count != 0 {
 		t.Fatal("today was computed")
 	}
@@ -354,14 +360,11 @@ func TestDorisNestedSummaries(t *testing.T) {
 	if _, ok := ps[cutoff.AddDate(0, 0, -1).Format("2006-01-02")]; ok {
 		t.Fatal("expired date retained")
 	}
-	var unknown, zero sql.NullInt64
-	if e = store.DB.QueryRowContext(ctx, "SELECT total_tokens FROM "+store.table("usage_daily_mv")+" WHERE stat_date=? AND usage_source='unknown'", yesterday.Format("2006-01-02")).Scan(&unknown); e != nil {
-		t.Fatal(e)
+	var zero sql.NullInt64
+	if e = store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+store.table("usage_daily_mv")+" WHERE request_date=? AND usage_source='unknown'", yesterday.Format("2006-01-02")).Scan(&count); e != nil || count != 0 {
+		t.Fatal("unexpected unknown usage group", count, e)
 	}
-	if unknown.Valid {
-		t.Fatal("unknown usage became zero")
-	}
-	if e = store.DB.QueryRowContext(ctx, "SELECT SUM(total_tokens) FROM "+store.table("usage_daily_mv")+" WHERE stat_date=? AND customer_id IS NOT NULL AND api_key_id IS NOT NULL", yesterday.Format("2006-01-02")).Scan(&zero); e != nil {
+	if e = store.DB.QueryRowContext(ctx, "SELECT SUM(total_tokens) FROM "+store.table("usage_daily_mv")+" WHERE request_date=? AND customer_id IS NOT NULL AND api_key_id IS NOT NULL", yesterday.Format("2006-01-02")).Scan(&zero); e != nil {
 		t.Fatal(e)
 	}
 	if !zero.Valid || zero.Int64 != 0 {
@@ -426,10 +429,10 @@ func TestDorisNestedSummaries(t *testing.T) {
 	if e = worker.Run(ctx, "", ""); e != nil {
 		t.Fatal(e)
 	}
-	if e = store.DB.QueryRowContext(ctx, "SELECT SUM(request_count),SUM(total_tokens) FROM "+store.table("usage_daily_mv")+" WHERE stat_date=?", yesterday.Format("2006-01-02")).Scan(&requests, &tokens); e != nil {
+	if e = store.DB.QueryRowContext(ctx, "SELECT SUM(usage_record_count),SUM(total_tokens) FROM "+store.table("usage_daily_mv")+" WHERE request_date=?", yesterday.Format("2006-01-02")).Scan(&requests, &tokens); e != nil {
 		t.Fatal(e)
 	}
-	if requests != 3 || !tokens.Valid || tokens.Int64 != 0 {
+	if requests != 2 || !tokens.Valid || tokens.Int64 != 0 {
 		t.Fatalf("conflict not withdrawn: %d %+v", requests, tokens)
 	}
 	ids, e := store.notifications(ctx, yesterday.Format("2006-01-02"))
@@ -443,7 +446,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 	if e = worker.Run(ctx, "", ""); e != nil {
 		t.Fatal(e)
 	}
-	if e = store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+store.table("usage_daily_mv")+" WHERE stat_date=?", yesterday.Format("2006-01-02")).Scan(&count); e != nil || count != 0 {
+	if e = store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+store.table("usage_daily_mv")+" WHERE request_date=?", yesterday.Format("2006-01-02")).Scan(&count); e != nil || count != 0 {
 		t.Fatal("zero replacement retained old groups", count, e)
 	}
 	// A month-first run must write yesterday into the previous natural month.
@@ -482,7 +485,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 	}
 	var serviceName, providerName string
 	var customerName sql.NullString
-	if e = store.DB.QueryRowContext(ctx, "SELECT service_name,customer_name,provider_name,request_count,total_tokens FROM "+store.table("usage_monthly_mv")+" WHERE stat_month=?", statwindow.Month(last).Format("2006-01-02")).Scan(&serviceName, &customerName, &providerName, &requests, &tokens); e != nil {
+	if e = store.DB.QueryRowContext(ctx, "SELECT service_name,customer_name,provider_name,usage_record_count,total_tokens FROM "+store.table("usage_monthly_mv")+" WHERE request_month=?", statwindow.Month(last).Format("2006-01-02")).Scan(&serviceName, &customerName, &providerName, &requests, &tokens); e != nil {
 		t.Fatal(e)
 	}
 	if serviceName != "模型服务 A" || customerName.Valid || providerName != "供应商 A" || requests != 2 || !tokens.Valid || tokens.Int64 != 3000 {

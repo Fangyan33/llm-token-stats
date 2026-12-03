@@ -7,6 +7,20 @@ from render_doris_sql import MIGRATIONS, render_sql
 
 
 class DorisSQLTests(unittest.TestCase):
+    def test_usage_effective_upgrade_matches_fresh_install(self):
+        root = Path(__file__).resolve().parents[1] / 'migrations/doris'
+        init = (root / 'metering/001_init.sql').read_text()
+        upgrade = (root / 'upgrades/005_usage_effective.sql').read_text()
+        definition = init.split('CREATE VIEW IF NOT EXISTS metering.usage_effective', 1)[1]
+        self.assertEqual(upgrade, 'ALTER VIEW metering.usage_effective' + definition)
+
+    def test_summary_upgrade_matches_fresh_install(self):
+        root = Path(__file__).resolve().parents[1] / 'migrations/doris'
+        init = (root / 'metering/003_usage_summaries.sql').read_text()
+        upgrade = (root / 'upgrades/006_usage_summaries.sql').read_text()
+        views = init[init.index('CREATE MATERIALIZED VIEW'):init.index('CREATE TABLE')]
+        self.assertEqual(upgrade[upgrade.index('CREATE MATERIALIZED VIEW'):].strip(), views.strip())
+
     def test_single_be_render_only_sets_database_replica_policy(self):
         root = Path(__file__).resolve().parents[1] / 'migrations/doris/metering'
         for name in MIGRATIONS:

@@ -27,7 +27,7 @@ NOTES = {
     'events_raw': ('Consumer 或直写 Observer', '冲突核验、明细视图、统计投影', '一条规范事件内容变体',
                    '北京时间请求日期动态分区，保留前 12 个完整月加当月，由 Worker 按月首清理；按观察 ID 分 16 桶',
                    '已实现', '开始事件与结果事件是同一请求的两个事实，不能计为两次调用。Unique Key 使同内容重放幂等，payload_hash 使不同内容保留。'),
-    'request_conflict_ids': ('Consumer 或直写 Observer 批次处理及 Consumer 补偿巡检', 'requests、request_statistics', '一个存在冲突的观察请求',
+    'request_conflict_ids': ('Consumer 或直写 Observer 批次处理及 Consumer 补偿巡检', 'requests、request_statistics、usage_effective', '一个存在冲突的观察请求',
                              '按观察 ID 分 16 桶；长期保留，当前不自动清理', '已实现',
                              '原始冲突证据过期后仍隔离请求，防止剩余变体重新进入有效统计。'),
     'ingest_rejections': ('Consumer', '运维诊断及消费核验', '一个 Kafka 坐标和原始内容摘要',
@@ -48,29 +48,29 @@ NOTES = {
     'event_conflicts': ('逻辑视图，无独立写入', 'event_details、冲突诊断', '同一观察请求和事件 ID 的冲突组',
                         '跨全部在线日期分区查询，无物理存储', '已实现',
                         '按观察请求和事件 ID 分组，只返回内容变体行数大于 1 的事件，并列出摘要。'),
-    'event_details': ('逻辑视图，无独立写入', '明细查询、requests、usage_effective', '一个无同事件内容冲突的事件',
+    'event_details': ('逻辑视图，无独立写入', '明细查询、requests', '一个无同事件内容冲突的事件',
                       '无物理存储，继承基础表在线范围', '已实现',
                       '直接从 events_raw 排除同事件内容冲突并投影业务字段，按网关时间事实派生 TTFT/TPOT；请求级冲突还需通过 requests 判断。'),
-    'requests': ('逻辑视图，无独立写入', '请求诊断、usage_effective', '一个观察请求，跨在线日期聚合',
+    'requests': ('逻辑视图，无独立写入', '请求诊断', '一个观察请求，跨在线日期聚合',
                  '无物理存储，查询会涉及全部在线日期证据', '已实现',
                  '合并开始/结果事件并检查内容、开始时间、日期、归属及持久冲突标记。它保留冲突行，通过 has_conflict 标识；冲突行的聚合归属不能作为可信归属使用。'),
-    'usage_effective': ('逻辑视图，无独立写入', '有效统计候选明细查询', '一个无请求冲突的统计候选结果事件',
+    'usage_effective': ('逻辑视图，无独立写入', '用量明细查询、usage_daily_mv', '一条未命中持久冲突标记的结果事件',
                         '无物理存储，继承基础表在线范围', '已实现',
-                        '连接 event_details 与 requests，按当前质量口径重算资格并排除 has_conflict=1 的事件，包含历史客户未知但用量有效的请求；统计候选不是收费资格。'),
-    'request_statistics': ('逻辑投影', 'usage_daily_mv', '日期加观察请求 ID', '继承原始日分区范围', '已实现', '保留未知归属，按质量重算历史 statistics_usage_eligible，不修改原始事件。'),
+                        '直接筛选 events_raw 中输入与输出 token 均非 NULL 的响应事件，保留零值，按 request_conflict_ids 排除已标记的观察。模型取 response_model。观察完整性不影响入选，日汇总直接累加这些记录。'),
+    'request_statistics': ('逻辑投影', '请求诊断', '日期加观察请求 ID', '继承原始日分区范围', '已实现', '保留未知归属，按质量重算历史 statistics_usage_eligible，不修改原始事件。'),
     'usage_daily_mv': ('usage-worker 显式刷新', '日统计查询、usage_monthly_mv', '北京时间日期加九个统计维度', '按日分区，保留前 12 个完整北京时间月加当月；仅计算已结束日期', '已实现，生产验收待完成', '公共统计含未知客户；客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。同一 ID 的名称不可修改，三个名称从请求快照按 MAX 带出，不参与分组，未知保持 NULL。'),
     'usage_monthly_mv': ('usage-worker 在日成功后刷新', '月统计查询', '北京时间月首加九个统计维度', '按自然月分区，随日视图同步过期，当前月累计到昨日', '已实现，生产验收待完成', '直接累加日物化视图；三个名称从日结果按 MAX 带出，不参与分组；全部未知仍为 NULL，不扫描原始事件。'),
     'summary_mv_refresh_runs': ('usage-worker', '任务恢复及通知确认', '统计期加刷新 UUID', '独立保存，不随原始分区删除', '已实现', '提交前持久化恢复信息，成功须匹配 Doris 任务 ID 及完成分区。'),
     'summary_mv_refresh_inputs': ('usage-worker', '通知确认', '日期加刷新 UUID 加通知 ID', '独立保存，不随原始分区删除', '已实现', '仅关联 SUCCEEDED 任务的精确输入得到确认；新通知留给下轮。'),
-    'summary_mv_refresh_state': ('usage-worker', '查询覆盖和任务状态', '统计期', '保留最新成功版本及覆盖、月依赖向量', '已实现', 'GAP、未生成、过期与已确认零请求分别展示。')
+    'summary_mv_refresh_state': ('usage-worker', '查询覆盖和任务状态', '统计期', '保留最新成功版本及覆盖、月依赖向量', '已实现', '分别记录覆盖缺口、待生成、过期和刷新成功的空结果。空结果表示该期没有有效用量记录。')
 }
 
 VIEW_PURPOSES = {
     'event_conflicts': '同一观察请求及事件 ID 的内容冲突诊断',
     'event_details': '事件业务字段明细投影',
     'requests': '跨在线日期合并开始与结果事件的请求级诊断投影',
-    'usage_effective': '无请求冲突的有效统计候选用量明细',
-    'request_statistics': '按北京时间请求日期组织的日汇总输入投影',
+    'usage_effective': '输入与输出 token 均已知的响应用量明细',
+    'request_statistics': '按北京时间请求日期组织的请求诊断投影',
 }
 
 
@@ -257,9 +257,9 @@ def document(relations, live):
                 '  Consumer --> consumer_partition_gaps', '  events_raw --> event_conflicts',
                 '  events_raw --> event_details', '  event_conflicts -. 排除同事件冲突 .-> event_details',
                 '  events_raw --> requests', '  request_conflict_ids --> requests', '  event_details --> requests',
-                '  event_details --> usage_effective', '  requests --> usage_effective',
+                '  events_raw --> usage_effective', '  request_conflict_ids --> usage_effective',
                 '  events_raw --> request_statistics', '  request_conflict_ids --> request_statistics',
-                '  request_statistics --> usage_daily_mv', '  usage_daily_mv --> usage_monthly_mv',
+                '  usage_effective --> usage_daily_mv', '  usage_daily_mv --> usage_monthly_mv',
                 '  summary_dirty_notifications --> summary_mv_refresh_inputs',
                 '  summary_mv_refresh_inputs --> summary_mv_refresh_runs',
                 '  summary_mv_refresh_runs --> summary_mv_refresh_state', '```', '',

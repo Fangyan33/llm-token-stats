@@ -257,19 +257,16 @@ func partitionName(a, b time.Time) string {
 	return "p_" + a.Format("20060102") + "_" + b.Format("20060102")
 }
 func (w *Worker) validate(ctx context.Context, r Run) error {
-	col := "stat_date"
+	col := "request_date"
 	if r.Kind == "MONTH" {
-		col = "stat_month"
+		col = "request_month"
 	}
-	bad := `request_count <> usage_observed_request_count + usage_missing_request_count
- OR request_count <> eligible_usage_request_count + ineligible_usage_request_count
- OR started_request_count > request_count
- OR cached_read_known_requests > eligible_usage_request_count
- OR cached_write_known_requests > eligible_usage_request_count
- OR reasoning_known_requests > eligible_usage_request_count
- OR reported_total_known_requests > eligible_usage_request_count
- OR (eligible_usage_request_count=0 AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR total_tokens IS NOT NULL))
- OR (eligible_usage_request_count>0 AND (input_tokens IS NULL OR output_tokens IS NULL OR total_tokens IS NULL OR total_tokens<>input_tokens+output_tokens))
+	bad := `usage_record_count <= 0
+ OR cached_read_known_requests > usage_record_count
+ OR cached_write_known_requests > usage_record_count
+ OR reasoning_known_requests > usage_record_count
+ OR reported_total_known_requests > usage_record_count
+ OR input_tokens IS NULL OR output_tokens IS NULL OR total_tokens IS NULL OR total_tokens<>input_tokens+output_tokens
  OR (cached_read_known_requests=0 AND cached_read_tokens IS NOT NULL)
  OR (cached_write_known_requests=0 AND cached_write_tokens IS NOT NULL)
  OR (reasoning_known_requests=0 AND reasoning_tokens IS NOT NULL)
@@ -305,8 +302,8 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 		for _, m := range metrics {
 			aggregates = append(aggregates, "SUM("+m+") AS "+m)
 		}
-		day := "SELECT " + dims + "," + strings.Join(aggregates, ",") + " FROM " + w.Store.table("usage_daily_mv") + " WHERE stat_date>=? AND stat_date<? GROUP BY " + dims
-		month := "SELECT " + dims + "," + strings.Join(names, ",") + "," + strings.Join(metrics, ",") + " FROM " + w.Store.table("usage_monthly_mv") + " WHERE stat_month=?"
+		day := "SELECT " + dims + "," + strings.Join(aggregates, ",") + " FROM " + w.Store.table("usage_daily_mv") + " WHERE request_date>=? AND request_date<? GROUP BY " + dims
+		month := "SELECT " + dims + "," + strings.Join(names, ",") + "," + strings.Join(metrics, ",") + " FROM " + w.Store.table("usage_monthly_mv") + " WHERE request_month=?"
 		q := "SELECT COUNT(*) FROM ((" + day + " EXCEPT " + month + ") UNION ALL (" + month + " EXCEPT " + day + ")) differences"
 		if e := w.Store.DB.QueryRowContext(ctx, q, r.CoverageStart, r.CoverageEnd, r.Date, r.Date, r.CoverageStart, r.CoverageEnd).Scan(&count); e != nil {
 			return e
@@ -318,7 +315,7 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 	return nil
 }
 
-var metrics = []string{"request_count", "started_request_count", "usage_observed_request_count", "usage_missing_request_count", "eligible_usage_request_count", "ineligible_usage_request_count", "http_2xx_request_count", "http_error_request_count", "terminal_missing_request_count", "input_tokens", "output_tokens", "total_tokens", "cached_read_tokens", "cached_write_tokens", "reasoning_tokens", "reported_total_tokens", "cached_read_known_requests", "cached_write_known_requests", "reasoning_known_requests", "reported_total_known_requests"}
+var metrics = []string{"usage_record_count", "input_tokens", "output_tokens", "total_tokens", "cached_read_tokens", "cached_write_tokens", "reasoning_tokens", "reported_total_tokens", "cached_read_known_requests", "cached_write_known_requests", "reasoning_known_requests", "reported_total_known_requests"}
 
 // Best-effort diagnostic state never acknowledges inputs and never writes after
 // ownership loss. The original error remains the caller's failure reason.

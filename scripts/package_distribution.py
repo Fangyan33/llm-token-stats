@@ -369,8 +369,8 @@ def render_manifests(args, images, output):
     migrations.mkdir(exist_ok=True)
     upgrade_dir = migrations / 'upgrades'
     upgrade_dir.mkdir(exist_ok=True)
-    upgrade = ROOT / 'migrations/doris/upgrades/004_observer_direct.sql'
-    (upgrade_dir / upgrade.name).write_text(render_sql(upgrade.read_text(), args.database), encoding='utf-8')
+    for upgrade in sorted((ROOT / 'migrations/doris/upgrades').glob('*.sql')):
+        (upgrade_dir / upgrade.name).write_text(render_sql(upgrade.read_text(), args.database), encoding='utf-8')
     for name in MIGRATIONS:
         sql = (ROOT / 'migrations/doris/metering' / name).read_text(encoding='utf-8')
         (migrations / name).write_text(render_sql(sql, args.database), encoding='utf-8')

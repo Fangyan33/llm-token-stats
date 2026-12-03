@@ -344,9 +344,9 @@ func TestDirectSpoolSummary(t *testing.T) {
 	if err = worker.Run(ctx, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct{ table, dateField, date string }{{"usage_daily_mv", "stat_date", day}, {"usage_monthly_mv", "stat_month", month}} {
+	for _, c := range []struct{ table, dateField, date string }{{"usage_daily_mv", "request_date", day}, {"usage_monthly_mv", "request_month", month}} {
 		var count, tokens int
-		err = store.DB.QueryRow("SELECT SUM(request_count),SUM(total_tokens) FROM "+c.table+" WHERE "+c.dateField+"=? AND cluster_name=?", c.date, cluster).Scan(&count, &tokens)
+		err = store.DB.QueryRow("SELECT SUM(usage_record_count),SUM(total_tokens) FROM "+c.table+" WHERE "+c.dateField+"=? AND cluster_name=?", c.date, cluster).Scan(&count, &tokens)
 		if err != nil || count != 1 || tokens != 1500 {
 			t.Fatalf("%s requests=%d tokens=%d: %v", c.table, count, tokens, err)
 		}

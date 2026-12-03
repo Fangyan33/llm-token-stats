@@ -130,15 +130,15 @@ func (b BatchLimits) Ready(rows int, bytes int64, nextDoesNotFit bool, age time.
 	return rows >= b.Rows || bytes >= int64(b.Bytes) || nextDoesNotFit || age >= Duration(b.FlushMS)
 }
 
-func (b *BatchLimits) defaults(r *configdiag.Report, code, prefix string) {
+func (b *BatchLimits) defaults(r *configdiag.Report, code, prefix string, rows, flushMS int) {
 	if b.Rows == 0 {
-		b.Rows = 5000
+		b.Rows = rows
 	}
 	if b.Bytes == 0 {
 		b.Bytes = 4 << 20
 	}
 	if b.FlushMS == 0 {
-		b.FlushMS = 15000
+		b.FlushMS = flushMS
 	}
 	r.Number(int64(b.Rows), 1, 20000, code, prefix+".max_batch_rows")
 	r.Number(int64(b.Bytes), 32768, 16<<20, code, prefix+".max_batch_bytes")
@@ -246,7 +246,7 @@ func (c *Config) ObserverDefaults() error {
 		c.Observer.OutputMode = "kafka"
 	}
 	r.Check(c.Observer.OutputMode == "kafka" || c.Observer.OutputMode == "doris", "config_observer", "observer.output_mode", "invalid_output_mode", "kafka or doris")
-	c.Observer.DorisBatch.defaults(r, "config_observer", "observer.doris_batch")
+	c.Observer.DorisBatch.defaults(r, "config_observer", "observer.doris_batch", 10000, 60000)
 	if c.Doris.Database == "" {
 		c.Doris.Database = "metering"
 	}
@@ -345,7 +345,7 @@ func (c *Config) ConsumerDefaults() error {
 	r := &configdiag.Report{}
 	r.Check(text(c.Consumer.Group, 128), "config_consumer", "consumer.group_id", "invalid_text", "nonempty UTF-8 string of at most 128 bytes")
 	limits := BatchLimits{c.Consumer.Rows, c.Consumer.Bytes, c.Consumer.FlushMS}
-	limits.defaults(r, "config_consumer", "consumer")
+	limits.defaults(r, "config_consumer", "consumer", 5000, 15000)
 	c.Consumer.Rows, c.Consumer.Bytes, c.Consumer.FlushMS = limits.Rows, limits.Bytes, limits.FlushMS
 	r.Check(DatabaseName(c.Doris.Database), "config_consumer", "doris.database", "invalid_identifier", "ASCII letter followed by up to 63 letters, digits or underscores")
 	validateStrings(r, c.Consumer.AcceptedConfigs, 1, 1024, "config_consumer", "consumer.accepted_config_versions")

@@ -8,13 +8,12 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from yaml_support import decode_yaml, plugin_config
+from yaml_support import decode_yaml
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import package_distribution as bundle
-from reload_gateway_filter import extension
 
 
 class DistributionTests(unittest.TestCase):
@@ -199,44 +198,6 @@ class DistributionTests(unittest.TestCase):
         self.assertIn('"config": |\n    a\n    b\n', text)
         self.assertIn('"enabled": false\n', text)
 
-    def test_gateway_outputs_use_workload_selector_without_proxy_match(self):
-        args = self.args('--namespace', 'isolated', '--gateway-namespace', 'gateway-test',
-                         '--gateway-label', 'app=ai-gateway',
-                         '--envoyfilter-name', 'llm-token-stats-envoyfilter-wasm-canary',
-                         '--accepted-request-host', 'API.Corp.internal.',
-                         '--accepted-request-host', '*.Corp.internal.')
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            artifact = output / 'test.wasm'
-            artifact.write_bytes(b'\x00asm\x01\x00\x00\x00synthetic')
-            bundle.render_manifests(args, self.images(), output, wasm_file=artifact)
-            names = []
-            for mode in ('disabled', 'enabled'):
-                text = (output / 'gateway' / mode / 'envoyfilter.yaml').read_text()
-                resource = decode_yaml(text)
-                names.append(resource['metadata']['name'])
-                self.assertNotIn('REPLACE_', text)
-                self.assertNotIn('RENDER_', text)
-                self.assertNotIn('Template only', text)
-                self.assertEqual(resource['metadata']['namespace'], 'gateway-test')
-                self.assertEqual(resource['spec']['workloadSelector']['labels'], {'app': 'ai-gateway'})
-                for patch in resource['spec']['configPatches']:
-                    self.assertEqual(patch['match']['context'], 'GATEWAY')
-                    self.assertNotIn('proxy', patch['match'])
-                config = plugin_config(resource)
-                self.assertEqual(config['enabled'], mode == 'enabled')
-                self.assertNotIn('gateway_instance_id', config)
-                if mode == 'enabled':
-                    self.assertEqual(extension(resource)[0], 0)
-                    self.assertIn(bundle.checksum(artifact), text)
-                    self.assertIn('llm-token-stats-observer.isolated.svc.cluster.local', text)
-                    self.assertEqual(config['accepted_request_hosts'], ['api.corp.internal', '*.corp.internal'])
-            self.assertEqual((output / 'envoyfilter.yaml').read_text(),
-                             (output / 'gateway/disabled/envoyfilter.yaml').read_text())
-            self.assertFalse((output / 'gateway-observer.json').exists())
-            self.assertEqual(names[0], names[1])
-            self.assertEqual(names[0], args.envoyfilter_name)
-
     def test_omitted_hosts_default_all_and_explicit_hosts_replace_default(self):
         args = bundle.parser().parse_args([])
         self.assertEqual(args.envoyfilter_name, 'llm-token-stats-envoyfilter-wasm')
@@ -244,7 +205,7 @@ class DistributionTests(unittest.TestCase):
         args = bundle.parser().parse_args(['--accepted-request-host', 'API.Corp.internal.'])
         self.assertEqual(bundle.gateway_configuration(args)['accepted_request_hosts'], ['api.corp.internal'])
 
-    def test_default_host_envoyfilter_and_migrations_survive_packaging_and_tgz(self):
+    def test_package_and_tgz_include_gateway_config_without_envoyfilter(self):
         import release_package as release
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -253,7 +214,6 @@ class DistributionTests(unittest.TestCase):
             args = bundle.parser().parse_args([
                 '--output', str(root / 'package'), '--database', 'offline_data'])
             original_run = bundle.run
-            original_render = bundle.render_manifests
 
             def run(command, **kwargs):
                 if command[:2] == ['docker', 'save']:
@@ -262,13 +222,9 @@ class DistributionTests(unittest.TestCase):
                 self.assertNotEqual(command[0], 'kubectl')
                 return original_run(command, **kwargs)
 
-            def render(args, images, output):
-                original_render(args, images, output, wasm_file=wasm_file)
-
             with patch.object(bundle, 'checksum', return_value=bundle.file_sha256(wasm_file)), \
                     patch.object(bundle, 'resolve_image_tag', return_value='version'), \
                     patch.object(bundle, 'prepare_images', return_value={}), \
-                    patch.object(bundle, 'render_manifests', side_effect=render), \
                     patch.object(bundle, 'run', side_effect=run):
                 bundle.package(args)
             manifest = json.loads((args.output / 'manifest.json').read_text())
@@ -300,6 +256,9 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(default['observer']['output_mode'], 'doris')
             self.assertNotIn('kafka', default)
             self.assertEqual(switched['observer']['output_mode'], 'kafka')
+            for observer_config in (default, switched):
+                self.assertEqual(observer_config['observer']['doris_batch'], {
+                    'max_batch_rows': 10000, 'max_batch_bytes': 4 << 20, 'flush_interval_ms': 300000})
             self.assertEqual(switched['doris'], default['doris'])
             self.assertEqual(switched['kafka'], json.loads(
                 optional['ConfigMap', 'llm-token-stats-consumer']['data']['consumer.json'])['kafka'])
@@ -310,14 +269,15 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(manifest['accepted_request_hosts'], ['*'])
             self.assertNotIn('gateway_pods', manifest)
             self.assertEqual(manifest['gateway_selector'], {'istio': 'ingressgateway'})
-            self.assertEqual(decode_yaml((args.output / 'envoyfilter.yaml').read_text())['metadata']['name'], manifest['gateway_filter_name'])
-            text = (args.output / 'envoyfilter.yaml').read_text()
-            config = plugin_config(decode_yaml(text))
-            enabled = plugin_config(decode_yaml((args.output / 'gateway/enabled/envoyfilter.yaml').read_text()))
-            self.assertEqual(enabled['accepted_request_hosts'], ['*'])
-            self.assertIs(config['enabled'], False)
-            self.assertIn(bundle.file_sha256(args.output / 'envoyfilter.yaml') + '  envoyfilter.yaml',
-                          (args.output / 'SHA256SUMS').read_text())
+            self.assertFalse(list(args.output.rglob('envoyfilter.yaml')))
+            self.assertFalse((args.output / 'scripts').exists())
+            self.assertNotIn('envoyfilter.yaml', (args.output / 'SHA256SUMS').read_text())
+            gateway_config = (args.output / 'gateway-observer.json').read_text()
+            config = json.loads(gateway_config)
+            self.assertEqual(config['accepted_request_hosts'], ['*'])
+            self.assertEqual(config['extra_request_headers'], ['Content-Length'])
+            self.assertEqual(config['logical_request_id_headers'], ['x-sfe-request-id'])
+            self.assertEqual(config['user_id_header'], ['x-sfe-user-id'])
             migrations = args.output / 'migrations'
             self.assertEqual(sorted(path.name for path in migrations.glob('*.sql')), list(bundle.MIGRATIONS))
             expected_sql = {}
@@ -330,13 +290,13 @@ class DistributionTests(unittest.TestCase):
             parts = release.archive_package('v1.0.0', args.output, root / 'release')
             with tarfile.open(parts[0], 'r:gz') as archive:
                 self.assertEqual(archive.extractfile('package/README.md').read(), (ROOT / 'README.md').read_bytes())
-                self.assertEqual(archive.extractfile('package/envoyfilter.yaml').read().decode(), text)
+                self.assertEqual(archive.extractfile('package/gateway-observer.json').read().decode(), gateway_config)
                 for name, sql in expected_sql.items():
                     self.assertEqual(archive.extractfile('package/migrations/' + name).read().decode('utf-8'), sql)
                 self.assertIn('package/options/kafka/50-observer.yaml', archive.getnames())
-                for mode in ('disabled', 'enabled'):
-                    self.assertIn('package/gateway/' + mode + '/envoyfilter.yaml',
-                                  archive.getnames())
+                self.assertFalse(any(name.endswith('/envoyfilter.yaml') for name in archive.getnames()))
+                self.assertFalse(any(name == 'package/scripts' or name.startswith('package/scripts/')
+                                     for name in archive.getnames()))
 
     def test_explicit_all_hosts_is_supported(self):
         args = self.args('--accepted-request-host', '*')

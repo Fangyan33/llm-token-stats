@@ -105,7 +105,7 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
 
 默认部署使用 Doris 直写。Kafka 的 broker、Consumer 和切换配置随包放在 `options/kafka/`。应用镜像归档包含 Consumer，供离线启用 Kafka 选项。默认部署需要在目标节点准备 Doris 镜像，启用 Kafka 时再准备 Kafka 镜像。Istio 复用已有网关。`manifest.json` 记录镜像及可选清单路径。
 
-省略 `--accepted-request-host` 时，打包默认写入 `accepted_request_hosts: ["*"]`，匹配全部合法 DNS Host。显式提供参数时完整覆盖默认值，多个域名或模式重复传参，支持精确域名、`*.company.com`（任意层级子域名，不含根域名）和 `*`；通配符需加引号，避免被 Shell 展开。脚本在构建或导出镜像前校验并规范化名单，拒绝显式空名单、非法项、重复项、超限及非 ASCII 字符。规范化后的名单写入启用态 EnvoyFilter 和 `manifest.json`。
+省略 `--accepted-request-host` 时，打包默认写入 `accepted_request_hosts: ["*"]`，匹配全部合法 DNS Host。显式提供参数时完整覆盖默认值，多个域名或模式重复传参，支持精确域名、`*.company.com`（任意层级子域名，不含根域名）和 `*`；通配符需加引号，避免被 Shell 展开。脚本在构建或导出镜像前校验并规范化名单，拒绝显式空名单、非法项、重复项、超限及非 ASCII 字符。规范化后的名单写入 `gateway-observer.json` 和 `manifest.json`。
 
 镜像构建使用本仓库 Kubernetes 测试所用的 host 网络，并传入代理环境变量；需要切换网络时可指定 `--build-network default`。服务镜像版本取自当前 Git tag / commit hash，Wasm 随 Observer 镜像分发。包内还包含镜像 ID、Wasm 摘要和全包文件校验和。输出目录非空时，打包脚本会拒绝覆盖，可通过 `PACKAGE_DIR` 指定新目录。
 
@@ -119,9 +119,7 @@ Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认
 
 部署复用目标集群已有的 Istio 和网关。打包不访问 Kubernetes，也不读取当前 context，不绑定 Pod 名称、UID 或副本数。通过 `--gateway-namespace` 和可重复的 `--gateway-label KEY=VALUE` 指定目标工作负载，默认 `istio-system`、`istio=ingressgateway`；显式标签替换默认选择器，多个标签同时匹配。目标网关需显式设置 `ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false` 并完成一次滚动，保留 Envoy outbound 集群的 mTLS 下载；此开关影响该网关上的所有 ECDS 远程 Wasm，部署前核对其他插件。
 
-包根目录的 `envoyfilter.yaml` 提供关闭态 EnvoyFilter；`gateway/disabled/envoyfilter.yaml`、`gateway/enabled/envoyfilter.yaml` 提供同一工作负载的两种状态。根文件与 disabled 文件相同，选择一个入口即可。先部署 `k8s/` 中的采集组件，等待 Observer 就绪后再应用 EnvoyFilter。扩容后的匹配副本先使用透传默认过滤器，再执行显式重推激活采集，无需重新打包。输出 YAML 不含待替换字段，可直接 apply。
-
-分发包的 EnvoyFilter 按工作负载标签匹配网关。资源位于 Istio 根配置命名空间时，也会匹配其他命名空间中的同标签网关。
+EnvoyFilter 由网关侧单独管理。需要启用采集时，等 Observer 就绪后，使用仓库的 `scripts/render_gateway_filter.py`，将包内 `gateway-observer.json` 作为 `--config` 输入，并使用与 Observer 镜像对应的 Wasm 文件。目标命名空间、工作负载标签和资源名可从 `manifest.json` 取得。按[启用、验证与回退](#6-启用验证与回退)渲染并应用网关清单。停用时删除网关侧已部署的 EnvoyFilter，等待网关同步配置。
 
 包内 `README.md` 直接复制自仓库根目录。以下命令在分发包根目录执行。示例使用默认采集命名空间 `metering`，实际值见 `manifest.json` 的 `namespace`。
 
@@ -137,10 +135,6 @@ kubectl apply -f k8s/
 kubectl -n metering wait --for=condition=complete \
   job/llm-token-stats-doris-init --timeout=20m
 kubectl -n metering rollout status statefulset/llm-token-stats-observer --timeout=5m
-
-# 先应用汇总的关闭态 EnvoyFilter，确认 Wasm 下载摘要与过滤器顺序后启用。
-kubectl apply -f envoyfilter.yaml
-kubectl apply -f gateway/enabled/
 ```
 
 Kafka 的启用方式由打包参数 `--observer-output-mode kafka` 改为部署可选清单。先部署 broker、topic 和 Consumer，最后应用 Observer 的切换配置并重启。若已按环境修改 Observer 参数，将相同修改同步到可选 ConfigMap 后再应用。
@@ -188,9 +182,7 @@ git push origin v0.1.0
 
 待发布 tag 必须包含发布工作流和脚本。发布参数从上述 Repository variables 读取，未设置的可选参数使用表中默认值；域名、工作负载标签和命名空间都按现有打包契约校验。
 
-成功后，在仓库 Releases 对应版本的 Assets 下载 `llm-token-stats-<tag>-linux-amd64.tgz`、`SHA256SUMS`、`manifest.json` 和 `DOWNLOAD.md`。解压后，关闭态 EnvoyFilter 汇总文件位于 `package/envoyfilter.yaml`，启用态清单位于 `package/gateway/enabled/`。GitHub Release 单个附件必须小于 2 GiB；压缩包超过 1900 MiB 时，工作流上传 `.tgz.part000`、`.tgz.part001` 等分卷。下载全部附件到同一空目录，按该 Release 的说明校验、合并和解压，再执行包内 `package/README.md` 中的部署命令。[附件大小限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas)
-
-发布脚本会拒绝缺少 `envoyfilter.yaml` 的分发包；旧版产物需用当前版本重新打包。
+成功后，在仓库 Releases 对应版本的 Assets 下载 `llm-token-stats-<tag>-linux-amd64.tgz`、`SHA256SUMS`、`manifest.json` 和 `DOWNLOAD.md`。解压后，服务清单位于 `package/k8s/`。GitHub Release 单个附件必须小于 2 GiB；压缩包超过 1900 MiB 时，工作流上传 `.tgz.part000`、`.tgz.part001` 等分卷。下载全部附件到同一空目录，按该 Release 的说明校验、合并和解压，再执行包内 `package/README.md` 中的部署命令。[附件大小限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas)
 
 工作流先创建草稿并上传全部附件，上传成功才发布；含短横线的 tag（如 `v0.1.0-rc.1`）标记为预发布。已有 Release 时拒绝覆盖。上传失败可能留下草稿，删除该草稿后可以重跑；已发布版本的变更使用新 tag。构建失败时查看 Actions 日志，发布成功不代表生产部署验收完成。
 
@@ -489,7 +481,7 @@ kubectl apply -f "$DEPLOY_DIR/envoyfilter.disabled.yaml"
 
 `gateway_instance_id` 由 Wasm 在插件启动时读取 Envoy 的 `node.metadata.NAMESPACE` 和 `node.metadata.NAME`，组合为 `namespace/pod-name`；配置 JSON 不再接受此字段。Istio 1.13.5 默认提供这两项元数据，身份读取无需额外修改网关 Pod 模板；ECDS 下载转换开关仍须按部署要求设置。多个副本共享同一 EnvoyFilter，各自读取实例名称，扩容或重建后无需重新渲染。标识不包含 Pod UID，同名 Pod 重建后标识不变；跨集群分析需结合 `cluster_name`。身份缺失、非法或组合后超过现有协议的 128 字节上限时停止该插件采集，增加 `metering_gateway_identity_unavailable_total`，业务继续放行；不截断名称、不回退到固定值，也不读取客户端请求头。
 
-请先渲染 [EnvoyFilter 模板](deploy/gateway/envoyfilter.yaml) 再发布，不要直接 apply 仓库模板；分发包中的 YAML 已完成渲染。
+请先渲染 [EnvoyFilter 模板](deploy/gateway/envoyfilter.yaml) 再发布。离线包提供独立渲染所需的 `gateway-observer.json`。
 
 当前仅采集 `POST /v1/chat/completions`，不限制 VirtualService、HTTP 路由名或域名。入口使用以下规则，`route_name: "*"` 接受任意路由名及路由名不可读的情况，无需配置路由 metadata：
 
@@ -522,7 +514,7 @@ istioctl proxy-config all "$GATEWAY_POD" -n istio-system -o json \
 
 ### 6. 启用、验证与回退
 
-完成[验收清单](docs/gateway-collection-design-closure.md)中 G0 / G1 的环境、鉴权与协议验证后，显式启用该 Pod：
+完成[验收清单](docs/gateway-collection-design-closure.md)中 G0 / G1 的环境、鉴权与协议验证后，从源码仓库运行以下命令启用采集：
 
 ```sh
 python3 scripts/render_gateway_filter.py \
@@ -584,7 +576,7 @@ kubectl apply -f "$DEPLOY_DIR/envoyfilter.disabled.yaml"
 kubectl delete -f "$DEPLOY_DIR/envoyfilter.disabled.yaml"
 ```
 
-同一命名空间中匹配标签的网关副本共用一个 EnvoyFilter，实例身份由各自运行时读取。升级旧包时先删除旧包 `gateway/disabled/` 中按 UID 命名或固定名 `gateway-observer` 的过滤器，再安装新版，避免重复采集；这会有短暂采集中断。修改选择器会生成新资源，需先移除旧清单对应的过滤器；正式与灰度网关应使用互斥标签。旧 JSON 中的 `gateway_instance_id` 已移除，配置必须与新版 Wasm 配套发布。关闭配置直接透传。启用态通过 ECDS 与 Lua 默认配置隔离加载等待和配置拒绝，但不承诺 Envoy 进程崩溃、OOM 等宿主故障下仍可转发。
+同一命名空间中匹配标签的网关副本共用一个 EnvoyFilter，实例身份由各自运行时读取。升级时先按旧包清单删除按 UID 命名或固定名为 `gateway-observer` 的旧过滤器，再安装新版，避免重复采集；这会有短暂采集中断。修改选择器会生成新资源，需先移除旧清单对应的过滤器；正式与灰度网关应使用互斥标签。旧 JSON 中的 `gateway_instance_id` 已移除，配置必须与新版 Wasm 配套发布。关闭配置直接透传。启用态通过 ECDS 与 Lua 默认配置隔离加载等待和配置拒绝，但不承诺 Envoy 进程崩溃、OOM 等宿主故障下仍可转发。
 
 本地集成结果仅覆盖本地环境。扩大灰度前，需在真实环境验证共享传输、解析和故障恢复；生产验收还包括性能、数据质量和回退检查。资源与容量目标见[当前实现方案](docs/gateway-request-collection-implementation.md)，已有本地证据见[验证记录](docs/spec/plan/gateway-collection-verification.md)。
 
@@ -694,4 +686,4 @@ Observer、Consumer、usage-worker 通过环境变量 `LOG_LEVEL=debug|info|warn
 
 生产配置可参考 [Observer 直写样例](configs/observer.doris.production.example.json)。在 Observer 配置中设置 `observer.output_mode=doris` 并提供独立 Doris DSN，使用 [Observer StatefulSet](deploy/observer/observer.yaml) 时通过 `llm-token-stats-observer-doris` Secret 注入 DSN。新部署使用 `make package` 生成的默认 Doris 直写清单，Kafka 资源位于 `options/kafka/`。Compose 联调使用 `make local-up LOCAL_COLLECTION_ARGS='--observer-output-mode doris'`，已有联调栈可用 `OBSERVER_CONFIG_FILE` 指向同时保留旧目标配置的文件。查看 [攒批参数、存量升级与切换步骤](docs/collection-components.md#observer-直写-doris)。
 
-直写时，已落盘的事件在 SQLite 中等候。默认每批最多选取 5,000 条载入内存，积压可以超过 20,000 条。Doris 恢复后，Observer 会从原 PVC 逐批补写；攒批等待时间到期会触发尾批发送。每次 Stream Load 请求的服务端超时为 30 秒，HTTP 客户端超时为 60 秒，整个批次的一次处理共用 300 秒。确认失败会保留冻结批次并退避重试，后续批次在本副本的 PVC 上等待。详见[积压示例、超时与补写条件](docs/collection-components.md#observer-直写-doris)。
+直写时，已落盘的事件在 SQLite 中等候。默认最多等待 1 分钟，每批最多选取 10,000 条载入内存，积压可以超过 20,000 条。Doris 恢复后，Observer 会从原 PVC 逐批补写；攒批等待时间到期会触发尾批发送。每次 Stream Load 请求的服务端超时为 30 秒，HTTP 客户端超时为 60 秒，整个批次的一次处理共用 300 秒。确认失败会保留冻结批次并退避重试，后续批次在本副本的 PVC 上等待。详见[积压示例、超时与补写条件](docs/collection-components.md#observer-直写-doris)。

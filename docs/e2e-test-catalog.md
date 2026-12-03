@@ -44,7 +44,7 @@
 | `TestDSNCredentialsEndToEnd` | 使用合成 Doris 用户验证 DSN 同时用于 SQL 和 Stream Load。核对错密码导致未就绪、无位点提交且日志保护凭据，恢复后可写入并推进 offset。 | [tests/integration/doris_credentials_test.go](../tests/integration/doris_credentials_test.go#L99) |
 | `TestDirectSpoolCrashReplay` | 在 Doris 直写的通知前或回执后终止进程，重开同一 SQLite 队列并核对明细、有效用量、回执和通知的幂等恢复。子用例为 `before_notifications`、`after_receipt`。 | [tests/integration/direct_spool_test.go](../tests/integration/direct_spool_test.go#L67) |
 | `TestObserverOutputModeSwitch` | 双向切换 Kafka 和 Doris 直写模式，核对旧积压按原目的地补发，新事件走当前模式，并检查入库的来源字段。 | [tests/integration/direct_spool_test.go](../tests/integration/direct_spool_test.go#L153) |
-| `TestDirectSpoolThroughput` | 以约 480 条事件/秒注入直写事件，观察稳态、Doris 不可写时 SQLite 积压及恢复期间继续写入并追平，记录吞吐和磁盘使用。 | [tests/integration/direct_spool_test.go](../tests/integration/direct_spool_test.go#L211) |
+| `TestDirectSpoolThroughput` | 以约 960 条事件/秒注入直写事件，观察稳态、Doris 不可写时 SQLite 积压及恢复期间继续写入并追平，记录吞吐和磁盘使用。 | [tests/integration/direct_spool_test.go](../tests/integration/direct_spool_test.go#L211) |
 | `TestDirectSpoolSummary` | 核对直写事件、批次回执与汇总通知的关联，再由 Usage Worker 刷新并校验日/月物化视图的请求数和 token。 | [tests/integration/direct_spool_test.go](../tests/integration/direct_spool_test.go#L301) |
 
 ### Istio 部署与扩容专项（`deployment`）

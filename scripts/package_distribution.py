@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
 from image_tag import resolve_image_tag
@@ -155,6 +154,7 @@ def configurations(args):
     observer = json.loads((ROOT / 'configs/observer.production.example.json').read_text())
     observer['kafka'] = kafka
     observer['observer'].update(cluster_name=args.cluster_name, deployment_environment='dev')
+    observer['observer']['doris_batch'].update(max_batch_rows=10000, flush_interval_ms=300000)
     consumer = json.loads((ROOT / 'configs/consumer.production.example.json').read_text())
     consumer['kafka'] = copy.deepcopy(kafka)
     consumer['consumer']['group_id'] = args.group
@@ -286,6 +286,9 @@ def gateway_configuration(args):
     config['accepted_request_hosts'] = [normalize_request_host_pattern(host)
                                         for host in hosts]
     config['observer_cluster'] = 'outbound|9090||llm-token-stats-observer.' + args.namespace + '.svc.cluster.local'
+    config.update(extra_request_headers=['Content-Length'],
+                  logical_request_id_headers=['x-sfe-request-id'],
+                  user_id_header=['x-sfe-user-id'])
     validate_config(config)
     return config
 
@@ -350,8 +353,7 @@ def render_kafka_option(args, images, output):
     write_yaml(directory / '50-observer.yaml', [configs['llm-token-stats-observer']])
 
 
-def render_manifests(args, images, output, wasm_file=None):
-    gateway_config = gateway_configuration(args)
+def render_manifests(args, images, output):
     ns = args.namespace
     write_yaml(output / 'k8s/00-namespace.yaml', [{
         'apiVersion': 'v1', 'kind': 'Namespace',
@@ -372,29 +374,6 @@ def render_manifests(args, images, output, wasm_file=None):
     for name in MIGRATIONS:
         sql = (ROOT / 'migrations/doris/metering' / name).read_text(encoding='utf-8')
         (migrations / name).write_text(render_sql(sql, args.database), encoding='utf-8')
-    dns = f'llm-token-stats-observer.{ns}.svc.cluster.local'
-    config_path = output / 'gateway-observer.json'
-    config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
-    for mode in ('disabled', 'enabled'):
-        target = output / 'gateway' / mode / 'envoyfilter.yaml'
-        command = [sys.executable, str(ROOT / 'scripts/render_gateway_filter.py'),
-                   '--gateway-namespace', args.gateway_namespace, '--omit-proxy-match',
-                   '--envoyfilter-name', args.envoyfilter_name, '--config', str(config_path),
-                   '--wasm-file', str(wasm_file or ROOT / 'dist/gateway-observer-v1.wasm'),
-                   '--wasm-url', 'http://' + dns + ':9093/wasm/gateway-observer-v1.wasm',
-                   '--wasm-cluster', 'outbound|9093||' + dns, '--output', str(target)]
-        for key, value in selector(args.gateway_label).items():
-            command += ['--gateway-label', key + '=' + value]
-        if mode == 'enabled':
-            command.append('--enable')
-        run(command)
-        text = target.read_text()
-        if mode == 'disabled':
-            (output / 'envoyfilter.yaml').write_text(text, encoding='utf-8')
-    config_path.unlink()
-    (output / "scripts").mkdir(exist_ok=True)
-    for name in ("reload_gateway_filter.py", "gateway_workload.py"):
-        (output / "scripts" / name).write_bytes((ROOT / "scripts" / name).read_bytes())
 
 
 def prepare_images(args, images):
@@ -447,6 +426,7 @@ def package(args):
         output = Path(directory) / 'package'
         output.mkdir(mode=0o700)
         render_manifests(args, images, output)
+        (output / 'gateway-observer.json').write_text(json.dumps(gateway_config, indent=2) + '\n')
         # 配置、工作负载标签、Wasm 校验全部通过后，才构建镜像并导出。
         records = prepare_images(args, archived_images)
         (output / 'images').mkdir()

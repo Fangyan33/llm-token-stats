@@ -66,9 +66,9 @@
     "request_tokenizer_queue_bytes": 536870912,
     "output_mode": "kafka",
     "doris_batch": {
-      "max_batch_rows": 5000,
+      "max_batch_rows": 10000,
       "max_batch_bytes": 4194304,
-      "flush_interval_ms": 15000
+      "flush_interval_ms": 60000
     },
     "spool_dir": "/var/lib/llm-token-stats/observer",
     "spool_max_bytes": 17179869184,

@@ -93,8 +93,6 @@ class ReleasePackageTests(unittest.TestCase):
         package.mkdir()
         (package / 'images').mkdir()
         (package / 'images/images.tar').write_bytes(os.urandom(4096))
-        (package / 'envoyfilter.yaml').write_text(
-            'apiVersion: networking.istio.io/v1alpha3\nkind: EnvoyFilter\nmetadata:\n  name: synthetic-test\n')
         images = {'observer': 'llm-token-stats-observer:test', 'consumer': 'llm-token-stats-consumer:test'}
         manifest = {'platform': 'linux/amd64', 'images': {**images, **release.bundle.RUNTIME_IMAGES},
                     'archived_images': images, 'external_images': release.bundle.RUNTIME_IMAGES}
@@ -114,6 +112,7 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertEqual(len(parts), 1)
             with tarfile.open(parts[0], 'r:gz') as archive:
                 self.assertIn('package/images/images.tar', archive.getnames())
+                self.assertNotIn('package/envoyfilter.yaml', archive.getnames())
                 self.assertEqual(archive.extractfile('package/images/images.tar').read(),
                                  (package / 'images/images.tar').read_bytes())
             subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=output,
@@ -147,18 +146,6 @@ class ReleasePackageTests(unittest.TestCase):
             package = self.package(root)
             (package / 'images/images.tar').write_bytes(b'corrupted')
             with self.assertRaises(subprocess.CalledProcessError):
-                release.archive_package('v1.0.0', package, root / 'release')
-            self.assertFalse((root / 'release').exists())
-
-    def test_missing_envoyfilter_rejects_legacy_package_before_archiving(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            package = self.package(root)
-            (package / 'envoyfilter.yaml').unlink()
-            checksums = package / 'SHA256SUMS'
-            checksums.write_text(''.join(line for line in checksums.read_text().splitlines(keepends=True)
-                                         if not line.endswith('  envoyfilter.yaml\n')))
-            with self.assertRaisesRegex(ValueError, '缺少 envoyfilter.yaml'):
                 release.archive_package('v1.0.0', package, root / 'release')
             self.assertFalse((root / 'release').exists())
 

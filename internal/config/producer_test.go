@@ -46,7 +46,7 @@ func TestObserverDirectConfigAndLegacySpool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Observer.OutputMode != "doris" || cfg.Observer.DorisBatch.Rows != 5000 || cfg.Kafka.SpoolMaxBytes != 16<<30 || len(cfg.Kafka.Brokers) != 0 {
+	if cfg.Observer.OutputMode != "doris" || cfg.Observer.DorisBatch.Rows != 10000 || cfg.Observer.DorisBatch.FlushMS != 60000 || cfg.Kafka.SpoolMaxBytes != 16<<30 || len(cfg.Kafka.Brokers) != 0 {
 		t.Fatalf("unexpected defaults: %+v", cfg.Observer.DorisBatch)
 	}
 	if _, err := ReadConsumer(path); err == nil {

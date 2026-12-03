@@ -211,15 +211,15 @@ func TestObserverOutputModeSwitch(t *testing.T) {
 func TestDirectSpoolThroughput(t *testing.T) {
 	t.Setenv("DORIS_DSN", dsn)
 	cfg := directConfig(t.TempDir(), "doris")
-	cfg.Observer.DorisBatch = config.BatchLimits{Rows: 1000, Bytes: 4 << 20, FlushMS: 1000}
+	cfg.Observer.DorisBatch = config.BatchLimits{Rows: 10000, Bytes: 4 << 20, FlushMS: 60000}
 	store, err := doris.New(cfg.Doris)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.DB.Close()
-	// Emit reported usage events at roughly the expected average aggregate event
+	// Emit reported usage events at roughly twice the expected average aggregate event
 	// rate of two events per call at 20 million calls per day.
-	const rate, n = 480, 2400
+	const rate, n = 960, 12000
 	next := 0
 	template := spoolEvent(t, uuid(t))
 	makeRecord := func() *events.Event {
@@ -246,7 +246,7 @@ func TestDirectSpoolThroughput(t *testing.T) {
 	waitCount := func(expected int) {
 		t.Helper()
 		var count int
-		deadline := time.Now().Add(2 * time.Minute)
+		deadline := time.Now().Add(10 * time.Minute)
 		for time.Now().Before(deadline) {
 			var source string
 			if local.QueryRow("SELECT source_id FROM spool_source").Scan(&source) == nil {

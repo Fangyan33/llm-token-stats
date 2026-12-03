@@ -32,7 +32,7 @@ CI 中的 TinyGo 容器使用 Runner 的 UID/GID，并将容器内的 HOME 设�
 
 镜像版本使用 `python3 scripts/image_tag.py` 解析：当前 HEAD 有 Git tag 时取该 tag，无 tag 时取至少 12 位 commit 短 hash；多个 tag 按 Git 版本排序取最高项，历史 tag 不沿用，不兼容 Docker tag 的名称会报错。README 的服务镜像构建与 `make k8s-test` 使用同一规则；Kubernetes 测试的 topic / 消费组仍通过随机 run-id 隔离。
 
-`make package` 另构建 Observer / Consumer / usage-worker 镜像，并默认将这三个镜像保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包始终提供单节点 Kafka / Doris 的持久化部署、topic / 数据库初始化 Job、采集服务、全部 ConfigMap / Secret，以及针对网关工作负载渲染的关闭态 / 启用态 EnvoyFilter；全部为可直接 `kubectl apply` 的 YAML。包根目录的 `envoyfilter.yaml` 提供工作负载的关闭态配置，`gateway/disabled/` 与 `gateway/enabled/` 保留两种状态；Observer 就绪后再单独应用 EnvoyFilter。`manifest.json` 分别记录全部镜像引用、归档镜像和需外部准备的镜像。省略 `--accepted-request-host` 时，打包写入 `["*"]`，匹配全部合法 DNS Host；显式提供时完整覆盖默认值，可重复传入目标域名、后缀通配或 `*`，并写入启用态 EnvoyFilter 和 `manifest.json`。显式空名单或非法名单在镜像构建前失败。打包不访问集群，也不绑定 Pod；可通过 `PACKAGE_ARGS` 的 `--gateway-namespace`、`--gateway-label KEY=VALUE` 选择目标工作负载。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](../README.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
+`make package` 另构建 Observer / Consumer / usage-worker 镜像，并默认将这三个镜像保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包默认提供单节点 Doris、数据库初始化 Job、采集服务及其 ConfigMap / Secret，Kafka 相关清单位于 `options/kafka/`。网关侧单独管理 EnvoyFilter，可使用包内的 `gateway-observer.json` 独立渲染。`manifest.json` 记录镜像引用、归档镜像、需外部准备的镜像和网关工作负载选择器。省略 `--accepted-request-host` 时，网关配置默认匹配全部合法 DNS Host。显式传参会覆盖默认名单。打包不访问集群，也不绑定 Pod。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](../README.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
 
 本地栈的已发布端口统一绑定 `0.0.0.0`，可使用服务器 IP 从远端访问：
 
@@ -197,7 +197,7 @@ sha256sum dist/gateway-observer-v1.wasm dist/gateway-observer.download.wasm
 
 ECDS 内部名称按配置摘要隔离；Kubernetes EnvoyFilter 名称仍固定。重推时原子更新 EXTENSION_CONFIG 和 HTTP_FILTER 的订阅名称，保留 Wasm 参数与 VM 初始化配置，避免反复复用旧监听器上下文。固定旧版 Envoy 存在 [ECDS 上下文生命周期问题](https://github.com/envoyproxy/envoy/issues/14930#issuecomment-1240343729)，本地曾复现，不能仅凭 fail_open 或缓存开关认定更新安全；本次回归要求无意外重启。
 
-首次缓存缺失会 NACK 并后台下载。旧版控制面不因 NACK 自动重推；首次安装、下载恢复、网关重启或扩容后运行 `python3 scripts/reload_gateway_filter.py --context CONTEXT --gateway-namespace NAMESPACE --envoyfilter-name NAME`。命令默认等待 120 秒，每 15 秒重试，不重启 Pod，随分发包携带。使用目标 ECDS 加载计数及配置/身份错误增量确认加载；实际激活仍需用 SSE 响应采集与 Kafka/Doris 事件验证，普通 `config_dump` 中的订阅或业务 200 都不足以证明采集已工作。
+首次缓存缺失会 NACK 并后台下载。旧版控制面不因 NACK 自动重推；首次安装、下载恢复、网关重启或扩容后在源码仓库中运行 `python3 scripts/reload_gateway_filter.py --context CONTEXT --gateway-namespace NAMESPACE --envoyfilter-name NAME`。命令默认等待 120 秒，每 15 秒重试，无需重启 Pod。使用目标 ECDS 加载计数及配置/身份错误增量确认加载；实际激活仍需用 SSE 响应采集与 Kafka/Doris 事件验证，普通 `config_dump` 中的订阅或业务 200 都不足以证明采集已工作。
 
 清单使用块式 YAML，插件参数通过 `Struct` YAML 映射传入；旧版 Envoy 将 Struct 作为 Protobuf 二进制传递，新 Wasm 已支持该格式；既有独立 JSON 输入继续支持。新 Wasm 支持有界 Protobuf Struct 和严格 JSON，并复用字段、Host、身份与预算校验；解析失败只禁用采集，保持业务透传。Struct 解码无反射并有深度/节点界限，拒绝重复键、非法 UTF-8、非整数/非有限数，维持 64 KiB 上限及 `schema_version=1`。VM 内不使用依赖 panic/recover 的 YAML 解析器。TinyGo 构建固定 `-buildmode=wasi-legacy`，避免命令式 WASI 入口调用 `proc_exit`；ABI 检查同时拒绝套接字、文件系统和进程退出导入。
 
@@ -334,7 +334,7 @@ Wasm 构建现在同时执行 SDK 的真实 TinyGo/Wasm 缓冲所有权回归，
 
 ### Observer 直写 Doris
 
-手写配置省略 `observer.output_mode` 时，程序取值为 `kafka`。`make package` 生成的默认清单显式设置为 `doris`。设置为 `doris` 后，新事件在同一 SQLite 事务队列提交，再由后台通过 Stream Load 写入 Doris。每副本按 `observer.doris_batch` 独立攒批。三个参数分别是 `max_batch_rows`（默认 5000）、`max_batch_bytes`（默认 4 MiB，按编码后的 key 与 value 计）和 `flush_interval_ms`（默认 15000，从最老事件刷盘开始计时）。先触发的阈值决定何时写出，每个副本同时处理一个 Doris 批次。连接地址、库名和凭据通过当前 Observer 配置文件的 `doris` 配置指定，配置样例见 [Observer 直写配置](../configs/observer.doris.production.example.json)。
+手写配置省略 `observer.output_mode` 时，程序取值为 `kafka`。`make package` 生成的默认清单显式设置为 `doris`。设置为 `doris` 后，新事件在同一 SQLite 事务队列提交，再由后台通过 Stream Load 写入 Doris。每副本按 `observer.doris_batch` 独立攒批。三个参数分别是 `max_batch_rows`（默认 10000）、`max_batch_bytes`（默认 4 MiB，按编码后的 key 与 value 计）和 `flush_interval_ms`（默认 60000，从最老事件刷盘开始计时）。先触发的阈值决定何时写出，每个副本同时处理一个 Doris 批次。连接地址、库名和凭据通过当前 Observer 配置文件的 `doris` 配置指定，配置样例见 [Observer 直写配置](../configs/observer.doris.production.example.json)。
 
 `observer.spool_dir`、`spool_max_bytes`、`queue_max_records`、`queue_max_bytes` 分别控制落盘目录、待发数据容量和落盘前的内存队列条数及字节。旧 Kafka 下的 spool 与 Producer 限额字段仍可读。新旧字段并存时值须一致。两个投递目标共享此容量。直写会为冻结批次和 SQLite WAL 预留额外文件系统空间。满盘后保留已提交的积压，新增事件丢弃并计数，业务请求仍继续转发。
 

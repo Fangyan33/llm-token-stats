@@ -111,6 +111,9 @@ def archive_package(tag, package_dir, output, max_bytes=ASSET_BYTES):
     if manifest.get('external_images'):
         image_note += ('\nKafka、Doris、Istio proxyv2 镜像不随包提供；Kafka / Doris 的部署清单仍保留。'
                        '\n部署前需保证节点能够拉取依赖镜像，或已预先导入；继续复用已有 Istio 网关。')
+    gateway_note = ('Observer 就绪后应用 package/envoyfilter.yaml 启用采集，部署步骤见 package/README.md。'
+                    if (package_dir / 'envoyfilter.yaml').is_file() else
+                    '可使用 package/gateway-observer.json 独立渲染 EnvoyFilter，步骤见 package/README.md。')
     restore = ''
     if len(parts) > 1:
         restore = f'cat {archive.name}.part* > {archive.name}\n'
@@ -120,7 +123,7 @@ def archive_package(tag, package_dir, output, max_bytes=ASSET_BYTES):
 包含已渲染的 Kubernetes 清单。{image_note}
 Wasm 已嵌入 Observer 镜像。目标网关命名空间、工作负载选择器和业务域名见 manifest.json。
 Host 参数省略时默认匹配全部合法 DNS Host；可通过显式名单限制域名。
-EnvoyFilter 由网关侧单独管理。package/gateway-observer.json 可作为独立渲染的采集配置输入，步骤见 package/README.md。
+{gateway_note}
 单节点基础设施采用开发配置；生产部署仍需完成 G0–G5 验收。
 
 先校验附件，再解压；分卷时以下命令会先合并为完整 tgz：

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from image_tag import resolve_image_tag
@@ -22,6 +23,7 @@ from zoneinfo import ZoneInfo
 BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 ROOT = Path(__file__).resolve().parents[1]
+WASM_FILE = ROOT / 'dist/gateway-observer-v1.wasm'
 RUNTIME_IMAGES = {'kafka': 'apache/kafka:3.9.2', 'doris': 'apache/doris:all-in-one-4.1.3',
                   'gateway': 'istio/proxyv2:1.14.6'}
 
@@ -376,6 +378,21 @@ def render_manifests(args, images, output):
         (migrations / name).write_text(render_sql(sql, args.database), encoding='utf-8')
 
 
+def render_gateway_filter(args, labels, config_path):
+    observer_dns = f'llm-token-stats-observer.{args.namespace}.svc.cluster.local'
+    command = [sys.executable, str(ROOT / 'scripts/render_gateway_filter.py'),
+               '--enable', '--omit-proxy-match', '--config', str(config_path),
+               '--output', str(config_path.with_name('envoyfilter.yaml')),
+               '--gateway-namespace', args.gateway_namespace,
+               '--envoyfilter-name', args.envoyfilter_name,
+               '--wasm-file', str(WASM_FILE),
+               '--wasm-url', f'http://{observer_dns}:9093/wasm/gateway-observer-v1.wasm',
+               '--wasm-cluster', f'outbound|9093||{observer_dns}']
+    for key, value in labels.items():
+        command.extend(['--gateway-label', f'{key}={value}'])
+    run(command, capture=False)
+
+
 def prepare_images(args, images):
     for name in ('observer', 'consumer', 'usage-worker'):
         if name not in images:
@@ -412,7 +429,7 @@ def package(args):
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise ValueError('输出目录已存在且非空，请通过 PACKAGE_DIR 指定新目录：' + str(target))
     gateway_config = gateway_configuration(args)
-    wasm_sha = checksum(ROOT / 'dist/gateway-observer-v1.wasm')
+    wasm_sha = checksum(WASM_FILE)
     labels = selector(args.gateway_label)
     tag = resolve_image_tag()
     images = {'observer': 'llm-token-stats-observer:' + tag, 'consumer': 'llm-token-stats-consumer:' + tag,
@@ -426,7 +443,9 @@ def package(args):
         output = Path(directory) / 'package'
         output.mkdir(mode=0o700)
         render_manifests(args, images, output)
-        (output / 'gateway-observer.json').write_text(json.dumps(gateway_config, indent=2) + '\n')
+        config_path = output / 'gateway-observer.json'
+        config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
+        render_gateway_filter(args, labels, config_path)
         # 配置、工作负载标签、Wasm 校验全部通过后，才构建镜像并导出。
         records = prepare_images(args, archived_images)
         (output / 'images').mkdir()

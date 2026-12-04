@@ -32,7 +32,7 @@ CI 中的 TinyGo 容器使用 Runner 的 UID/GID，并将容器内的 HOME 设�
 
 镜像版本使用 `python3 scripts/image_tag.py` 解析：当前 HEAD 有 Git tag 时取该 tag，无 tag 时取至少 12 位 commit 短 hash；多个 tag 按 Git 版本排序取最高项，历史 tag 不沿用，不兼容 Docker tag 的名称会报错。README 的服务镜像构建与 `make k8s-test` 使用同一规则；Kubernetes 测试的 topic / 消费组仍通过随机 run-id 隔离。
 
-`make package` 另构建 Observer / Consumer / usage-worker 镜像，并默认将这三个镜像保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包默认提供单节点 Doris、数据库初始化 Job、采集服务及其 ConfigMap / Secret，Kafka 相关清单位于 `options/kafka/`。网关侧单独管理 EnvoyFilter，可使用包内的 `gateway-observer.json` 独立渲染。`manifest.json` 记录镜像引用、归档镜像、需外部准备的镜像和网关工作负载选择器。省略 `--accepted-request-host` 时，网关配置默认匹配全部合法 DNS Host。显式传参会覆盖默认名单。打包不访问集群，也不绑定 Pod。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](../README.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
+`make package` 另构建 Observer / Consumer / usage-worker 镜像，并默认将这三个镜像保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包默认提供单节点 Doris、数据库初始化 Job、采集服务及其 ConfigMap / Secret，Kafka 相关清单位于 `options/kafka/`。包根目录生成一份启用采集的 `envoyfilter.yaml`，并保留 `gateway-observer.json` 供重新渲染。目标网关与 Observer 就绪后应用该清单，停用采集时删除对应的 EnvoyFilter。`manifest.json` 记录镜像引用、归档镜像、需外部准备的镜像和网关工作负载选择器。省略 `--accepted-request-host` 时，网关配置默认匹配全部合法 DNS Host。显式传参会覆盖默认名单。打包不访问集群，也不绑定 Pod。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](../README.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
 
 本地栈的已发布端口统一绑定 `0.0.0.0`，可使用服务器 IP 从远端访问：
 

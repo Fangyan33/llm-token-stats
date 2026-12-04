@@ -8,7 +8,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from yaml_support import decode_yaml
+from yaml_support import decode_yaml, plugin_config
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -205,14 +205,18 @@ class DistributionTests(unittest.TestCase):
         args = bundle.parser().parse_args(['--accepted-request-host', 'API.Corp.internal.'])
         self.assertEqual(bundle.gateway_configuration(args)['accepted_request_hosts'], ['api.corp.internal'])
 
-    def test_package_and_tgz_include_gateway_config_without_envoyfilter(self):
+    def test_package_and_tgz_include_single_enabled_envoyfilter(self):
         import release_package as release
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             wasm_file = root / 'test.wasm'
             wasm_file.write_bytes(b'\x00asm\x01\x00\x00\x00synthetic')
             args = bundle.parser().parse_args([
-                '--output', str(root / 'package'), '--database', 'offline_data'])
+                '--output', str(root / 'package'), '--database', 'offline_data',
+                '--namespace', 'offline-metering', '--gateway-namespace', 'offline-gateway',
+                '--gateway-label', 'app=canary', '--gateway-label', 'istio=ingressgateway',
+                '--envoyfilter-name', 'llm-token-stats-envoyfilter-wasm-canary',
+                '--accepted-request-host', 'API.Corp.internal.'])
             original_run = bundle.run
 
             def run(command, **kwargs):
@@ -222,7 +226,7 @@ class DistributionTests(unittest.TestCase):
                 self.assertNotEqual(command[0], 'kubectl')
                 return original_run(command, **kwargs)
 
-            with patch.object(bundle, 'checksum', return_value=bundle.file_sha256(wasm_file)), \
+            with patch.object(bundle, 'WASM_FILE', wasm_file), \
                     patch.object(bundle, 'resolve_image_tag', return_value='version'), \
                     patch.object(bundle, 'prepare_images', return_value={}), \
                     patch.object(bundle, 'run', side_effect=run):
@@ -263,21 +267,42 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(switched['kafka'], json.loads(
                 optional['ConfigMap', 'llm-token-stats-consumer']['data']['consumer.json'])['kafka'])
             self.assertIn('  options/kafka/50-observer.yaml\n', (args.output / 'SHA256SUMS').read_text())
-            self.assertEqual(manifest['gateway_filter_name'], 'llm-token-stats-envoyfilter-wasm')
+            self.assertEqual(manifest['gateway_filter_name'], 'llm-token-stats-envoyfilter-wasm-canary')
             self.assertEqual(manifest['archived_images'], {
                 c: 'llm-token-stats-' + c + ':version' for c in ('observer', 'consumer', 'usage-worker')})
-            self.assertEqual(manifest['accepted_request_hosts'], ['*'])
+            self.assertEqual(manifest['accepted_request_hosts'], ['api.corp.internal'])
             self.assertNotIn('gateway_pods', manifest)
-            self.assertEqual(manifest['gateway_selector'], {'istio': 'ingressgateway'})
-            self.assertFalse(list(args.output.rglob('envoyfilter.yaml')))
+            self.assertEqual(manifest['gateway_selector'], {'app': 'canary', 'istio': 'ingressgateway'})
+            filter_path = args.output / 'envoyfilter.yaml'
+            self.assertEqual(list(args.output.rglob('envoyfilter*.yaml')), [filter_path])
             self.assertFalse((args.output / 'scripts').exists())
-            self.assertNotIn('envoyfilter.yaml', (args.output / 'SHA256SUMS').read_text())
+            self.assertIn(bundle.file_sha256(filter_path) + '  envoyfilter.yaml\n',
+                          (args.output / 'SHA256SUMS').read_text())
             gateway_config = (args.output / 'gateway-observer.json').read_text()
             config = json.loads(gateway_config)
-            self.assertEqual(config['accepted_request_hosts'], ['*'])
+            self.assertEqual(config['accepted_request_hosts'], ['api.corp.internal'])
             self.assertEqual(config['extra_request_headers'], ['Content-Length'])
             self.assertEqual(config['logical_request_id_headers'], ['x-sfe-request-id'])
             self.assertEqual(config['user_id_header'], ['x-sfe-user-id'])
+            dns = 'llm-token-stats-observer.offline-metering.svc.cluster.local'
+            self.assertEqual(config['observer_cluster'], f'outbound|9090||{dns}')
+            resource = decode_yaml(filter_path.read_text())
+            self.assertEqual(resource['kind'], 'EnvoyFilter')
+            self.assertEqual(resource['metadata'], {'name': manifest['gateway_filter_name'],
+                                                    'namespace': 'offline-gateway'})
+            self.assertEqual(resource['spec']['workloadSelector']['labels'], manifest['gateway_selector'])
+            self.assertEqual(plugin_config(resource), dict(config, enabled=True))
+            extension, http = resource['spec']['configPatches']
+            self.assertNotIn('proxy', extension['match'])
+            self.assertNotIn('proxy', http['match'])
+            wasm = extension['patch']['value']['typed_config']['config']
+            self.assertTrue(wasm['fail_open'])
+            self.assertTrue(wasm['vm_config']['nack_on_code_cache_miss'])
+            remote = wasm['vm_config']['code']['remote']
+            self.assertEqual(remote['sha256'], manifest['wasm_sha256'])
+            self.assertEqual(remote['http_uri']['uri'], f'http://{dns}:9093/wasm/gateway-observer-v1.wasm')
+            self.assertEqual(remote['http_uri']['cluster'], f'outbound|9093||{dns}')
+            self.assertTrue(http['patch']['value']['config_discovery']['apply_default_config_without_warming'])
             migrations = args.output / 'migrations'
             self.assertEqual(sorted(path.name for path in migrations.glob('*.sql')), list(bundle.MIGRATIONS))
             expected_sql = {}
@@ -288,13 +313,14 @@ class DistributionTests(unittest.TestCase):
                 self.assertIn(bundle.file_sha256(migrations / name) + '  migrations/' + name,
                               (args.output / 'SHA256SUMS').read_text())
             parts = release.archive_package('v1.0.0', args.output, root / 'release')
+            self.assertIn('应用 package/envoyfilter.yaml', (root / 'release/DOWNLOAD.md').read_text())
             with tarfile.open(parts[0], 'r:gz') as archive:
                 self.assertEqual(archive.extractfile('package/README.md').read(), (ROOT / 'README.md').read_bytes())
                 self.assertEqual(archive.extractfile('package/gateway-observer.json').read().decode(), gateway_config)
                 for name, sql in expected_sql.items():
                     self.assertEqual(archive.extractfile('package/migrations/' + name).read().decode('utf-8'), sql)
                 self.assertIn('package/options/kafka/50-observer.yaml', archive.getnames())
-                self.assertFalse(any(name.endswith('/envoyfilter.yaml') for name in archive.getnames()))
+                self.assertEqual(archive.extractfile('package/envoyfilter.yaml').read(), filter_path.read_bytes())
                 self.assertFalse(any(name == 'package/scripts' or name.startswith('package/scripts/')
                                      for name in archive.getnames()))
 
@@ -308,6 +334,7 @@ class DistributionTests(unittest.TestCase):
             with patch.object(bundle, 'checksum', return_value='wasm-sha'), \
                     patch.object(bundle, 'resolve_image_tag', return_value='version'), \
                     patch.object(bundle, 'render_manifests'), \
+                    patch.object(bundle, 'render_gateway_filter'), \
                     patch.object(bundle, 'prepare_images', return_value={}), \
                     patch.object(bundle, 'run', side_effect=subprocess.CalledProcessError(1, ['docker', 'save'])):
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -327,6 +354,7 @@ class DistributionTests(unittest.TestCase):
                 with patch.object(bundle, 'checksum', return_value='wasm-sha'), \
                         patch.object(bundle, 'resolve_image_tag', return_value='version'), \
                         patch.object(bundle, 'render_manifests') as render, \
+                        patch.object(bundle, 'render_gateway_filter'), \
                         patch.object(bundle, 'prepare_images', return_value={}) as prepare, \
                         patch.object(bundle, 'run', side_effect=docker_save) as run:
                     bundle.package(args)

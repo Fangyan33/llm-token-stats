@@ -9,7 +9,7 @@ import (
 	pb "github.com/Fangyan33/llm-token-stats/gen/observation/v1"
 	"github.com/Fangyan33/llm-token-stats/internal/events"
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
-	"github.com/Fangyan33/llm-token-stats/internal/producer"
+	"github.com/Fangyan33/llm-token-stats/internal/requestbody"
 	"github.com/Fangyan33/llm-token-stats/internal/requesttokens"
 )
 
@@ -18,11 +18,12 @@ import (
 // Either side may arrive first, including after the response event was emitted.
 type requestEvent struct {
 	mu             sync.Mutex
-	sink           producer.Sink
+	server         *Server
 	captureEnabled bool
 	snapshot       *events.Event
 	result         requesttokens.Result
 	ready, emitted bool
+	bodyReserved   int64
 }
 
 func (r *requestEvent) takeLocked() *events.Event {
@@ -42,6 +43,16 @@ func (r *requestEvent) takeLocked() *events.Event {
 		}
 	}
 	e.EventCreatedAtMs = time.Now().UnixMilli()
+	if r.captureEnabled && len(r.result.RequestBody) != 0 {
+		if base, err := events.Canonical(e); err == nil {
+			e.RequestBody = requestbody.Fit(r.result.RequestBody, events.MaxBytes-len(base))
+		}
+	}
+	r.result = requesttokens.Result{}
+	if r.bodyReserved != 0 {
+		r.server.releaseRequest(r.bodyReserved)
+		r.bodyReserved = 0
+	}
 	return e
 }
 
@@ -52,7 +63,7 @@ func (r *requestEvent) freeze(e *events.Event) {
 	ready := r.takeLocked()
 	r.mu.Unlock()
 	if ready != nil {
-		r.sink.Emit(ready)
+		r.server.Sink.Emit(ready)
 	}
 }
 
@@ -62,11 +73,24 @@ func (r *requestEvent) complete(result requesttokens.Result) {
 		r.mu.Unlock()
 		return
 	}
+	if r.captureEnabled && len(result.RequestBody) != 0 {
+		// Keep selected values within the parser budget while waiting for identity.
+		n := int64(256)
+		for _, field := range result.RequestBody {
+			n += int64(len(field.Value) + len(field.Alias) + 64)
+		}
+		if r.server.reserveRequest(n) {
+			r.bodyReserved = n
+		} else {
+			result.RequestBody = nil
+			r.server.Health.Count("request_body_field_resource_limit")
+		}
+	}
 	r.result, r.ready = result, true
 	ready := r.takeLocked()
 	r.mu.Unlock()
 	if ready != nil {
-		r.sink.Emit(ready)
+		r.server.Sink.Emit(ready)
 	}
 }
 
@@ -123,18 +147,26 @@ func (o *observation) startRequest(st *pb.Start) {
 		return
 	}
 	c := o.s.Cfg
-	if c.RequestTokenDefaults() != nil {
-		o.unknownRequestTokens("resource_limit")
-		return
-	}
 	o.s.tokenOnce.Do(func() {
-		o.s.tokenPool = requesttokens.NewPool(c.RequestTokenizerWorkers, c.RequestTokenizerQueueRequests, c.RequestTokenizerQueueBytes, o.s.reserveRequest, o.s.releaseRequest, o.s.reportToken)
+		if c.RequestTokenDefaults() != nil {
+			return
+		}
+		selection, err := c.CompileRequestBody()
+		if err != nil {
+			return
+		}
+		o.s.requestBodyMaxBytes = c.RequestBodyMaxBytes
+		o.s.tokenPool = requesttokens.NewPool(c.RequestTokenizerWorkers, c.RequestTokenizerQueueRequests, c.RequestTokenizerQueueBytes, o.s.reserveRequest, o.s.releaseRequest, o.s.reportToken, selection)
 		o.s.Health.GaugeFunc("observer_request_reserved_bytes", o.s.requestBytes.Load)
 		o.s.Health.Gauge("observer_tokenizer_workers", int64(c.RequestTokenizerWorkers))
 		o.s.Health.GaugeFunc("observer_tokenizer_queue_requests", func() int64 { n, _ := o.s.tokenPool.Stats(); return int64(n) })
 		o.s.Health.GaugeFunc("observer_tokenizer_queue_bytes", func() int64 { _, n := o.s.tokenPool.Stats(); return n })
 	})
-	o.request = &requestCapture{maxBytes: c.RequestBodyMaxBytes}
+	if o.s.tokenPool == nil {
+		o.unknownRequestTokens("resource_limit")
+		return
+	}
+	o.request = &requestCapture{maxBytes: o.s.requestBodyMaxBytes}
 	enc := strings.TrimSpace(strings.ToLower(st.RequestContentEncoding))
 	if enc != "" && enc != "identity" {
 		o.stopRequest("unsupported_encoding")

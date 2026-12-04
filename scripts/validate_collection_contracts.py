@@ -74,7 +74,7 @@ def validate_schema(value, schema, document=None, location="$"):
     supported = {
         "$schema", "$defs", "$ref", "title", "description", "default", "type",
         "const", "enum", "allOf", "anyOf", "if", "then", "else", "properties",
-        "required", "additionalProperties", "maxProperties", "propertyNames", "items", "minItems", "maxItems",
+        "required", "additionalProperties", "minProperties", "maxProperties", "propertyNames", "items", "minItems", "maxItems",
         "uniqueItems", "minLength", "maxLength", "pattern", "minimum", "maximum",
     }
     require(set(schema) <= supported, "unsupported_schema_keyword")
@@ -117,6 +117,7 @@ def validate_schema(value, schema, document=None, location="$"):
         validate_schema(value, schema.get(branch, {}), document, location)
     if type(value) is dict:
         props = schema.get("properties", {})
+        require(len(value) >= schema.get("minProperties", 0), location + ":minProperties")
         require(len(value) <= schema.get("maxProperties", sys.maxsize), location + ":maxProperties")
         for key in value:
             validate_schema(key, schema.get("propertyNames", {}), document, location + ":key")
@@ -171,8 +172,10 @@ def go_json(value):
 
 def canonical_event(event):
     schema = load(ROOT / "api/events/v1/metering-event.schema.json")
-    ordered = {name: event[name] for name in schema["properties"]}
+    ordered = {name: event[name] for name in schema["properties"] if name in event}
     ordered["request_headers"] = dict(sorted(event["request_headers"].items()))
+    if "request_body" in ordered:
+        ordered["request_body"] = dict(sorted(event["request_body"].items()))
     if event["usage"] is not None:
         ordered["usage"] = {name: {part: event["usage"][name][part] for part in ("value", "source")} for name in TOKEN_NAMES}
     return go_json(ordered)
@@ -207,7 +210,7 @@ def validate_event(event, kafka_key=None, now_ms=None, input_size=None):
     require(input_size is None or input_size <= MAX_EVENT_BYTES, "event_input_bytes")
     require(len(canonical_event(event)) <= MAX_EVENT_BYTES, "event_canonical_bytes")
     for name, field in schema["properties"].items():
-        if isinstance(event[name], str) and "maxLength" in field:
+        if isinstance(event.get(name), str) and "maxLength" in field:
             require(utf8_size(event[name]) <= field["maxLength"], name + ":utf8_bytes")
     request_id = event["observation_id"]
     suffix = ":start" if event["event_type"] == "request_started" else ":usage"

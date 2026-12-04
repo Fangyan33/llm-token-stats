@@ -10,7 +10,7 @@ func TestPoolBoundsAndRunningOwnership(t *testing.T) {
 	var reserved atomic.Int64
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	results := make(chan Result, 8)
-	p := NewPool(1, 1, 8, func(n int64) bool { reserved.Add(n); return true }, func(n int64) { reserved.Add(-n) }, func(r Result) { results <- r })
+	p := NewPool(1, 1, 8, func(n int64) bool { reserved.Add(n); return true }, func(n int64) { reserved.Add(-n) }, func(r Result) { results <- r }, nil)
 	p.count = func([]byte) (int64, *string, error) {
 		select {
 		case entered <- struct{}{}:
@@ -55,7 +55,7 @@ func TestPoolBoundsAndRunningOwnership(t *testing.T) {
 }
 func TestPoolByteBound(t *testing.T) {
 	// No workers is useful to test the independent byte limit deterministically.
-	p := NewPool(0, 4, 8, func(int64) bool { return true }, func(int64) {}, func(Result) {})
+	p := NewPool(0, 4, 8, func(int64) bool { return true }, func(int64) {}, func(Result) {}, nil)
 	if !p.Submit(Job{Reserved: 8}) || p.Submit(Job{Reserved: 1}) {
 		t.Fatal("byte bound ignored")
 	}

@@ -75,3 +75,5 @@ kubectl exec doris-0 -- mysql -uroot -h127.0.0.1 -P9030 \
 已有库更新有效用量明细视图时，使用上述渲染工具生成并执行 [005_usage_effective.sql](../../migrations/doris/upgrades/005_usage_effective.sql)。此脚本原地更新视图，可重复执行。按 request_date 限定查询日期可裁剪响应事件分区，冲突排除依据 request_conflict_ids 中已有的标记。
 
 已有北京时间库切换日/月汇总时，暂停 usage-worker，等待现有刷新结束并完成未决任务恢复。先执行 005，再渲染并执行 [006_usage_summaries.sql](../../migrations/doris/upgrades/006_usage_summaries.sql)。006 清空覆盖状态并重建两个物化视图，保留原始事件、刷新审计和通知。切换使用新字段的查询方并启动新版 Worker，按在线原始分区重算历史；重算期间可通过刷新状态判断日期覆盖。日、月分别查询 `request_date`、`request_month`，记录数使用 `usage_record_count`。
+
+已有库启用请求正文字段采集前，渲染并执行 [007_request_body_column.sql](../../migrations/doris/upgrades/007_request_body_column.sql)，使用 `SHOW ALTER TABLE COLUMN FROM <database>` 及 `DESC <database>.events_raw` 确认列变更完成，再执行 [008_request_body_event_details.sql](../../migrations/doris/upgrades/008_request_body_event_details.sql)。新库使用初始化 SQL 中的最终定义。

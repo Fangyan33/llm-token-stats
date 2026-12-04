@@ -14,6 +14,19 @@ class DorisSQLTests(unittest.TestCase):
         definition = init.split('CREATE VIEW IF NOT EXISTS metering.usage_effective', 1)[1]
         self.assertEqual(upgrade, 'ALTER VIEW metering.usage_effective' + definition)
 
+    def test_request_body_upgrade_matches_fresh_install(self):
+        root = Path(__file__).resolve().parents[1] / 'migrations/doris'
+        init = (root / 'metering/001_init.sql').read_text()
+        column = next(line.strip().rstrip(',') for line in init.splitlines()
+                      if line.startswith('    request_body MAP'))
+        upgrade = (root / 'upgrades/007_request_body_column.sql').read_text()
+        self.assertIn('ADD COLUMN ' + column + ' AFTER request_model;', upgrade)
+        definition = init.split('CREATE VIEW IF NOT EXISTS metering.event_details', 1)[1].split(
+            '\n\n-- 请求诊断视图', 1)[0]
+        upgrade = (root / 'upgrades/008_request_body_event_details.sql').read_text()
+        self.assertEqual(upgrade, 'ALTER VIEW metering.event_details' + definition + '\n')
+        self.assertNotIn('request_body', (root / 'metering/003_usage_summaries.sql').read_text())
+
     def test_summary_upgrade_matches_fresh_install(self):
         root = Path(__file__).resolve().parents[1] / 'migrations/doris'
         init = (root / 'metering/003_usage_summaries.sql').read_text()

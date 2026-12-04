@@ -3,6 +3,7 @@ package requesttokens
 import (
 	"errors"
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
+	"github.com/Fangyan33/llm-token-stats/internal/requestbody"
 	"sync"
 )
 
@@ -11,6 +12,7 @@ type Result struct {
 	Value        *int64
 	Reason       string
 	RequestModel *string
+	RequestBody  []requestbody.Field
 }
 type Job struct {
 	Chunks    [][]byte
@@ -29,10 +31,11 @@ type Pool struct {
 	release     func(int64)
 	report      func(Result)
 	count       func([]byte) (int64, *string, error)
+	selection   *requestbody.Selection
 }
 
-func NewPool(workers, requests int, maxBytes int64, reserve func(int64) bool, release func(int64), report func(Result)) *Pool {
-	p := &Pool{jobs: make(chan Job, requests), maxBytes: maxBytes, reserve: reserve, release: release, report: report}
+func NewPool(workers, requests int, maxBytes int64, reserve func(int64) bool, release func(int64), report func(Result), selection *requestbody.Selection) *Pool {
+	p := &Pool{jobs: make(chan Job, requests), maxBytes: maxBytes, reserve: reserve, release: release, report: report, selection: selection}
 	p.done.Add(workers)
 	for i := 0; i < workers; i++ {
 		go p.worker()
@@ -67,12 +70,15 @@ func (p *Pool) worker() {
 		// Cover joined input, JSON copies, UTF-32 regex scratch and BPE working
 		// arrays before allocating. This is a logical bound, not an RSS guarantee.
 		scratch := 32*j.BodyBytes + 65536
+		if p.selection != nil {
+			scratch += 512 << 10
+		}
 		var result Result
 		reserved := false
 		reason := "resource_limit"
 		if closed {
 			reason = "shutdown"
-		} else if initErr != nil {
+		} else if initErr != nil && p.selection == nil {
 			reason = "tokenizer_error"
 		} else if p.reserve(scratch) {
 			reserved = true
@@ -87,7 +93,7 @@ func (p *Pool) worker() {
 			if p.count != nil {
 				n, result.RequestModel, err = p.count(body)
 			} else {
-				n, result.RequestModel, err = c.Analyze(body)
+				n, result.RequestModel, result.RequestBody, err = c.analyze(body, p.selection)
 			}
 			clear(body)
 			if err == nil {
@@ -97,7 +103,9 @@ func (p *Pool) worker() {
 				reason = "invalid_body"
 			} else {
 				reason = "tokenizer_error"
-				logging.Failure("tokenizer_count_failed", "tokenizer_count", err, "encoding", Encoding, "action", "input_estimate_unknown")
+				if initErr == nil {
+					logging.Failure("tokenizer_count_failed", "tokenizer_count", err, "encoding", Encoding, "action", "input_estimate_unknown")
+				}
 			}
 			p.release(scratch)
 		}

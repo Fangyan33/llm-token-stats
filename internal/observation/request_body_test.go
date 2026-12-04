@@ -6,6 +6,7 @@ import (
 	"github.com/Fangyan33/llm-token-stats/internal/config"
 	"github.com/Fangyan33/llm-token-stats/internal/events"
 	"github.com/Fangyan33/llm-token-stats/internal/health"
+	"github.com/Fangyan33/llm-token-stats/internal/requestbody"
 	"github.com/Fangyan33/llm-token-stats/internal/requesttokens"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ func TestRequestBodyCaptureIndependentOfUsage(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			out := &sink{}
 			cfg := config.Observer{ParserBudget: 64 << 20, MaxActive: 4, ProducerID: "test", ClusterName: "test", DeploymentEnvironment: "dev", AcceptedConfigs: []string{"v1"}, AcceptedAdapters: []string{"chat_completions_v1"}, RequestTokenizerWorkers: 1}
+			cfg.RequestBodySelectors = []requestbody.Selector{{Alias: "requested", Path: "/model"}}
+			cfg.RequestBodyValueMaxBytes = 8
 			if mode == "limit" {
 				cfg.RequestBodyMaxBytes = 1
 			}
@@ -115,6 +118,9 @@ func TestRequestBodyCaptureIndependentOfUsage(t *testing.T) {
 			if (start.RequestModel != nil) != modelKnown || modelKnown && *start.RequestModel != "requested-model" {
 				t.Fatal("request model missing or leaked from incomplete/unparsed body")
 			}
+			if len(response.RequestBody) != 0 || (len(start.RequestBody) == 1) != modelKnown || modelKnown && start.RequestBody["requested"] != "requeste" {
+				t.Fatal("request body field was lost, not truncated, or included on the wrong event")
+			}
 			if mode == "disabled" {
 				if start.Usage != nil || start.UsageStatus != "not_applicable" {
 					t.Fatal("disabled capture changed start event")
@@ -154,7 +160,7 @@ func TestRequestBodyCaptureIndependentOfUsage(t *testing.T) {
 func TestRequestEventWaitsForBothInputsAndEmitsOnce(t *testing.T) {
 	for _, resultFirst := range []bool{false, true} {
 		out := &sink{}
-		r := &requestEvent{sink: out, captureEnabled: true}
+		r := &requestEvent{server: &Server{Sink: out}, captureEnabled: true}
 		e := &events.Event{EventType: "request_started", AnomalyCodes: []string{}}
 		result := requesttokens.Result{Value: events.Ptr(int64(42)), Reason: "known", RequestModel: events.Ptr("requested-model")}
 		if resultFirst {
@@ -182,7 +188,7 @@ func TestRequestEventWaitsForBothInputsAndEmitsOnce(t *testing.T) {
 func TestRequestEventConcurrentIdentityAndCount(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		out := &sink{}
-		r := &requestEvent{sink: out, captureEnabled: true}
+		r := &requestEvent{server: &Server{Sink: out}, captureEnabled: true}
 		start := make(chan struct{})
 		var done sync.WaitGroup
 		done.Add(2)

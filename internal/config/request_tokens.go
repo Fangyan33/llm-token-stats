@@ -1,6 +1,7 @@
 package config
 
 import (
+	"github.com/Fangyan33/llm-token-stats/internal/requestbody"
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"runtime"
 )
@@ -9,6 +10,9 @@ import (
 func (c *Observer) RequestTokenDefaults() error {
 	if c.RequestBodyMaxBytes == 0 {
 		c.RequestBodyMaxBytes = 32 << 20
+	}
+	if c.RequestBodyValueMaxBytes == 0 {
+		c.RequestBodyValueMaxBytes = 1024
 	}
 	if c.RequestTokenizerWorkers == 0 {
 		c.RequestTokenizerWorkers = max(1, runtime.GOMAXPROCS(0)-1)
@@ -25,4 +29,8 @@ func (c *Observer) RequestTokenDefaults() error {
 	r.Number(int64(c.RequestTokenizerQueueRequests), 1, 65536, "config_observer_request_tokens", "observer.request_tokenizer_queue_requests")
 	r.Number(c.RequestTokenizerQueueBytes, 1, 32<<30, "config_observer_request_tokens", "observer.request_tokenizer_queue_bytes")
 	return r.Err()
+}
+
+func (c Observer) CompileRequestBody() (*requestbody.Selection, error) {
+	return requestbody.Compile(c.RequestBodySelectors, c.RequestBodyValueMaxBytes)
 }

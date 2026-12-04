@@ -87,6 +87,7 @@ UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事�
 | `request_finished_at_ms` | 整数 / 是 | 网关有效 End 中取得的请求结束时间；未收到有效 End 时为 `null`，不能补当前时间。 |
 | `event_created_at_ms` | 整数 / 否 | Observer 创建此 Kafka 事件的时间；通常晚于请求开始时间。 |
 | `request_model` | 字符串 / 是 | 请求体顶层 model 的名称或 ID，仅请求事件保存；关闭请求体采集、未可靠取得或无效时为 null，响应事件此字段为 null。 |
+| `request_body` | 字符串 Map / 可省略 | Observer 选择并截断的请求字段，键为配置别名。仅请求事件含有效项时出现，Doris 没有值时为 NULL。 |
 | `response_model` | 字符串 / 是 | 响应上报的模型名称或 ID；可能与请求值不同，未可靠取得时为 `null`。 |
 | `http_status` | 整数 / 是 | 网关可见的 HTTP 响应状态码；不是用量是否为零的判断依据。 |
 | `upstream_attempt_count` | 整数 / 是 | 网关能可靠取得的上游尝试次数；未知为 `null`，不能据此推算隐藏重试的 token。 |

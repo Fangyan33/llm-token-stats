@@ -72,7 +72,7 @@ JSON 完整合法且 model 有效时，即使 messages 不支持计数，仍可�
 
 不计算 role/name 等额外字段，不加聊天模板补偿，不计算图片、音频、视频本身；特殊 token 字面量按普通文本处理。仅完整合法 UTF-8 JSON、非空 messages 数组且包含有效计数项时产生数值。因此这是通用文本与工具估算，与 vLLM/SGLang 的模型 tokenizer、聊天模板产生的准确 prompt_tokens 可能不同。
 
-Observer 原生依赖 github.com/tiktoken-go/tokenizer v0.7.0，不编入 Wasm。Go 1.25.0、TinyGo 0.40.1、proxy-wasm-go-sdk v0.24.0 不升级。正文和凭据不进入 Kafka 事件、Doris 或日志。
+Observer 原生依赖 github.com/tiktoken-go/tokenizer v0.7.0，不编入 Wasm。Go 1.25.0、TinyGo 0.40.1、proxy-wasm-go-sdk v0.24.0 不升级。Kafka 和 Doris 仅保留依配置提取的请求字段，日志不记录正文或字段值。
 
 ## 查询与上线
 
@@ -83,10 +83,41 @@ WHERE event_type = 'request_started'
   AND observation_id = '<observation_id>';
 ```
 
-沿用现有 token 类型化列，不新增数据库字段。先升级 Consumer 接受请求输入 estimated，再升级 Observer，最后更新 Wasm 并显式开启开关。schema_version 保持 1；旧 Consumer 会拒绝带估算的请求事件，不能先开启采集。关闭开关可恢复原有请求事件形态，响应契约和汇总口径保持一致。
+输入估算沿用现有 token 类型化列。先升级 Consumer 接受请求输入 estimated，再升级 Observer，最后更新 Wasm 并显式开启开关。schema_version 保持 1；旧 Consumer 会拒绝带估算的请求事件，不能先开启采集。关闭开关可恢复原有请求事件形态，响应契约和汇总口径保持一致。
 
 验证使用 `make test`、`make wasm`、`make k8s-test K8S_TEST_ARGS='--context kind-kind'`。正式集成用例覆盖开启/关闭、1M 输入、合法空文本、无效正文、缺少正文、非法/缺失模型及响应缺 usage，逐请求核对 Kafka 到 Doris，检查请求估算未替代响应数值或进入有效用量。
 
 输入 token 的正式接入证据见[正式事件接入验证](spec/plan/request-body-token-event-verification.md)；后续 request_model 验证见[请求模型验证](spec/plan/request-model-verification.md)。
 
 原型专用证据 CLI、基准程序和压测脚本已移除，回归保留正式单元及集成用例。[原型阶段 RSS 报告](spec/plan/request-body-token-prototype-verification.md)仅记录当时本地 2 QPS 的测量：请求体开关的网关 RSS 稳态增量 16.70–18.06 MiB（16.19%–17.72%），插件相对未安装最大采样增量 67.27 MiB。它不代表本轮正式事件集成后的重新容量验收；单 Pod 200 QPS、60 秒流、额外 RSS ≤2048 MiB 仍未通过。
+
+## 按字段采集请求正文
+
+开启 Wasm 的 `request_body_capture_enabled` 后，可在 Observer JSON 配置的 `observer` 下指定要保存的字段：
+
+```json
+{
+  "observer": {
+    "request_body_selectors": [
+      {"alias": "tenant", "path": "/metadata/tenant"},
+      {"alias": "first_role", "path": "/messages/0/role"},
+      {"alias": "options", "path": "/options"}
+    ],
+    "request_body_value_max_bytes": 1024
+  }
+}
+```
+
+- `request_body_selectors` 默认为空，最多 64 项。别名必须唯一，可使用 1–128 个 ASCII 字母、数字、下划线、点或连字符。路径使用 JSON Pointer，最长 1024 字节、64 层。数组下标从 0 开始，`~1` 匹配键名中的斜杠，`~0` 匹配波浪号。只配置适合持久化的字段。选择对象或数组时，其子字段也会保存，配置前应排除凭据和其他敏感内容。
+- 字符串解码后保存，数字保留原文，布尔值保存为 `true` 或 `false`，对象和数组保存为紧凑 JSON 文本。跳过缺失字段和 `null`。字段提取与输入 token 估算结果独立。
+- `request_body_value_max_bytes` 默认 1024，范围 1–32768。截断保留完整的 UTF-8 字符。对象或数组截断后的值可能是 JSON 片段。整条事件仍受 32 KiB 上限约束，按配置顺序放入字段并计入 JSON 转义开销。空间用尽时截断当前值，省略剩余字段。
+- `request_body` 仅在 `request_started` 存在选中值时写入，Kafka 消费和 Observer 直写均在 Doris 保存为 `MAP<STRING, STRING>`。未采集的事件和历史行在 Doris 中显示为 `NULL`。
+
+```sql
+SELECT observation_id, request_body['tenant'] AS tenant, request_body['options'] AS options
+FROM metering.event_details
+WHERE event_type = 'request_started'
+  AND request_body['tenant'] = 'team-a';
+```
+
+已有库先执行 007 添加 Map 列，确认列变更完成，再执行 008 更新明细视图。Kafka 模式随后升级 Consumer，两种模式均在升级 Observer 后配置选择器。禁用选择器可将 `request_body_selectors` 恢复为空列表，已入库字段仍可查询。日、月汇总使用原有的列和统计口径。

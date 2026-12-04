@@ -26,22 +26,7 @@ func TestRequestInputTokensThroughGatewayToDoris(t *testing.T) {
 	}
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("capture_%t", enabled), func(t *testing.T) {
-			var cfg map[string]any
-			if err := json.Unmarshal(bootstrap, &cfg); err != nil {
-				t.Fatal(err)
-			}
-			resources := cfg["static_resources"].(map[string]any)
-			hcm := resources["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
-			plugin := hcm["http_filters"].([]any)[1].(map[string]any)["typed_config"].(map[string]any)["config"].(map[string]any)
-			plugin["vm_config"].(map[string]any)["code"] = map[string]any{"local": map[string]any{"filename": "/wasm/observer.wasm"}}
-			configuration := plugin["configuration"].(map[string]any)
-			var settings map[string]any
-			if err := json.Unmarshal([]byte(configuration["value"].(string)), &settings); err != nil {
-				t.Fatal(err)
-			}
-			settings["request_body_capture_enabled"] = enabled
-			encoded, _ := json.Marshal(settings)
-			configuration["value"] = string(encoded)
+			cfg := requestCaptureConfig(t, bootstrap, enabled)
 			base, _, _ := startEnvoy(t, cfg, true)
 			for _, tc := range []struct {
 				name, content string
@@ -59,6 +44,7 @@ func TestRequestInputTokensThroughGatewayToDoris(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					xid := uuid(t)
 					request := map[string]any{"model": "requested-model", "stream": true, "messages": []any{map[string]any{"role": "user", "content": tc.content}}}
+					request["metadata"] = map[string]any{"request_body_test": map[string]any{"tenant": "团队🙂组xyz", "options": []bool{true, false}}}
 					if tc.name == "invalid_messages" {
 						request["messages"] = 42 // Valid JSON, invalid counting body; fixture still returns usage.
 					}
@@ -149,6 +135,7 @@ func TestRequestInputTokensThroughGatewayToDoris(t *testing.T) {
 					if err := rows.Err(); err != nil || len(seen) != 2 {
 						t.Fatal("missing events", err)
 					}
+					checkStoredRequestBody(t, db, xid, enabled && tc.name != "missing_body", false)
 					var responseInput sql.NullInt64
 					var conflict int
 					if err := db.QueryRow("SELECT input_tokens,has_conflict FROM metering_development.requests WHERE observation_id=?", observationID).Scan(&responseInput, &conflict); err != nil || conflict != 0 || responseInput.Valid != responseKnown || responseKnown && responseInput.Int64 != 10 {
@@ -161,5 +148,61 @@ func TestRequestInputTokensThroughGatewayToDoris(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func requestCaptureConfig(t *testing.T, bootstrap []byte, enabled bool) map[string]any {
+	t.Helper()
+	var cfg map[string]any
+	if err := json.Unmarshal(bootstrap, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	resources := cfg["static_resources"].(map[string]any)
+	hcm := resources["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
+	plugin := hcm["http_filters"].([]any)[1].(map[string]any)["typed_config"].(map[string]any)["config"].(map[string]any)
+	plugin["vm_config"].(map[string]any)["code"] = map[string]any{"local": map[string]any{"filename": "/wasm/observer.wasm"}}
+	configuration := plugin["configuration"].(map[string]any)
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(configuration["value"].(string)), &settings); err != nil {
+		t.Fatal(err)
+	}
+	settings["request_body_capture_enabled"] = enabled
+	encoded, _ := json.Marshal(settings)
+	configuration["value"] = string(encoded)
+	return cfg
+}
+
+func checkStoredRequestBody(t *testing.T, db *sql.DB, xid string, captured, direct bool) {
+	t.Helper()
+	for _, table := range []string{"events_raw", "event_details"} {
+		rows, err := db.Query("SELECT event_type, request_body['tenant'], request_body['options'], request_body IS NULL FROM metering_development."+table+" WHERE x_request_id=?", xid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for rows.Next() {
+			var kind string
+			var tenant, options sql.NullString
+			var missing bool
+			if err := rows.Scan(&kind, &tenant, &options, &missing); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			want := captured && kind == "request_started"
+			if missing == want || tenant.Valid != want || options.Valid != want || want && (tenant.String != "团队🙂" || options.String != "[true,false]") {
+				rows.Close()
+				t.Fatalf("%s %s: wrong request body Map: %v %v NULL=%v", table, kind, tenant, options, missing)
+			}
+			count++
+		}
+		if err := rows.Err(); err != nil || count != 2 {
+			rows.Close()
+			t.Fatalf("%s: want two events, got %d: %v", table, count, err)
+		}
+		rows.Close()
+	}
+	var sourceCount int
+	if err := db.QueryRow("SELECT COUNT(*) FROM metering_development.events_raw WHERE x_request_id=? AND (observer_source_id IS NOT NULL)=?", xid, direct).Scan(&sourceCount); err != nil || sourceCount != 2 {
+		t.Fatalf("unexpected ingest source: %d %v", sourceCount, err)
 	}
 }

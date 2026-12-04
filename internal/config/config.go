@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"github.com/Fangyan33/llm-token-stats/internal/requestbody"
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
 	"net/url"
@@ -175,6 +176,9 @@ type Observer struct {
 	RequestTokenizerWorkers       int           `json:"request_tokenizer_workers"`
 	RequestTokenizerQueueRequests int           `json:"request_tokenizer_queue_requests"`
 	RequestTokenizerQueueBytes    int64         `json:"request_tokenizer_queue_bytes"`
+
+	RequestBodySelectors     []requestbody.Selector `json:"request_body_selectors"`
+	RequestBodyValueMaxBytes int                    `json:"request_body_value_max_bytes"`
 }
 type WasmDownload struct {
 	Listen string `json:"listen"`
@@ -256,6 +260,8 @@ func (c *Config) ObserverDefaults() error {
 	mergeSpool(r, &c.Kafka.ProducerMaxBytes, c.Observer.QueueMaxBytes, "queue_max_bytes", "producer_max_bytes")
 	r.Merge(c.Kafka.ProducerDefaults())
 	r.Merge(c.Observer.RequestTokenDefaults())
+	_, bodyErr := c.Observer.CompileRequestBody()
+	r.Merge(bodyErr)
 	if c.Observer.ReceiveQueueBatches == 0 {
 		c.Observer.ReceiveQueueBatches = 4096
 	}

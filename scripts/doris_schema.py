@@ -236,7 +236,7 @@ def document(relations, live):
     view_columns = sum(len(r['columns']) for r in relations.values() if r['kind'] == 'VIEW')
     out = ['# Doris 数据库表与字段说明', '',
            '本文描述当前唯一采集模型，面向开发、运维和数据使用者。实体表的类型、键、说明来自仓库 DDL；视图类型及可空性按 SQL 和既有类型推导，需在目标 Doris 4.1.3 核验。整数显示宽度和 DECIMALV3 名称归一化为 SQL 类型。', '',
-           f'覆盖 {table_count} 张实体表、{table_columns} 个实体字段，以及 {view_count} 个逻辑视图、{view_columns} 个逻辑视图字段，以及 {mv_count} 个异步物化视图。本地 Consumer 与直写 Observer 均可写入 metering_development。新库从初始化脚本创建，存量库可执行单独的直写升级脚本。', '',
+           f'覆盖 {table_count} 张实体表、{table_columns} 个实体字段，以及 {view_count} 个逻辑视图、{view_columns} 个逻辑视图字段，以及 {mv_count} 个异步物化视图。本地 Consumer 与直写 Observer 均可写入 metering_development。新库从初始化脚本创建，存量库可执行对应的独立升级脚本。', '',
            '## 使用口径', '',
            '- 一个观察请求最多包含 request_started、usage_observed 两类事件；查询调用量按 observation_id 统计，不能按事件行数统计。logical_request_id 保存可空、可重复的客户端 ID，x_request_id 保存网关可见的 X-Request-Id。',
            '- 原始用量 NULL 表示未知，0 表示已知零。输入/输出及缓存、推理子项不能重复相加。usage_eligible 表示统计候选，不表示收费资格。',
@@ -283,7 +283,7 @@ def document(relations, live):
             out.append('| ' + ' | '.join(cell(v) for v in (col['name'], typ, '是' if nullable else '否', default, key, col['comment'])) + ' |')
         out.append('')
     out.extend(['## 初始化与文档再生成', '',
-                '新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。现有 Kafka 模式数据库使用 upgrades/004_observer_direct.sql 原地升级。初始化工具只创建最终结构。', '',
+                '新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。现有 Kafka 模式数据库使用 upgrades/004_observer_direct.sql 原地升级。已有库通过 upgrades/007_request_body_column.sql 添加请求正文 Map 列，确认列变更完成后执行 upgrades/008_request_body_event_details.sql 更新明细视图。初始化工具只创建最终结构。', '',
                 '修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：', '', '```sh',
                 'python3 scripts/doris_schema.py document --database metering_schema_test > docs/doris-database-schema.md',
                 'make test', '```', '',

@@ -59,6 +59,8 @@
     "lookup_timeout_ms": 200,
     "lookup_max_concurrency": 64,
     "receive_queue_batches": 4096,
+    "request_body_selectors": [],
+    "request_body_value_max_bytes": 1024,
     "receive_queue_bytes": 134217728,
     "request_body_max_bytes": 33554432,
     "request_tokenizer_workers": 0,

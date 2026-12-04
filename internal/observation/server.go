@@ -75,6 +75,8 @@ type Server struct {
 	tokenOnce        sync.Once
 	tokenPool        *requesttokens.Pool
 	requestBytes     atomic.Int64
+
+	requestBodyMaxBytes int64
 }
 
 func (s *Server) reserve(n int64) bool {
@@ -195,7 +197,7 @@ func (s *Server) start(ctx context.Context, id uint64, f *pb.ObservationFrame) (
 		e.AnomalyCodes = events.Add(e.AnomalyCodes, "clock_anomaly")
 	}
 	o := &observation{s: s, capture: id, e: &e, p: chatcompletions.New(), lookup: lookup, started: time.Now(), seq: 1, base: base, reservation: base,
-		requestEvent: &requestEvent{sink: s.Sink, captureEnabled: st.RequestBodyCaptureEnabled}}
+		requestEvent: &requestEvent{server: s, captureEnabled: st.RequestBodyCaptureEnabled}}
 	o.eos[0] = st.RequestEndStream
 	o.startRequest(st)
 	return o, nil

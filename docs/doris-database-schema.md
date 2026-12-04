@@ -2,7 +2,7 @@
 
 本文描述当前唯一采集模型，面向开发、运维和数据使用者。实体表的类型、键、说明来自仓库 DDL；视图类型及可空性按 SQL 和既有类型推导，需在目标 Doris 4.1.3 核验。整数显示宽度和 DECIMALV3 名称归一化为 SQL 类型。
 
-覆盖 12 张实体表、144 个实体字段，以及 5 个逻辑视图、215 个逻辑视图字段，以及 2 个异步物化视图。本地 Consumer 与直写 Observer 均可写入 metering_development。新库从初始化脚本创建，存量库可执行单独的直写升级脚本。
+覆盖 12 张实体表、145 个实体字段，以及 5 个逻辑视图、216 个逻辑视图字段，以及 2 个异步物化视图。本地 Consumer 与直写 Observer 均可写入 metering_development。新库从初始化脚本创建，存量库可执行对应的独立升级脚本。
 
 ## 使用口径
 
@@ -134,6 +134,7 @@ flowchart TD
 | request_finished_at_ms | BIGINT | 是 | 未声明 | — | 有效网关 End 提供的请求结束 Unix 毫秒时间；未收到有效 End 时为 NULL |
 | event_created_at_ms | BIGINT | 否 | 未声明 | — | Observer 创建此事件的 Unix 毫秒时间，不作为请求统计日期 |
 | request_model | VARCHAR(1024) | 是 | 未声明 | — | 请求正文中可靠提取的模型名或 ID；未取得或非法时为 NULL |
+| request_body | MAP<STRING, STRING> | 是 | 未声明 | — | 请求开始事件按 Observer 选择器提取的请求正文字段，键为配置别名，值为截断后的文本；无有效项为 NULL |
 | response_model | VARCHAR(1024) | 是 | 未声明 | — | 响应上报的模型名或 ID，可能不同于请求模型；未取得或非法时为 NULL |
 | http_status | SMALLINT | 是 | 未声明 | — | 网关可见的 HTTP 响应状态码；未知或开始事件为 NULL |
 | upstream_attempt_count | INT | 是 | 未声明 | — | 网关可靠取得的上游尝试次数；未知为 NULL，不据此推算隐藏消耗 |
@@ -159,7 +160,7 @@ flowchart TD
 | raw_usage_json | STRING | 否 | 未声明 | — | 仅含白名单数字用量字段的规范 JSON，不含正文或密钥；最多 4096 字节 |
 | raw_usage_truncated | TINYINT | 否 | 未声明 | — | 原始用量 JSON 是否因界限截断：1 是、0 否 |
 | anomaly_codes | ARRAY<VARCHAR(64)> | 否 | 未声明 | — | 固定、排序且去重的异常码数组；不包含任意错误文本 |
-| event_json | STRING | 否 | 未声明 | — | 通过契约校验的规范事件 JSON，用于重放和冲突核验，不含正文或原始密钥 |
+| event_json | STRING | 否 | 未声明 | — | 通过契约校验的规范事件 JSON，用于重放和冲突核验，包含配置选中的请求正文字段 |
 | kafka_topic | VARCHAR(249) | 是 | 未声明 | — | Kafka topic，仅 Kafka 投递填写 |
 | kafka_partition | INT | 是 | 未声明 | — | Kafka 分区，仅 Kafka 投递填写 |
 | kafka_offset | BIGINT | 是 | 未声明 | — | Kafka offset，仅 Kafka 投递填写 |
@@ -541,6 +542,7 @@ flowchart TD
 | request_finished_at_ms | BIGINT | 是 | —（派生） | — | 有效网关 End 提供的请求结束 Unix 毫秒时间；未收到有效 End 时为 NULL |
 | event_created_at_ms | BIGINT | 否 | —（派生） | — | Observer 创建此事件的 Unix 毫秒时间，不作为请求统计日期 |
 | request_model | VARCHAR(1024) | 是 | —（派生） | — | 请求正文中可靠提取的模型名或 ID；未取得或非法时为 NULL |
+| request_body | MAP<STRING,STRING> | 是 | —（派生） | — | 请求开始事件按 Observer 选择器提取的请求正文字段，键为配置别名，值为截断后的文本；无有效项为 NULL |
 | response_model | VARCHAR(1024) | 是 | —（派生） | — | 响应上报的模型名或 ID，可能不同于请求模型；未取得或非法时为 NULL |
 | http_status | SMALLINT | 是 | —（派生） | — | 网关可见的 HTTP 响应状态码；未知或开始事件为 NULL |
 | upstream_attempt_count | INT | 是 | —（派生） | — | 网关可靠取得的上游尝试次数；未知为 NULL，不据此推算隐藏消耗 |
@@ -865,7 +867,7 @@ flowchart TD
 
 ## 初始化与文档再生成
 
-新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。现有 Kafka 模式数据库使用 upgrades/004_observer_direct.sql 原地升级。初始化工具只创建最终结构。
+新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。现有 Kafka 模式数据库使用 upgrades/004_observer_direct.sql 原地升级。已有库通过 upgrades/007_request_body_column.sql 添加请求正文 Map 列，确认列变更完成后执行 upgrades/008_request_body_event_details.sql 更新明细视图。初始化工具只创建最终结构。
 
 修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：
 

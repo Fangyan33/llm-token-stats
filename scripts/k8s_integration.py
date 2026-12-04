@@ -120,6 +120,10 @@ def suite_resources(root, namespace, images, proxy_image=IMAGES[2]):
             config['kafka']['bootstrap_servers'] = ['llm-token-stats-kafka:9092']
             if component == 'observer':
                 config['observer']['wasm_download']['file'] = '/usr/share/metering/wasm/gateway-observer-v1.wasm'
+                config['observer'].update(request_body_selectors=[
+                    {'alias': 'tenant', 'path': '/metadata/request_body_test/tenant'},
+                    {'alias': 'options', 'path': '/metadata/request_body_test/options'},
+                ], request_body_value_max_bytes=12)
             else:
                 config['doris']['fe_url'] = 'http://llm-token-stats-doris:8040'
                 # Dedicated batching tests set their own row/byte/time limits.

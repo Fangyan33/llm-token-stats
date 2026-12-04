@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
@@ -15,12 +16,20 @@ import (
 var ErrInvalid = errors.New("invalid_json")
 
 type Span struct{ Start, End int }
+
+// Paths indexes decoded JSON Pointer segments. Terminal nodes can also have children.
+type Paths struct {
+	Children map[string]*Paths
+	Selected bool
+}
+
 type parser struct {
 	b         []byte
 	i, n, max int
 	detailed  bool
 	path      string
 	problem   *configdiag.Report
+	selected  map[*Paths]Span
 }
 
 func (p *parser) invalid(reason string) error {
@@ -37,11 +46,16 @@ func (p *parser) invalid(reason string) error {
 
 func Validate(b []byte) error { _, err := Fields(b, 64, 100000); return err }
 func Fields(b []byte, depth, elements int) (map[string]Span, error) {
+	return FieldsAndPaths(b, depth, elements, nil, nil)
+}
+
+// FieldsAndPaths validates once and records selected spans for use after validation succeeds.
+func FieldsAndPaths(b []byte, depth, elements int, paths *Paths, selected map[*Paths]Span) (map[string]Span, error) {
 	if !utf8.Valid(b) || depth < 1 || elements < 1 {
 		return nil, ErrInvalid
 	}
-	p := parser{b: b, max: elements}
-	fields, err := p.value(depth, true)
+	p := parser{b: b, max: elements, selected: selected}
+	fields, err := p.valueAt(depth, true, paths)
 	p.space()
 	if err != nil || p.i != len(b) {
 		return nil, ErrInvalid
@@ -125,6 +139,10 @@ func (p *parser) hex() (uint16, bool) {
 	return v, true
 }
 func (p *parser) value(depth int, capture bool) (map[string]Span, error) {
+	return p.valueAt(depth, capture, nil)
+}
+
+func (p *parser) valueAt(depth int, capture bool, paths *Paths) (map[string]Span, error) {
 	p.space()
 	p.n++
 	if depth < 0 || p.n > p.max || p.i >= len(p.b) {
@@ -191,8 +209,18 @@ func (p *parser) value(depth int, capture bool) (map[string]Span, error) {
 					p.path = configdiag.Index(parent, index)
 				}
 			}
-			if _, err := p.value(depth-1, false); err != nil {
+			var child *Paths
+			if paths != nil {
+				if c == '[' {
+					key = strconv.Itoa(index)
+				}
+				child = paths.Children[key]
+			}
+			if _, err := p.valueAt(depth-1, false, child); err != nil {
 				return nil, err
+			}
+			if child != nil && child.Selected {
+				p.selected[child] = Span{start, p.i}
 			}
 			p.path = parent
 			index++

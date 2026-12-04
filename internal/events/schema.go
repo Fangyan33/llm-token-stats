@@ -104,6 +104,9 @@ func check(v any, s map[string]any) error {
 	switch x := v.(type) {
 	case map[string]any:
 		props, _ := s["properties"].(map[string]any)
+		if n, ok := s["minProperties"].(float64); ok && len(x) < int(n) {
+			return bad()
+		}
 		if n, ok := s["maxProperties"].(float64); ok && len(x) > int(n) {
 			return bad()
 		}

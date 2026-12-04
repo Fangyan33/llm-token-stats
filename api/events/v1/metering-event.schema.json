@@ -333,6 +333,18 @@
       "minLength": 1,
       "maxLength": 1024
     },
+    "request_body": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 64,
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 32768
+      }
+    },
     "response_model": {
       "type": [
         "string",
@@ -644,6 +656,9 @@
       },
       "else": {
         "properties": {
+          "request_body": {
+            "const": null
+          },
           "usage": {
             "type": "object",
             "properties": {

@@ -53,6 +53,7 @@ type Event struct {
 	RequestFinishedAtMs    *int64            `json:"request_finished_at_ms"`
 	EventCreatedAtMs       int64             `json:"event_created_at_ms"`
 	RequestModel           *string           `json:"request_model"`
+	RequestBody            map[string]string `json:"request_body,omitempty"`
 	ResponseModel          *string           `json:"response_model"`
 	HTTPStatus             *int64            `json:"http_status"`
 	UpstreamAttemptCount   *int64            `json:"upstream_attempt_count"`

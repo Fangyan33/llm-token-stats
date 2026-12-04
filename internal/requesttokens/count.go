@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/Fangyan33/llm-token-stats/internal/requestbody"
 	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
 	"github.com/tiktoken-go/tokenizer"
 	"strings"
@@ -37,12 +38,15 @@ func partsAndModel(body []byte) ([]string, *string, error) {
 	if err != nil {
 		return nil, nil, ErrBody
 	}
-	var model *string
-	if span, ok := fields["model"]; ok {
-		model = requestModel(body[span.Start:span.End])
-	}
 	parts, err := textParts(body, fields)
-	return parts, model, err
+	return parts, modelFromFields(body, fields), err
+}
+
+func modelFromFields(body []byte, fields map[string]strictjson.Span) *string {
+	if span, ok := fields["model"]; ok {
+		return requestModel(body[span.Start:span.End])
+	}
+	return nil
 }
 
 func requestModel(raw []byte) *string {
@@ -153,17 +157,30 @@ func (c *Counter) Count(body []byte) (int64, error) {
 // Analyze reuses one complete JSON validation for model extraction and counting.
 // A valid model survives unsupported message content or a tokenizer error.
 func (c *Counter) Analyze(body []byte) (int64, *string, error) {
-	parts, model, err := partsAndModel(body)
+	n, model, _, err := c.analyze(body, nil)
+	return n, model, err
+}
+
+func (c *Counter) analyze(body []byte, selection *requestbody.Selection) (int64, *string, []requestbody.Field, error) {
+	fields, values, err := selection.Analyze(body)
 	if err != nil {
-		return 0, model, err
+		return 0, nil, nil, ErrBody
+	}
+	model := modelFromFields(body, fields)
+	if c == nil {
+		return 0, model, values, errors.New("tokenizer_error")
+	}
+	parts, err := textParts(body, fields)
+	if err != nil {
+		return 0, model, values, err
 	}
 	var total int64
 	for _, text := range parts {
 		n, err := c.codec.Count(text)
 		if err != nil {
-			return 0, model, errors.New("tokenizer_error")
+			return 0, model, values, errors.New("tokenizer_error")
 		}
 		total += int64(n)
 	}
-	return total, model, nil
+	return total, model, values, nil
 }

@@ -199,6 +199,18 @@ class CollectionContractsTest(unittest.TestCase):
         event['request_headers'] = dict(reversed(list(event['request_headers'].items())))
         self.assertEqual(contracts.event_hashes(event), contracts.event_hashes(self.event))
 
+    def test_request_body_map_contract(self):
+        event = contracts.load(ROOT / 'testdata/collection/request-body-selected.json')
+        contracts.validate_event(event)
+        self.assertEqual(contracts.event_hashes(event)[1],
+                         contracts.event_hashes(contracts.load(ROOT / 'testdata/collection/request-estimated.json'))[1])
+        reverse = dict(reversed(list(event['request_body'].items())))
+        self.assertEqual(contracts.event_hashes(dict(event, request_body=reverse)), contracts.event_hashes(event))
+        for body in (None, {}, {'tenant': None}, {'tenant': []}, {'bad alias': 'a'}):
+            with self.assertRaises(contracts.ContractError):
+                contracts.validate_event(dict(event, request_body=body))
+        self.assert_event_invalid(lambda e: e.update(request_body={'tenant': 'team-a'}))
+
     def test_response_timing_metadata(self):
         event = copy.deepcopy(self.event)
         event.update(response_streaming=True, first_output_elapsed_us=100000, last_output_elapsed_us=300000)

@@ -7,7 +7,7 @@
 ## 使用口径
 
 - 一个观察请求最多包含 request_started、usage_observed 两类事件；查询调用量按 observation_id 统计，不能按事件行数统计。logical_request_id 保存可空、可重复的客户端 ID，x_request_id 保存网关可见的 X-Request-Id。
-- 原始用量 NULL 表示未知，0 表示已知零。输入/输出及缓存、推理子项不能重复相加。usage_eligible 表示统计候选，不表示收费资格。
+- 原始用量 NULL 表示未知，0 表示已知零。缓存、推理子项已包含在对应的输入或输出 token 总量中。请求开始事件的输入 token 估算用于诊断，日/月汇总以 usage_effective 的响应记录为准。
 - Observer 支持 HTTP/HTTPS 归属查询，环境仅接受 prd/stg/dev；ID 与服务、供应商和客户名称作为请求快照保存。默认缓存成功结果 30 分钟，瞬时故障最多再沿用 15 分钟并保持 mapped；明确错误作废旧值。名称可能来自缓存，历史记录不补写；空 URI 或无可用结果侧为 NULL。
 - 采集范围由 Wasm 的 accepted_request_hosts 统一筛选；无效或不匹配的 Host 不产生观察事件，Observer / Consumer 不做服务或 Host 白名单过滤，历史诊断仍按原契约保存。
 - 观察取消后保留已完成的单侧归属，未返回侧在原查询截止时间复核旧值回退资格；无法回退时标为 lookup_timeout，快照冻结后不接受迟到回写。
@@ -43,9 +43,11 @@
 
 ```mermaid
 flowchart TD
+  Observer -- Kafka 投递 --> Kafka
   Kafka --> Consumer
-  Observer --> events_raw
+  Observer -- Doris 直写 --> events_raw
   Observer --> observer_ingest_rejections
+  Observer --> request_conflict_ids
   Observer --> summary_dirty_notifications
   Observer --> observer_batch_receipts
   Consumer --> events_raw
@@ -72,13 +74,13 @@ flowchart TD
   summary_mv_refresh_runs --> summary_mv_refresh_state
 ```
 
-消费屏障顺序为：原始/拒收记录可见 → 冲突维护可见 → 日期通知可见 → 批次凭据可见 → Kafka offset 提交。汇总由 usage-worker 的 Doris 任务核验状态确认，Consumer 不等待汇总。
+两种投递模式都按原始或拒收记录、冲突标记、日期通知、批次凭据的顺序写入，并确认可见。凭据可见后，Consumer 提交 Kafka offset，直写 Observer 回收 SQLite 积压。usage-worker 独立刷新并核验汇总。
 
 ## events_raw
 
 **作用：** 规范计量事件事实表；保留同事件不同内容的变体，支撑明细、重放与冲突核验。
 
-开始事件与结果事件是同一请求的两个事实，不能计为两次调用。Unique Key 使同内容重放幂等，payload_hash 使不同内容保留。
+开始事件与结果事件共用 observation_id。Unique Key 使同内容重放幂等，payload_hash 使不同内容保留。两种投递模式均将 ingested_at 写为批次冻结时间。Kafka 模式填写 Kafka 坐标，直写模式填写 Observer 来源卷和本地记录 ID。启用请求正文字段选择后，request_started 中选中的字段保存为 request_body，并随规范事件保存在 event_json。无有效项的事件及添加该列前的历史行的 request_body 为 NULL。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -203,7 +205,7 @@ flowchart TD
 | 读取者 | 运维诊断及消费核验 |
 | 数据粒度 | 一个 Kafka 坐标和原始内容摘要 |
 | 唯一键 | kafka_record_date, kafka_topic, kafka_partition, kafka_offset, payload_hash |
-| 分区、分桶及保留 | 北京时间 Kafka 消息日期动态分区，保留前 12 个完整月加当月；按 topic/分区分 8 桶 |
+| 分区、分桶及保留 | 按北京时间 Kafka 消息日期动态日分区，按 topic/分区分 8 桶。Worker 按月首清理，保留前 12 个完整月加当月 |
 | 实现状态 | 已实现 |
 | 定义来源 | [001_init.sql](../migrations/doris/metering/001_init.sql) |
 
@@ -344,7 +346,7 @@ flowchart TD
 | 读取者 | 任务恢复及通知确认 |
 | 数据粒度 | 统计期加刷新 UUID |
 | 唯一键 | period_type, period_start, refresh_id |
-| 分区、分桶及保留 | 独立保存，不随原始分区删除 |
+| 分区、分桶及保留 | 按 period_type 分 4 桶，独立于原始分区保留 |
 | 实现状态 | 已实现 |
 | 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
 
@@ -361,7 +363,7 @@ flowchart TD
 
 **作用：** 物化视图日刷新输入集合；成功任务才确认这些通知。
 
-仅关联 SUCCEEDED 任务的精确输入得到确认；新通知留给下轮。
+仅确认关联 SUCCEEDED 任务的精确输入。新通知留给下轮。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -370,7 +372,7 @@ flowchart TD
 | 读取者 | 通知确认 |
 | 数据粒度 | 日期加刷新 UUID 加通知 ID |
 | 唯一键 | stat_date, refresh_id, notification_id |
-| 分区、分桶及保留 | 独立保存，不随原始分区删除 |
+| 分区、分桶及保留 | 按 stat_date 分 4 桶，独立于原始分区保留 |
 | 实现状态 | 已实现 |
 | 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
 
@@ -393,7 +395,7 @@ flowchart TD
 | 读取者 | 查询覆盖和任务状态 |
 | 数据粒度 | 统计期 |
 | 唯一键 | period_type, period_start |
-| 分区、分桶及保留 | 保留最新成功版本及覆盖、月依赖向量 |
+| 分区、分桶及保留 | 按 period_type 分 4 桶，保留最新成功版本、覆盖范围和月依赖的日版本 |
 | 实现状态 | 已实现 |
 | 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
 
@@ -418,7 +420,7 @@ flowchart TD
 | 读取者 | 运维诊断 |
 | 数据粒度 | 一条来源卷记录和摘要 |
 | 唯一键 | record_date, observer_source_id, observer_record_id, payload_hash |
-| 分区、分桶及保留 | 北京时间动态日分区 |
+| 分区、分桶及保留 | 按北京时间落盘日期 record_date 动态日分区，按 observer_source_id 分 8 桶。Doris 按动态分区起点 -400 天淘汰旧分区 |
 | 实现状态 | 已实现 |
 | 定义来源 | [004_observer_direct.sql](../migrations/doris/metering/004_observer_direct.sql) |
 
@@ -436,7 +438,7 @@ flowchart TD
 
 **作用：** Observer 直写批次的持久完成凭据。
 
-确认批次的明细、冲突及通知已可见。
+确认批次的原始事件或拒绝记录、冲突标记及日期通知已可见。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -445,7 +447,7 @@ flowchart TD
 | 读取者 | 本地积压恢复及回收 |
 | 数据粒度 | 一个来源卷的冻结批次 |
 | 唯一键 | observer_source_id, batch_id |
-| 分区、分桶及保留 | 按来源卷分 4 桶 |
+| 分区、分桶及保留 | 按来源卷分 4 桶，长期保留 |
 | 实现状态 | 已实现 |
 | 定义来源 | [004_observer_direct.sql](../migrations/doris/metering/004_observer_direct.sql) |
 
@@ -629,7 +631,7 @@ flowchart TD
 
 **作用：** 输入与输出 token 均已知的响应用量明细。
 
-直接筛选 events_raw 中输入与输出 token 均非 NULL 的响应事件，保留零值，按 request_conflict_ids 排除已标记的观察。模型取 response_model。观察完整性不影响入选，日汇总直接累加这些记录。
+从 events_raw 选取输入与输出 token 均非 NULL 的 usage_observed 事件，保留零值，再按 request_conflict_ids 排除已标记的观察。符合条件的响应即使缺少结束标记也会入选。存在冲突的响应在标记写入前可能暂时可见。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -716,12 +718,12 @@ flowchart TD
 
 **作用：** 按北京时间请求日期组织的请求诊断投影。
 
-保留未知归属，按质量重算历史 statistics_usage_eligible，不修改原始事件。
+按日期和 observation_id 合并开始与结果事件，保留未知归属。输入和输出 token 及其来源均取结果事件。statistics_usage_eligible 和 has_conflict 用于请求诊断。下表 has_conflict 的字段注释沿用旧汇总口径。当前日汇总通过 usage_effective 按持久冲突标记排除响应。
 
 | 属性 | 说明 |
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
-| 写入者 | 逻辑投影 |
+| 写入者 | 逻辑视图，无独立写入 |
 | 读取者 | 请求诊断 |
 | 数据粒度 | 日期加观察请求 ID |
 | 唯一键 | 无独立唯一键 |
@@ -779,7 +781,7 @@ flowchart TD
 
 **作用：** 日用量异步物化视图；含未知归属，按已结束日期手动刷新。
 
-公共统计含未知客户；客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。同一 ID 的名称不可修改，三个名称从请求快照按 MAX 带出，不参与分组，未知保持 NULL。
+仅刷新已结束日期。每条 usage_effective 记录为 usage_record_count 贡献 1，只有开始事件或缺失有效用量时不生成分组。model 取 response_model，缺失为 NULL。usage_source 取 input_tokens_source。三个名称按 MAX 带出，未知保持 NULL。公共统计含未知客户。客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -788,7 +790,7 @@ flowchart TD
 | 读取者 | 日统计查询、usage_monthly_mv |
 | 数据粒度 | 北京时间日期加九个统计维度 |
 | 唯一键 | 无独立唯一键 |
-| 分区、分桶及保留 | 按日分区，保留前 12 个完整北京时间月加当月；仅计算已结束日期 |
+| 分区、分桶及保留 | 按 request_date 日分区，按 customer_id、api_key_id、service_id 分 8 桶，保留前 12 个完整北京时间月加当月 |
 | 实现状态 | 已实现，生产验收待完成 |
 | 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
 
@@ -824,7 +826,7 @@ flowchart TD
 
 **作用：** 月用量嵌套异步物化视图；直接累加已确认日统计。
 
-直接累加日物化视图；三个名称从日结果按 MAX 带出，不参与分组；全部未知仍为 NULL，不扫描原始事件。
+按月首和相同九个维度累加日物化视图的指标，当前月累计到昨日。三个名称从日结果按 MAX 带出，全部未知仍为 NULL。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -833,7 +835,7 @@ flowchart TD
 | 读取者 | 月统计查询 |
 | 数据粒度 | 北京时间月首加九个统计维度 |
 | 唯一键 | 无独立唯一键 |
-| 分区、分桶及保留 | 按自然月分区，随日视图同步过期，当前月累计到昨日 |
+| 分区、分桶及保留 | 按 request_month 自然月分区，按 customer_id、api_key_id、service_id 分 8 桶，随日视图同步过期 |
 | 实现状态 | 已实现，生产验收待完成 |
 | 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
 
@@ -867,7 +869,13 @@ flowchart TD
 
 ## 初始化与文档再生成
 
-新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化。全部字段、注释和视图直接采用最终定义，不执行历史补丁。现有 Kafka 模式数据库使用 upgrades/004_observer_direct.sql 原地升级。已有库通过 upgrades/007_request_body_column.sql 添加请求正文 Map 列，确认列变更完成后执行 upgrades/008_request_body_event_details.sql 更新明细视图。初始化工具只创建最终结构。
+新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化，直接创建当前结构。
+
+存量库按已有结构选择升级脚本。执行前将 SQL 渲染到目标库，具体顺序和核验步骤见[数据库初始化](../deploy/doris/README.md)。
+
+- 启用 Observer 直写时，执行 [004_observer_direct.sql](../migrations/doris/upgrades/004_observer_direct.sql)，确认 Observer 来源列已添加且 Kafka 坐标允许 NULL。
+- 更新有效用量视图和日/月汇总时，先暂停 usage-worker，等待在途刷新结束并处理未决任务。依次执行 [005_usage_effective.sql](../migrations/doris/upgrades/005_usage_effective.sql) 和 [006_usage_summaries.sql](../migrations/doris/upgrades/006_usage_summaries.sql)。006 重建日/月物化视图并清空刷新覆盖状态，原始事件、通知和刷新审计继续保留。新版 Worker 从在线原始分区重算汇总。
+- 启用请求正文字段采集时，执行 [007_request_body_column.sql](../migrations/doris/upgrades/007_request_body_column.sql)，确认列变更完成后执行 [008_request_body_event_details.sql](../migrations/doris/upgrades/008_request_body_event_details.sql)。
 
 修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：
 
@@ -876,6 +884,6 @@ python3 scripts/doris_schema.py document --database metering_schema_test > docs/
 make test
 ```
 
-文档生成要求 SQL 与目标库的全部关系、列顺序和注释一致，结构不一致的库会拒绝生成。该命令只读取元数据，不读取业务记录。表和列的业务说明以 SQL COMMENT 为准；每个对象的职责和保留策略在生成器中维护。
+文档生成只读取元数据，要求目标库与初始化 SQL 的对象清单、列顺序和注释一致，并校验实体表字段的类型与可空性。字段字典保留 SQL COMMENT 原文，对象职责、查询口径和保留策略在生成器中维护。
 
 相关说明：[数据库初始化](../deploy/doris/README.md)、[Kafka 事件字段](kafka-event-integration-guide.md)、[日/月汇总口径](daily-monthly-summary-design.md)、[协调与恢复协议](doris-summary-coordination.md)。

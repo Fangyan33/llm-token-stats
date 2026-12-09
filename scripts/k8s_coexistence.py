@@ -45,8 +45,6 @@ def checks(h):
     previous_image = h.args.rate_limiter_upgrade_image
     current_image = h.images['counter-service']
     results = {}
-    admin = Reloader(h.args.context, ns, h.filter_name)
-    upstream_stat = f'cluster.outbound|8081||{FIXTURE}.{ns}.svc.cluster.local.upstream_rq_total'
 
     def record(name, requests):
         results[name] = requests
@@ -88,21 +86,26 @@ def checks(h):
             with h.http.open(request, timeout=10) as response:
                 require(response.status == 200, '配置限流规则失败')
 
+    def upstream_hits():
+        return int(h.kubectl('-n', ns, 'exec', 'deployment/' + FIXTURE, '-c', 'fixture', '--',
+                             'wget', '-qO-', 'http://127.0.0.1:8081/test/coexistence-hits'))
+
     def traffic(pod, expected, observed=False):
         identifier = str(uuid.uuid4())
-        before = admin.stats(pod).get(upstream_stat, 0)
+        before = upstream_hits()
         started = time.monotonic()
         with h.forwarding(pod):
             try:
                 status, _, headers = h.request('/v1/chat/completions',
-                    {'model': 'fixture', 'messages': [{'role': 'user', 'content': 'coexistence'}]}, identifier)
+                    {'model': 'fixture', 'test_case': 'coexistence',
+                     'messages': [{'role': 'user', 'content': 'coexistence'}]}, identifier)
             except urllib.error.HTTPError as exc:
                 status, headers = exc.code, exc.headers
                 exc.close()
         require(status == expected, f'{pod}: 预期 HTTP {expected}，实际 HTTP {status}')
         require(bool(headers.get('x-test-body-sha256')) == (status == 200), '业务上游标记与预期不符')
         elapsed = time.monotonic() - started
-        upstream_requests = admin.stats(pod).get(upstream_stat, 0) - before
+        upstream_requests = upstream_hits() - before
         require(upstream_requests == int(expected == 200), f'模型上游请求数不符：{upstream_requests}')
         if observed:
             def row():

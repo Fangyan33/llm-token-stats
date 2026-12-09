@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -76,6 +77,10 @@ func main() {
 		b = append(b, []byte(name)...)
 		out.Write(b)
 	})
+	var coexistenceHits atomic.Uint64
+	http.HandleFunc("GET /test/coexistence-hits", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, coexistenceHits.Load())
+	})
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") })
 	http.HandleFunc("/v1/chat/completions", func(out http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(io.LimitReader(r.Body, 40<<20))
@@ -93,6 +98,9 @@ func main() {
 		if json.Unmarshal(b, &req) != nil {
 			out.WriteHeader(400)
 			return
+		}
+		if req.TestCase == "coexistence" {
+			coexistenceHits.Add(1)
 		}
 		out.Header().Set("x-test-body-sha256", fmt.Sprintf("%x", sha256.Sum256(b)))
 		if req.TestCase == "slow_response" {

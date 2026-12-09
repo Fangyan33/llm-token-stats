@@ -624,12 +624,6 @@ func (r *root) OnClose(token, status uint32) {
 			if !c.closing && !c.failed && (status != 0 || c.head != nil || c.recordHead < len(c.records)) {
 				r.repeatedLog(logsafe.Error, "grpc_stream_closed", "transport_slot", r.transportSlot(c), "grpc_status", strconv.FormatUint(uint64(status), 10), "action", "skip_observation")
 			}
-			// Some Envoy versions keep the native stream registered after
-			// remote close. Remove it while the host's close callback is live,
-			// before the native stream is destroyed and the plugin later unloads.
-			if err := proxywasm.CancelGrpcStream(r.id, token); err != nil && err != types.ErrorStatusNotFound {
-				r.repeatedLog(logsafe.Error, "grpc_cancel_failed", "transport_slot", r.transportSlot(c), "host_status", hostError(err), "action", "skip_observation")
-			}
 			r.releaseChannel(c, "transport_lost")
 			return
 		}

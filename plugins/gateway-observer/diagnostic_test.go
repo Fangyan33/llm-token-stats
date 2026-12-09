@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/proxytest"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
 )
 
@@ -32,16 +31,11 @@ func TestInvalidConfigurationLogsFieldsAndPassesThrough(t *testing.T) {
 	}
 }
 
-func TestRemoteTransportCloseCancelsNativeStreamAndLogsStatus(t *testing.T) {
+func TestTransportCloseRetainsGRPCStatus(t *testing.T) {
 	h, r := testHostAndRoot(t, "", nil, "test", "gateway")
 	selectedRequest(h)
 	c := r.states[1].ch
-	token := c.token
-	proxytest.EmitGrpcClose(r.id, token, 14)
-	calls := proxytest.GrpcCalls()
-	if len(calls) != 1 || calls[0].Token != token || !calls[0].Cancelled || c.token != 0 {
-		t.Fatalf("remote close did not cancel the native stream and release its slot: %+v", calls)
-	}
+	r.OnClose(c.token, 14)
 	r.flushLogs(maxPendingLogs)
 	if !strings.Contains(strings.Join(h.GetErrorLogs(), "\n"), `grpc_status="14"`) {
 		t.Fatal("gRPC status lost")

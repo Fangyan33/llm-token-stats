@@ -153,6 +153,8 @@ kubectl apply -f envoyfilter.yaml
 
 已有旧发行包的集群沿用 `rate-limiter-plugin`、`rate-limiter-counter-service`、`rate-limiter-redis` 及其 Secret、PVC。打包时用 `--rate-limiter-namespace` 指定旧服务所在命名空间。若旧集群直接应用过源码模板，加 `--rate-limiter-legacy-source-names` 以沿用 `rate-limiter`、`counter-service`、`redis-deployment`、`redis-service`、`redis-secret` 和 `redis-pvc`。部署前先核对现网名称、selector、Secret 和 PVC。旧 `token-stats` 若还挂载在网关上，先移除其过滤器并确认活动监听器已更新，再升级 Wasm 下载服务。旧限流 Wasm 使用旧构建方式时只在原代理版本上验证过。跨代理版本升级时先更新 Counter Service 和限流 EnvoyFilter，在原代理上验证 429，再升级代理并启用采集。回到旧发行包前要核对旧 Wasm 与目标代理的兼容性。并发规则 API 和 Redis 格式见[限流组件文档](components/rate-limiter/README.md)。
 
+在本地 `istio/proxyv2:1.14.6` 双插件联测中，Observer 停机后复现了 Envoy 在 gRPC 流清理期间崩溃、网关容器重启。双插件上线需要在目标数据面上通过 Observer 停机、业务继续转发、采集恢复及网关零重启验收。
+
 隔离验收可执行 `make k8s-test-rate-limiter` 和 `make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-coexistence --group coexistence'`。用本地旧发行包镜像跑原地升级时，给共存专项追加 `--rate-limiter-upgrade-image <旧镜像:版本>`。结束后执行 `kubectl --context kind-kind delete namespaces metering-wasm-coexistence`。
 
 

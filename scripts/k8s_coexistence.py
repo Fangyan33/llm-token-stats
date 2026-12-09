@@ -93,8 +93,8 @@ def checks(h):
     def traffic(pod, expected, observed=False):
         identifier = str(uuid.uuid4())
         before = upstream_hits()
-        started = time.monotonic()
         with h.forwarding(pod):
+            started = time.monotonic()
             try:
                 status, _, headers = h.request('/v1/chat/completions',
                     {'model': 'fixture', 'test_case': 'coexistence',
@@ -102,9 +102,11 @@ def checks(h):
             except urllib.error.HTTPError as exc:
                 status, headers = exc.code, exc.headers
                 exc.close()
+            except TimeoutError as exc:
+                raise RuntimeError(f'{pod}: 业务 HTTP 请求超时，预期 {expected}') from exc
+            elapsed = time.monotonic() - started
         require(status == expected, f'{pod}: 预期 HTTP {expected}，实际 HTTP {status}')
         require(bool(headers.get('x-test-body-sha256')) == (status == 200), '业务上游标记与预期不符')
-        elapsed = time.monotonic() - started
         upstream_requests = upstream_hits() - before
         require(upstream_requests == int(expected == 200), f'模型上游请求数不符：{upstream_requests}')
         if observed:
@@ -260,7 +262,8 @@ def checks(h):
         scale('deployment/' + app, 0, app)
         try:
             forwarded = [traffic(pod, 200, observed=True) for pod in pods]
-            require(all(result['elapsed_seconds'] < 8 for result in forwarded), '准入未在时限内放行')
+            slow = [result for result in forwarded if result['elapsed_seconds'] >= 8]
+            require(not slow, f'{app} 停机时业务请求超出 8 秒：{slow}')
             record(app + '_down', forwarded)
         finally:
             scale('deployment/' + app, 1)

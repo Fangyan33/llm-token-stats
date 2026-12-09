@@ -32,7 +32,7 @@ def build_images(h):
         run(['docker', 'pull', redis], timeout=180, capture=False)
     images = [h.images['counter-service'], redis]
     if h.args.rate_limiter_upgrade_image:
-        images.append(h.args.rate_limiter_upgrade_image)
+        images.extend((h.args.rate_limiter_upgrade_image, 'istio/proxyv2:1.13.5'))
     run(['kind', 'load', 'docker-image', *images, '--name', h.args.kind_cluster], timeout=240, capture=False)
 
 
@@ -139,6 +139,17 @@ def checks(h):
             write_json(h.output / ('chain-' + pod + '.json'),
                        wait_for('活动监听器按预期加载过滤器', ordered, 60))
 
+    def select_proxy(version, conversion):
+        image = 'docker.io/istio/proxyv2:' + version
+        patch = {'spec': {'template': {'spec': {'containers': [
+            {'name': 'istio-proxy', 'image': image, 'env': [
+                {'name': 'ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION', 'value': conversion}]}]}}}}
+        h.kubectl('-n', ns, 'patch', 'deployment', GATEWAY, '-p', json.dumps(patch))
+        rollout('deployment/' + GATEWAY)
+        pods = sorted(p['metadata']['name'] for p in h.pods(GATEWAY) if not p['metadata'].get('deletionTimestamp'))
+        require(len(pods) == 2, '共存测试需要两个网关副本')
+        return pods
+
     def reload_limiter():
         return Reloader(h.args.context, ns, LIMITER, rate_limiter=True).reload()['discovery_name']
 
@@ -187,35 +198,43 @@ def checks(h):
     require(observer['spec']['workloadSelector']['labels'] == limiter['spec']['workloadSelector']['labels'] == selector,
             '两个插件的网关选择器不同')
     remove_filter(h.filter_name)
-    h.apply(previous_filter)
-    h.apply(observer)
     scale('deployment/' + GATEWAY, 2)
-    pods = sorted(p['metadata']['name'] for p in h.pods(GATEWAY))
-    require(len(pods) == 2, '共存测试需要两个网关副本')
-    active_observer = Reloader(h.args.context, ns, h.filter_name).reload()['discovery_name']
-    limit(0)
-    active_limiter = reload_limiter()
-    wait_policy_denial(pods)
-    expect_filter_order(pods, active_observer, active_limiter)
-    record('limiter_first', [traffic(pod, 429, observed=True) for pod in pods])
-
     if previous_image:
+        # The historical Wasm imports proc_exit from its command-mode toolchain.
+        # Establish the old policy on its original proxy before upgrading.
+        pods = select_proxy('1.13.5', 'true')
+        h.apply(previous_filter)
+        limit(0)
+        wait_policy_denial(pods)
+        expect_filter_order(pods, None, LIMITER_EXTENSION)
+        record('old_release', [traffic(pod, 429) for pod in pods])
         old_uid = h.get('-n', ns, 'get', 'envoyfilter', LIMITER)['metadata']['uid']
         workload = current['Deployment', COUNTER]
         workload['spec']['template']['metadata'].setdefault('annotations', {})['sidecar.istio.io/inject'] = 'false'
         h.apply(workload)
         rollout('deployment/' + COUNTER)
         h.apply(limiter)
-        active_limiter = reload_limiter()
-        wait_policy_denial(pods)
-        expect_filter_order(pods, active_observer, active_limiter)
+        pods = select_proxy(h.proxy_version, 'false')
         require(h.get('-n', ns, 'get', 'envoyfilter', LIMITER)['metadata']['uid'] == old_uid,
                 '升级重建了限流 EnvoyFilter')
         require(h.get('-n', ns, 'get', 'pvc', REDIS + '-pvc')['metadata']['uid'] == rule_pvc, '升级重建了 Redis PVC')
         actual = h.kubectl('-n', ns, 'exec', 'deployment/' + COUNTER, '--', 'sha256sum',
                           '/root/rate-limiter-plugin.wasm').split()[0]
         require(actual == hashlib.sha256(RATE_LIMITER_WASM.read_bytes()).hexdigest(), '升级后的镜像与独立 Wasm 不一致')
-        record('in_place_upgrade', [traffic(pod, 429, observed=True) for pod in pods])
+    else:
+        h.apply(limiter)
+        limit(0)
+        pods = sorted(p['metadata']['name'] for p in h.pods(GATEWAY))
+        require(len(pods) == 2, '共存测试需要两个网关副本')
+    h.apply(observer)
+    active_observer = Reloader(h.args.context, ns, h.filter_name).reload()['discovery_name']
+    active_limiter = reload_limiter()
+    wait_policy_denial(pods)
+    expect_filter_order(pods, active_observer, active_limiter)
+    record('limiter_first', [traffic(pod, 429, observed=True) for pod in pods])
+    if previous_image:
+        results['in_place_upgrade'] = {'filter_uid': old_uid, 'redis_pvc_uid': rule_pvc, 'wasm_sha256': actual}
+        write_json(h.output / 'coexistence.json', results)
 
     remove_filter(LIMITER)
     expect_filter_order(pods, active_observer, None)
@@ -232,6 +251,7 @@ def checks(h):
     h.apply(observer)
     active_observer = Reloader(h.args.context, ns, h.filter_name).reload()['discovery_name']
     expect_filter_order(pods, active_observer, active_limiter)
+    record('observer_restored', [traffic(pod, 429, observed=True) for pod in pods])
 
     for app in (COUNTER, REDIS):
         scale('deployment/' + app, 0, app)

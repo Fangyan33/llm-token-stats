@@ -266,10 +266,15 @@ class Harness:
         manifest = k8s_integration.infrastructure(self.namespace, partition_fault)
         if direct:
             manifest['items'] = [r for r in manifest['items'] if r['metadata']['name'] == 'llm-token-stats-doris']
-        write_json(self.output / 'infrastructure.json', manifest)
-        self.apply(manifest)
         startup_timeout = getattr(self.args, 'startup_timeout_seconds', None)
         rollout_timeout = startup_timeout or 240
+        if startup_timeout:
+            for resource in manifest['items']:
+                if resource['kind'] == 'Deployment' and resource['metadata']['name'] == 'llm-token-stats-doris':
+                    container = resource['spec']['template']['spec']['containers'][0]
+                    container['env'].append({'name': 'START_TIMEOUT', 'value': str(startup_timeout)})
+        write_json(self.output / 'infrastructure.json', manifest)
+        self.apply(manifest)
         for name in (('doris',) if direct else ('kafka', 'doris', 'kafka-secondary') if partition_fault else ('kafka', 'doris')):
             self.kubectl('-n', self.namespace, 'rollout', 'status', 'deployment/llm-token-stats-' + name,
                          f'--timeout={rollout_timeout}s', timeout=rollout_timeout + 15)

@@ -1,7 +1,11 @@
 """Check the artifact, without executing it or assuming runtime compatibility."""
-import sys
+import argparse
 from pathlib import Path
-b=Path(sys.argv[1]).read_bytes()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('artifact', type=Path)
+parser.add_argument('--rate-limiter', action='store_true')
+args = parser.parse_args()
+b=args.artifact.read_bytes()
 assert b[:8]==b'\x00asm\x01\x00\x00\x00'
 def var(b,i):
  n=s=0
@@ -26,9 +30,16 @@ while i<len(b):
    elif t==1:p+=1;flags,p=var(section,p);_,p=var(section,p);p=var(section,p)[1] if flags&1 else p
    elif t==2:flags,p=var(section,p);_,p=var(section,p);p=var(section,p)[1] if flags&1 else p
    elif t==3:p+=2
-required={'_start','proxy_abi_version_0_2_0','proxy_on_grpc_receive','proxy_on_grpc_close','proxy_on_grpc_receive_initial_metadata','proxy_on_grpc_receive_trailing_metadata','proxy_on_request_body','proxy_on_tick'}
-assert required<=exports, required-exports
-assert {'proxy_grpc_stream','proxy_grpc_send','proxy_grpc_cancel'}<=imports
+required_exports = {'_start', 'proxy_abi_version_0_2_0', 'proxy_on_tick'}
+if args.rate_limiter:
+    required_exports |= {'proxy_on_request_headers', 'proxy_on_http_call_response', 'proxy_on_done'}
+    required_imports = {'proxy_http_call', 'proxy_continue_stream', 'proxy_send_local_response'}
+else:
+    required_exports |= {'proxy_on_grpc_receive', 'proxy_on_grpc_close', 'proxy_on_grpc_receive_initial_metadata',
+                         'proxy_on_grpc_receive_trailing_metadata', 'proxy_on_request_body'}
+    required_imports = {'proxy_grpc_stream', 'proxy_grpc_send', 'proxy_grpc_cancel'}
+assert required_exports <= exports, required_exports - exports
+assert required_imports <= imports, required_imports - imports
 assert not any('sock_' in x for x in imports)
 assert not imports & {'path_open', 'fd_read', 'fd_seek', 'fd_filestat_get', 'fd_prestat_get', 'fd_readdir', 'proc_exit'}, 'filesystem imports are forbidden in the gateway VM'
-print('PASS: Wasm ABI marker, gRPC callbacks/hostcalls, no socket/filesystem/process-exit imports')
+print('PASS: Wasm ABI marker, required callbacks/hostcalls, no socket/filesystem/process-exit imports')

@@ -10,19 +10,29 @@ from gateway_workload import DEFAULT_FILTER_NAME, filter_name, label
 
 WASM = 'type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm'
 ERRORS = ('metering_config_invalid_total', 'metering_gateway_identity_unavailable_total')
+RATE_LIMITER_FILTERS = ('rate-limiter-plugin', 'rate-limiter')
 
 
-def extension(resource):
-    filter_name(resource['metadata']['name'])
+def checked_name(name, rate_limiter):
+    if not rate_limiter:
+        return filter_name(name)
+    if name not in RATE_LIMITER_FILTERS:
+        raise ValueError('限流 EnvoyFilter 必须使用已支持的旧发行包或源码资源名')
+    return name
+
+
+def extension(resource, *, rate_limiter=False):
+    checked_name(resource['metadata']['name'], rate_limiter)
+    plugin = 'rate-limiter-wasm' if rate_limiter else 'gateway-observer'
     patches = resource['spec']['configPatches']
     matches = [(i, p['patch']['value']) for i, p in enumerate(patches)
-               if p['applyTo'] == 'EXTENSION_CONFIG' and p['patch']['value'].get('typed_config', {}).get('config', {}).get('name') == 'gateway-observer']
+               if p['applyTo'] == 'EXTENSION_CONFIG' and p['patch']['value'].get('typed_config', {}).get('config', {}).get('name') == plugin]
     if len(matches) != 1 or matches[0][1].get('typed_config', {}).get('@type') != WASM:
         raise ValueError('过滤器未启用项目 Wasm ECDS；关闭态不需要重推')
     i, value = matches[0]
     config = value['typed_config']['config']
     vm = config['vm_config']
-    if (config.get('name') != 'gateway-observer' or config.get('fail_open') is not True
+    if (config.get('name') != plugin or config.get('fail_open') is not True
             or vm.get('nack_on_code_cache_miss') is not True or 'remote' not in vm['code']):
         raise ValueError('过滤器不符合项目 ECDS fail-open 配置')
     proxies = [patch.get('match', {}).get('proxy') for patch in patches]
@@ -55,9 +65,10 @@ def error_counts(stats):
 
 
 class Reloader:
-    def __init__(self, context, namespace, name, timeout=120):
+    def __init__(self, context, namespace, name, timeout=120, *, rate_limiter=False):
         self.kube = ['kubectl', '--context', context, '--request-timeout=15s', '-n', namespace]
-        self.name, self.timeout = name, timeout
+        self.name, self.timeout = checked_name(name, rate_limiter), timeout
+        self.rate_limiter = rate_limiter
 
     def command(self, *args):
         try:
@@ -96,23 +107,23 @@ class Reloader:
 
     def reload(self):
         resource = self.resource()
-        extension(resource)
+        initial_i, _ = extension(resource, rate_limiter=self.rate_limiter)
         pods = self.pods(resource)
         def identity(p):
             return (p['metadata']['uid'], tuple((c['name'], c.get('restartCount', 0))
                     for c in p.get('status', {}).get('containerStatuses', [])))
         identities = {p['metadata']['name']: identity(p) for p in pods}
         baseline = {name: self.stats(name) for name in identities}
-        initial_i, _ = extension(resource)
         initial_name = resource['spec']['configPatches'][initial_i]['patch']['value']['name']
         if any(not reload_counts(sample, initial_name) for sample in baseline.values()):
             raise ValueError('目标网关缺少 ECDS 指标，请核对 EnvoyFilter 匹配条件和代理版本，并在 proxy.istio.io/config 的 proxyStatsMatcher.inclusionRegexps 中保留 .*extension_config_discovery.* 并完成滚动')
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
-            i, _ = extension(resource)
+            i, _ = extension(resource, rate_limiter=self.rate_limiter)
             revision = uuid.uuid4().hex
             # 独立订阅避免旧 Envoy 跨监听器复用 factory context；不通过重建 VM 重试。
-            discovery = 'llm-token-stats-ecds-' + revision
+            prefix = 'llm-token-stats-rate-limiter-ecds-' if self.rate_limiter else 'llm-token-stats-ecds-'
+            discovery = prefix + revision
             http_i = next(j for j, p in enumerate(resource['spec']['configPatches']) if p['applyTo'] == 'HTTP_FILTER')
             patch = [{'op': 'test', 'path': '/metadata/resourceVersion', 'value': resource['metadata']['resourceVersion']},
                      {'op': 'replace', 'path': f'/spec/configPatches/{i}/patch/value/name', 'value': discovery},
@@ -129,7 +140,8 @@ class Reloader:
                     raise RuntimeError('目标 Pod 已变化，请重新执行重推')
                 samples = {name: self.stats(name) for name in identities}
                 for name, stats in samples.items():
-                    if any(v > error_counts(baseline[name])[k] for k, v in error_counts(stats).items()):
+                    if not self.rate_limiter and any(v > error_counts(baseline[name])[k]
+                                                     for k, v in error_counts(stats).items()):
                         raise RuntimeError('插件配置或运行时身份被拒绝，业务继续透传；请修正后重推')
                 if all(reload_counts(s, discovery) and all(v > 0 for v in reload_counts(s, discovery).values())
                        for s in samples.values()):
@@ -142,17 +154,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--context', required=True)
     p.add_argument('--gateway-namespace', default='istio-system')
-    p.add_argument('--envoyfilter-name', type=filter_name, default=DEFAULT_FILTER_NAME)
+    p.add_argument('--envoyfilter-name')
+    p.add_argument('--rate-limiter', action='store_true', help='重推限流插件，默认操作 rate-limiter-plugin')
     p.add_argument('--timeout-seconds', type=int, default=120)
     args = p.parse_args()
     if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', args.gateway_namespace) or args.timeout_seconds < 1:
         p.error('命名空间或等待时间无效')
     try:
-        result = Reloader(args.context, args.gateway_namespace, args.envoyfilter_name, args.timeout_seconds).reload()
-    except (ValueError, RuntimeError, KeyError) as exc:
+        name = args.envoyfilter_name or (RATE_LIMITER_FILTERS[0] if args.rate_limiter else DEFAULT_FILTER_NAME)
+        result = Reloader(args.context, args.gateway_namespace, name, args.timeout_seconds,
+                          rate_limiter=args.rate_limiter).reload()
+    except (argparse.ArgumentTypeError, ValueError, RuntimeError, KeyError) as exc:
         p.exit(1, str(exc) + '\n')
     print(json.dumps(result, ensure_ascii=False))
-    print('ECDS 已加载；仍须用实际采集请求及事件验证采集效果。')
+    print('ECDS 已加载，请使用实际请求验证插件行为。')
 
 
 if __name__ == '__main__':

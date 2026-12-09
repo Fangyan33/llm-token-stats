@@ -59,7 +59,7 @@ class DistributionTests(unittest.TestCase):
                      + bundle.summary_resources(args, self.images()))
         self.assertTrue(all(item['metadata']['namespace'] == 'isolated' for item in resources))
         pod_images = {item['image'] for item in self.walk(resources) if 'image' in item}
-        self.assertEqual(pod_images, set(self.images().values()) - {self.images()['gateway']})
+        self.assertEqual(pod_images, set(self.images().values()) - {self.images()['gateway'], self.images()['redis']})
         objects = {(item['kind'], item['metadata']['name']) for item in resources}
         self.assertTrue(all(name.startswith('llm-token-stats-') for _, name in objects))
         for item in self.walk(resources):
@@ -227,13 +227,14 @@ class DistributionTests(unittest.TestCase):
                 return original_run(command, **kwargs)
 
             with patch.object(bundle, 'WASM_FILE', wasm_file), \
+                    patch.object(bundle, 'RATE_LIMITER_WASM', wasm_file), \
                     patch.object(bundle, 'resolve_image_tag', return_value='version'), \
                     patch.object(bundle, 'prepare_images', return_value={}), \
                     patch.object(bundle, 'run', side_effect=run):
                 bundle.package(args)
             manifest = json.loads((args.output / 'manifest.json').read_text())
             self.assertEqual(manifest['observer_output_mode'], 'doris')
-            self.assertEqual(manifest['optional_manifests'], {'kafka': 'options/kafka'})
+            self.assertEqual(manifest['optional_manifests'], {'kafka': 'options/kafka', 'rate_limiter': 'options/rate-limiter'})
             def objects(directory):
                 resources = {}
                 for file in sorted(directory.glob('*.yaml')):
@@ -269,13 +270,23 @@ class DistributionTests(unittest.TestCase):
             self.assertIn('  options/kafka/50-observer.yaml\n', (args.output / 'SHA256SUMS').read_text())
             self.assertEqual(manifest['gateway_filter_name'], 'llm-token-stats-envoyfilter-wasm-canary')
             self.assertEqual(manifest['archived_images'], {
-                c: 'llm-token-stats-' + c + ':version' for c in ('observer', 'consumer', 'usage-worker')})
+                c: 'llm-token-stats-' + c + ':version' for c in bundle.PROJECT_COMPONENTS})
             self.assertEqual(manifest['accepted_request_hosts'], ['api.corp.internal'])
             self.assertNotIn('gateway_pods', manifest)
             self.assertEqual(manifest['gateway_selector'], {'app': 'canary', 'istio': 'ingressgateway'})
             filter_path = args.output / 'envoyfilter.yaml'
             self.assertEqual(list(args.output.rglob('envoyfilter*.yaml')), [filter_path])
             self.assertFalse((args.output / 'scripts').exists())
+            limiter_path = args.output / 'options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml'
+            limiter = decode_yaml(limiter_path.read_text())
+            self.assertEqual(limiter['metadata']['namespace'], 'offline-gateway')
+            self.assertEqual(limiter['metadata']['name'], 'rate-limiter-plugin')
+            self.assertEqual(limiter['spec']['priority'], 10)
+            self.assertEqual(limiter['spec']['workloadSelector']['labels'], manifest['gateway_selector'])
+            self.assertEqual(set(manifest['wasm_artifacts']),
+                             {'wasm/gateway-observer-v1.wasm', 'wasm/rate-limiter-plugin.wasm'})
+            for filename, sha in manifest['wasm_artifacts'].items():
+                self.assertEqual(bundle.file_sha256(args.output / filename), sha)
             self.assertIn(bundle.file_sha256(filter_path) + '  envoyfilter.yaml\n',
                           (args.output / 'SHA256SUMS').read_text())
             gateway_config = (args.output / 'gateway-observer.json').read_text()
@@ -335,6 +346,7 @@ class DistributionTests(unittest.TestCase):
                     patch.object(bundle, 'resolve_image_tag', return_value='version'), \
                     patch.object(bundle, 'render_manifests'), \
                     patch.object(bundle, 'render_gateway_filter'), \
+                    patch.object(bundle, 'render_rate_limiter'), \
                     patch.object(bundle, 'prepare_images', return_value={}), \
                     patch.object(bundle, 'run', side_effect=subprocess.CalledProcessError(1, ['docker', 'save'])):
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -355,6 +367,7 @@ class DistributionTests(unittest.TestCase):
                         patch.object(bundle, 'resolve_image_tag', return_value='version'), \
                         patch.object(bundle, 'render_manifests') as render, \
                         patch.object(bundle, 'render_gateway_filter'), \
+                        patch.object(bundle, 'render_rate_limiter'), \
                         patch.object(bundle, 'prepare_images', return_value={}) as prepare, \
                         patch.object(bundle, 'run', side_effect=docker_save) as run:
                     bundle.package(args)
@@ -362,11 +375,11 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(manifest['accepted_request_hosts'], ['model.example.invalid', '*.example.invalid'])
                 readme = args.output / 'README.md'
                 self.assertEqual(readme.read_bytes(), (ROOT / 'README.md').read_bytes())
-                expected = {'observer', 'consumer', 'usage-worker'} | (set(bundle.RUNTIME_IMAGES) if include_dependencies else set())
+                expected = set(bundle.PROJECT_COMPONENTS) | (set(bundle.RUNTIME_IMAGES) if include_dependencies else set())
                 self.assertEqual(set(manifest['archived_images']), expected)
                 self.assertEqual(set(prepare.call_args.args[1]), expected)
                 self.assertEqual(set(run.call_args.args[0][4:]), set(manifest['archived_images'].values()))
-                self.assertEqual(set(render.call_args.args[1]), {'observer', 'consumer', 'usage-worker', *bundle.RUNTIME_IMAGES})
+                self.assertEqual(set(render.call_args.args[1]), {*bundle.PROJECT_COMPONENTS, *bundle.RUNTIME_IMAGES})
                 self.assertEqual(set(manifest['external_images']), set(manifest['images']) - expected)
                 sums = (args.output / 'SHA256SUMS').read_text()
                 self.assertIn(bundle.file_sha256(args.output / 'images/images.tar') + '  images/images.tar', sums)

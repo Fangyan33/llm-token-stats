@@ -24,7 +24,10 @@ BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 ROOT = Path(__file__).resolve().parents[1]
 WASM_FILE = ROOT / 'dist/gateway-observer-v1.wasm'
-RUNTIME_IMAGES = {'kafka': 'apache/kafka:3.9.2', 'doris': 'apache/doris:all-in-one-4.1.3',
+RATE_LIMITER = ROOT / 'components/rate-limiter'
+RATE_LIMITER_WASM = ROOT / 'dist/rate-limiter-plugin.wasm'
+PROJECT_COMPONENTS = ('observer', 'consumer', 'usage-worker', 'counter-service')
+RUNTIME_IMAGES = {'redis': 'redis:8.6.1','kafka': 'apache/kafka:3.9.2', 'doris': 'apache/doris:all-in-one-4.1.3',
                   'gateway': 'istio/proxyv2:1.14.6'}
 
 
@@ -393,6 +396,42 @@ def render_gateway_filter(args, labels, config_path):
     run(command, capture=False)
 
 
+def render_rate_limiter(args, labels, images, output):
+    destination = output / 'options/rate-limiter'
+    destination.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix='limiter-manifests-', dir=output.parent) as staging:
+        command = ['go', 'run', '-buildvcs=false', './rate-limiter/cmd/render-manifests',
+                   '--output', staging, '--namespace', args.rate_limiter_namespace or args.namespace,
+                   '--gateway-namespace', args.gateway_namespace,
+                   '--image', images['counter-service'], '--wasm', str(RATE_LIMITER_WASM)]
+        for key, value in labels.items():
+            command.extend(['--gateway-label', f'{key}={value}'])
+        if args.rate_limiter_legacy_source_names:
+            command.append('--legacy-source-names')
+        subprocess.run(command, cwd=RATE_LIMITER, check=True)
+        for name in ('rate-limiter-redis.yaml', 'rate-limiter-counter-service-deployment.yaml',
+                     'rate-limiter-plugin-envoyfilter.yaml', 'rate-limiter-plugin-config.yaml'):
+            shutil.copyfile(Path(staging) / 'deploy/istio' / name, destination / name)
+    shutil.copy2(RATE_LIMITER / 'scripts/import-service-configs.sh', destination)
+    for script in ('reload_gateway_filter.py', 'gateway_workload.py'):
+        shutil.copyfile(ROOT / 'scripts' / script, destination / script)
+    wasm_dir = output / 'wasm'
+    wasm_dir.mkdir()
+    shutil.copyfile(WASM_FILE, wasm_dir / 'gateway-observer-v1.wasm')
+    shutil.copyfile(RATE_LIMITER_WASM, wasm_dir / 'rate-limiter-plugin.wasm')
+
+
+def build_counter_image(args, image):
+    with tempfile.TemporaryDirectory(prefix='limiter-image-', dir=ROOT / 'dist') as staging:
+        arch = args.platform.split('/')[1]
+        run(['make', '-C', str(RATE_LIMITER), 'counter-service',
+             f'ARCH={arch}', f'VERSION={image.rsplit(":", 1)[1]}', f'OUTPUT_DIR={staging}'], capture=False)
+        shutil.copyfile(RATE_LIMITER_WASM, Path(staging) / RATE_LIMITER_WASM.name)
+        run(['docker', 'build', '--platform', args.platform, '--network', args.build_network,
+             '-f', str(RATE_LIMITER / 'rate-limiter/Dockerfile.counter-service-artifacts'),
+             '-t', image, staging], capture=False)
+
+
 def prepare_images(args, images):
     for name in ('observer', 'consumer', 'usage-worker'):
         if name not in images:
@@ -402,6 +441,8 @@ def prepare_images(args, images):
              '--build-arg', 'HTTP_PROXY', '--build-arg', 'HTTPS_PROXY', '--build-arg', 'NO_PROXY',
              '-f', f'deploy/{name}/Dockerfile',
              '-t', images[name], '.'], capture=False)
+    if 'counter-service' in images:
+        build_counter_image(args, images['counter-service'])
     records = {}
     for image in dict.fromkeys(images.values()):
         try:
@@ -430,13 +471,13 @@ def package(args):
         raise ValueError('输出目录已存在且非空，请通过 PACKAGE_DIR 指定新目录：' + str(target))
     gateway_config = gateway_configuration(args)
     wasm_sha = checksum(WASM_FILE)
+    limiter_sha = checksum(RATE_LIMITER_WASM)
     labels = selector(args.gateway_label)
     tag = resolve_image_tag()
-    images = {'observer': 'llm-token-stats-observer:' + tag, 'consumer': 'llm-token-stats-consumer:' + tag,
-              'usage-worker': 'llm-token-stats-usage-worker:' + tag,
+    images = {**{name: f'llm-token-stats-{name}:{tag}' for name in PROJECT_COMPONENTS},
               **RUNTIME_IMAGES}
     archived_images = images if args.include_dependency_images else {
-        name: images[name] for name in ('observer', 'consumer', 'usage-worker')}
+        name: images[name] for name in PROJECT_COMPONENTS}
     external_images = {name: image for name, image in images.items() if name not in archived_images}
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.metering-package-', dir=target.parent) as directory:
@@ -446,6 +487,7 @@ def package(args):
         config_path = output / 'gateway-observer.json'
         config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
         render_gateway_filter(args, labels, config_path)
+        render_rate_limiter(args, labels, images, output)
         # 配置、工作负载标签、Wasm 校验全部通过后，才构建镜像并导出。
         records = prepare_images(args, archived_images)
         (output / 'images').mkdir()
@@ -456,7 +498,12 @@ def package(args):
                     'archived_images': archived_images, 'external_images': external_images,
                     'image_details': records, 'wasm_sha256': wasm_sha,
                     'doris_migrations': list(MIGRATIONS), 'observer_output_mode': output_mode(args),
-                    'optional_manifests': {'kafka': 'options/kafka'},
+                    'optional_manifests': {'kafka': 'options/kafka', 'rate_limiter': 'options/rate-limiter'},
+                    'wasm_artifacts': {'wasm/gateway-observer-v1.wasm': wasm_sha,
+                                       'wasm/rate-limiter-plugin.wasm': limiter_sha},
+                    'rate_limiter_namespace': args.rate_limiter_namespace or args.namespace,
+                    'rate_limiter_filter_name': ('rate-limiter' if args.rate_limiter_legacy_source_names
+                                                 else 'rate-limiter-plugin'),
                     'namespace': args.namespace, 'gateway_namespace': args.gateway_namespace,
                     'accepted_request_hosts': gateway_config['accepted_request_hosts'],
                     'gateway_selector': labels, 'gateway_filter_name': args.envoyfilter_name,
@@ -474,6 +521,9 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', type=Path, default=ROOT / 'dist/package')
     p.add_argument('--namespace', type=dns_name, default='metering')
+    p.add_argument('--rate-limiter-namespace', type=dns_name, help='限流服务命名空间，默认使用 --namespace')
+    p.add_argument('--rate-limiter-legacy-source-names', action='store_true',
+                   help='升级曾直接应用旧源码模板的部署时沿用原对象名称')
     p.add_argument('--gateway-namespace', type=dns_name, default='istio-system')
     p.add_argument('--envoyfilter-name', type=filter_name, default=DEFAULT_FILTER_NAME)
     p.add_argument('--accepted-request-host', action='append', metavar='HOST',

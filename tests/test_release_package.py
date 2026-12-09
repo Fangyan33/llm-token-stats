@@ -119,7 +119,7 @@ class ReleasePackageTests(unittest.TestCase):
                            check=True, capture_output=True)
             self.assertNotIn('cat ', (output / 'DOWNLOAD.md').read_text())
             self.assertIn('归档镜像：Observer、Consumer。', (output / 'DOWNLOAD.md').read_text())
-            self.assertIn('部署清单仍保留', (output / 'DOWNLOAD.md').read_text())
+            self.assertIn('Redis、Kafka、Doris、Istio proxyv2', (output / 'DOWNLOAD.md').read_text())
             self.assertTrue((root / 'release-notes.md').exists())
             with self.assertRaisesRegex(ValueError, '非空'):
                 release.archive_package('v1.0.0', package, output)

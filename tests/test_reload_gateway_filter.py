@@ -32,6 +32,19 @@ class ReloadTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extension(resource)
 
+    def test_rate_limiter_reload_checks_legacy_names_and_own_plugin(self):
+        resource = self.resource()
+        resource['metadata']['name'] = 'rate-limiter-plugin'
+        config = resource['spec']['configPatches'][0]['patch']['value']['typed_config']['config']
+        with self.assertRaises(ValueError):
+            extension(resource, rate_limiter=True)
+        config['name'] = 'rate-limiter-wasm'
+        self.assertEqual(extension(resource, rate_limiter=True)[0], 0)
+        resource['metadata']['name'] = 'rate-limiter'
+        self.assertEqual(extension(resource, rate_limiter=True)[0], 0)
+        with self.assertRaises(ValueError):
+            Reloader('kind-kind', 'test', 'another-filter', rate_limiter=True)
+
     def test_stats_must_belong_to_requested_extension(self):
         samples = parse_stats('http.extension_config_discovery.llm-token-stats-test.config_reload: 2\n'
                               'extension_config_discovery.http_filter.llm-token-stats-test.config_reload: 3\n'

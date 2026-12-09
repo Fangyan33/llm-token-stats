@@ -35,13 +35,14 @@ Go 使用 `gofmt` 和标准 Tab 缩进，包名保持小写。新 Python 文件�
 - 项目构建的镜像仓库名最后一段必须以 `llm-token-stats-` 开头，例如 `registry/team/llm-token-stats-observer:<tag>`；版本沿用现有 Git tag/commit 规则。官方依赖镜像保留原名。
 - 项目声明的 Kubernetes 对象（包括 Kafka/Doris、ConfigMap、Secret、Job、CronJob、RBAC、Lease、测试辅助对象和 PVC 模板）必须以 `llm-token-stats-` 开头；同步维护选择器、Service DNS、挂载和其他资源引用，确保派生的 Pod/PVC 名称也符合规范。
 - EnvoyFilter 默认名称固定为 `llm-token-stats-envoyfilter-wasm`，不自动添加摘要。同一命名空间多网关独立配置时，渲染和打包通过 `--envoyfilter-name` 显式指定不同名称；自定义名称必须符合前缀规范且为不超过 63 字符的 DNS 标签。启用态、关闭态和版本更新使用相同名称。
+- 合仓迁入的限流 Redis、Counter Service 和 EnvoyFilter 沿用旧发行包 Kubernetes 对象名称。升级直接应用过旧源码清单的部署时，通过显式参数沿用旧对象身份。测试辅助对象和新镜像遵循项目统一前缀。
 - Namespace、用户指定命名空间、已有外部 Istio 资源及 Kubernetes 自动提供的系统对象保留名称。现有源代码目录、文件、二进制及 Wasm 文件名无需改名；协议、topic/group、数据库和指标不因命名规范改名。
 
 ## 测试要求
 
 Go 使用标准 `testing`，文件命名为 `*_test.go`、函数命名为 `TestXxx`；Python 使用 `unittest`。根目录 `go test ./...` 不覆盖独立插件模块。后续开发执行完整 `make test`，并根据当前改动的影响选择相关 E2E，无需每次执行全量端到端测试。当前没有固定覆盖率门槛；行为变更应覆盖对应边界、故障或重放场景。协议变更同步更新 Schema、配置、迁移、合成样例及相关文档。
 
-使用 `python3 scripts/k8s_collection.py test --list-tests` 查看 Go 顶层用例和专项组；通过 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestXxx'` 运行指定用例，`--test` 可重复指定并运行其全部子用例。`--group deployment` 运行部署与扩容验收，`--group ecds` 运行 ECDS 故障与恢复，`--group integration` 运行全部 Go 集成用例；组和用例可组合。不传筛选参数时保留全量入口，仅在明确需要时使用。清理只传相同的集群与命名空间参数，不带筛选参数。
+使用 `python3 scripts/k8s_collection.py test --list-tests` 查看 Go 顶层用例和专项组；通过 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestXxx'` 运行指定用例，`--test` 可重复指定并运行其全部子用例。`--group deployment` 运行部署与扩容验收，`--group ecds` 运行 ECDS 故障与恢复，`--group integration` 运行全部 Go 集成用例；采集组和用例可组合。双插件共存使用独立的 `--group coexistence`，并发限流测试使用 `make k8s-test-rate-limiter`。不传筛选参数时保留采集全量入口，仅在明确需要时使用。清理只传相同的集群与命名空间参数，不带筛选参数。
 
 网关链路变更保留 `make wasm` 的构建和 ABI 检查（`make k8s-test` 已包含）；涉及加载、传输或 fail-open 的改动必须选择对应故障场景。汇总逻辑改动另执行相关 `make summary-test`。验证报告应列出实际运行的组和用例，所选用例必须全部通过，禁止将定向通过称为全量通过；本地通过不代表生产 G0–G5 验收完成。
 

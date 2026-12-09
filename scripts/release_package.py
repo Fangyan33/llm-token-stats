@@ -105,12 +105,12 @@ def archive_package(tag, package_dir, output, max_bytes=ASSET_BYTES):
     parts = split_archive(archive, max_bytes)
     archived_images = manifest.get('archived_images', manifest.get('images', {}))
     labels = {'observer': 'Observer', 'consumer': 'Consumer', 'kafka': 'Kafka',
-              'doris': 'Doris', 'gateway': 'Istio proxyv2'}
+              'doris': 'Doris', 'gateway': 'Istio proxyv2', 'counter-service': 'Counter Service', 'redis': 'Redis'}
     image_note = ('归档镜像：' + '、'.join(labels.get(name, name) for name in archived_images) + '。'
                   if archived_images else '归档镜像见 manifest.json。')
     if manifest.get('external_images'):
-        image_note += ('\nKafka、Doris、Istio proxyv2 镜像不随包提供；Kafka / Doris 的部署清单仍保留。'
-                       '\n部署前需保证节点能够拉取依赖镜像，或已预先导入；继续复用已有 Istio 网关。')
+        external = '、'.join(labels.get(name, name) for name in manifest['external_images'])
+        image_note += f'\n部署前请准备以下外部镜像。{external}。'
     gateway_note = ('Observer 就绪后应用 package/envoyfilter.yaml 启用采集，部署步骤见 package/README.md。'
                     if (package_dir / 'envoyfilter.yaml').is_file() else
                     '可使用 package/gateway-observer.json 独立渲染 EnvoyFilter，步骤见 package/README.md。')
@@ -121,7 +121,7 @@ def archive_package(tag, package_dir, output, max_bytes=ASSET_BYTES):
 
 请下载本 Release 的全部附件到同一空目录。运行平台为 linux/amd64。
 包含已渲染的 Kubernetes 清单。{image_note}
-Wasm 已嵌入 Observer 镜像。目标网关命名空间、工作负载选择器和业务域名见 manifest.json。
+两个 Wasm 见 package/wasm/，也由各自的应用镜像提供下载。限流可通过 package/options/rate-limiter/ 单独启用。目标网关配置见 manifest.json。
 Host 参数省略时默认匹配全部合法 DNS Host；可通过显式名单限制域名。
 {gateway_note}
 单节点基础设施采用开发配置；生产部署仍需完成 G0–G5 验收。

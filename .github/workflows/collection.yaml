@@ -23,3 +23,8 @@ jobs:
             tinygo/tinygo:0.40.1 tinygo build -target=wasi -buildmode=wasi-legacy -scheduler=none \
             -o ../../dist/gateway-observer-v1.wasm .
       - run: python3 scripts/check_wasm_abi.py dist/gateway-observer-v1.wasm
+      - run: |
+          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            -v "$PWD:/src" -w /src tinygo/tinygo:0.40.1 \
+            bash components/rate-limiter/build.sh /src/dist
+      - run: python3 scripts/check_wasm_abi.py dist/rate-limiter-plugin.wasm --rate-limiter

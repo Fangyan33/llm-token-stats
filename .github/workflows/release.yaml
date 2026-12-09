@@ -60,8 +60,9 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp \
-            -v "$GITHUB_WORKSPACE:/src" \
-            -w /src/plugins/gateway-observer tinygo/tinygo:0.40.1 tinygo "$@"
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$PWD" --env GOWORK --env GOFLAGS \
+            tinygo/tinygo:0.40.1 tinygo "$@"
           SH
           chmod +x "$RUNNER_TEMP/release-bin/tinygo"
           echo "$RUNNER_TEMP/release-bin" >> "$GITHUB_PATH"

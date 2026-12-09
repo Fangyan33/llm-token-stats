@@ -101,7 +101,7 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
   PACKAGE_ARGS='--accepted-request-host api.company.com --include-dependency-images'
 ```
 
-`make package` 编译 Wasm、构建 Observer / Consumer / usage-worker 镜像，再通过 `docker save` 将这三个应用镜像保存到 `dist/package/images/images.tar`，默认使用 `linux/amd64`。默认不拉取、不检查、不归档 Kafka、Doris 和 Istio proxyv2 镜像。指定 `--include-dependency-images` 后，额外归档 Kafka 3.9.2、Doris 4.1.3、ECDS 候选评估镜像 Istio proxyv2 1.14.6；缺少的依赖镜像会自动拉取，已有镜像会检查平台。
+`make package` 构建两个 Wasm 和 Observer、Consumer、usage-worker、Counter Service 四个应用镜像。可分别用 `make wasm-observer` 和 `make wasm-limiter` 构建对应插件。两个独立 Wasm 位于 `wasm/`，应用镜像共用 `images/images.tar`，默认平台为 `linux/amd64`。增加 `--include-dependency-images` 时同时归档 Redis 8.6.1、Kafka 3.9.2、Doris 4.1.3 和 Istio proxyv2 1.14.6。
 
 默认部署使用 Doris 直写。Kafka 的 broker、Consumer 和切换配置随包放在 `options/kafka/`。应用镜像归档包含 Consumer，供离线启用 Kafka 选项。默认部署需要在目标节点准备 Doris 镜像，启用 Kafka 时再准备 Kafka 镜像。Istio 复用已有网关。`manifest.json` 记录镜像及可选清单路径。
 
@@ -141,6 +141,20 @@ kubectl apply -f envoyfilter.yaml
 ```
 
 停用采集时在包根目录运行 `kubectl delete -f envoyfilter.yaml`，等待网关同步配置。
+
+### 按需部署并发限流
+
+统一包的 `options/rate-limiter/` 包含限流所需的 Redis、Counter Service 和独立 EnvoyFilter。已有采集可以先按上节部署。只有在需要并发限流时才应用以下清单。
+
+1. 检查 `manifest.json` 中的 `rate_limiter_namespace`、`gateway_namespace` 和 `gateway_selector`。网关侧请求顺序为鉴权、采集、限流、router。核对匹配工作负载和活动监听器中的顺序。
+2. 使用新 Redis 时，在限流服务命名空间创建 `rate-limiter-redis-secret`，用键 `redis-password` 提供实际密码。已有部署复用同一 Secret 和 PVC。按顺序应用 `rate-limiter-redis.yaml` 和 `rate-limiter-counter-service-deployment.yaml`。
+3. 等待 Counter Service 就绪。从管理网络通过 `/config` 或包内 `import-service-configs.sh` 写入 Service 端口规则。确认 `/wasm/rate-limiter-plugin.wasm` 的 SHA-256 与 `manifest.json` 相符，再应用 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。
+4. 关闭了 Agent Wasm 下载转换的网关，可使用包内 `options/rate-limiter/reload_gateway_filter.py` 重推限流 ECDS。运行 `python3 options/rate-limiter/reload_gateway_filter.py --context <目标上下文> --gateway-namespace <网关命名空间> --rate-limiter`。旧源码部署需增加 `--envoyfilter-name rate-limiter`。网关需启用 `.*extension_config_discovery.*` 指标。使用真实路由验证放行及超限 429。单独停用限流可删除限流 EnvoyFilter。回滚限流时同时恢复对应版本的 Counter Service 镜像和 EnvoyFilter，保持 Redis 原卷及配置。Observer 有独立的升级和回滚入口。
+
+已有旧发行包的集群沿用 `rate-limiter-plugin`、`rate-limiter-counter-service`、`rate-limiter-redis` 及其 Secret、PVC。打包时用 `--rate-limiter-namespace` 指定旧服务所在命名空间。若旧集群直接应用过源码模板，加 `--rate-limiter-legacy-source-names` 以沿用 `rate-limiter`、`counter-service`、`redis-deployment`、`redis-service`、`redis-secret` 和 `redis-pvc`。部署前先核对现网名称、selector、Secret 和 PVC。旧 `token-stats` 若还挂载在网关上，先移除其过滤器并确认活动监听器已更新，再升级 Wasm 下载服务。并发规则 API 和 Redis 格式见[限流组件文档](components/rate-limiter/README.md)。
+
+隔离验收可执行 `make k8s-test-rate-limiter` 和 `make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-coexistence --group coexistence'`。用本地旧发行包镜像跑原地升级时，给共存专项追加 `--rate-limiter-upgrade-image <旧镜像:版本>`。结束后执行 `kubectl --context kind-kind delete namespaces metering-wasm-coexistence`。
+
 
 Kafka 的启用方式由打包参数 `--observer-output-mode kafka` 改为部署可选清单。先部署 broker、topic 和 Consumer，最后应用 Observer 的切换配置并重启。若已按环境修改 Observer 参数，将相同修改同步到可选 ConfigMap 后再应用。
 

@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OWNER_KEY = 'app.kubernetes.io/part-of'
 OWNER = 'llm-token-stats-verification'
 RUN_KEY = 'llm-token-stats/test-run-id'
-TEST_GROUPS = ('deployment', 'ecds', 'integration')
+TEST_GROUPS = ('deployment', 'ecds', 'integration', 'coexistence')
 
 
 def select_tests(available, tests=(), groups=()):
@@ -34,7 +34,7 @@ def select_tests(available, tests=(), groups=()):
     if groups - set(TEST_GROUPS):
         raise ValueError('未知测试专项组：' + ', '.join(sorted(groups - set(TEST_GROUPS))))
     full = not tests and not groups
-    selected_groups = set(TEST_GROUPS) if full else groups.copy()
+    selected_groups = set(TEST_GROUPS) - {'coexistence'} if full else groups.copy()
     selected_tests = available if full or 'integration' in groups else tests
     if selected_tests:
         selected_groups.add('integration')
@@ -253,6 +253,8 @@ class Harness:
         write_json(self.output / 'versions.json', {'nodes': nodes, 'istio': versions,
                                                   'test_proxy_image': self.proxy_image})
         names = ['observer', 'consumer', 'fixture', 'gateway-observer-v1.wasm']
+        if 'coexistence' in self.selection['selected_groups']:
+            names.extend(('rate-limiter-plugin.wasm', 'rate-limiter-counter-service'))
         if 'integration' in self.selection['selected_groups']:
             names.append('integration.test')
         for name in names:
@@ -266,16 +268,18 @@ class Harness:
             manifest['items'] = [r for r in manifest['items'] if r['metadata']['name'] == 'llm-token-stats-doris']
         write_json(self.output / 'infrastructure.json', manifest)
         self.apply(manifest)
+        startup_timeout = getattr(self.args, 'startup_timeout_seconds', None)
+        rollout_timeout = startup_timeout or 240
         for name in (('doris',) if direct else ('kafka', 'doris', 'kafka-secondary') if partition_fault else ('kafka', 'doris')):
             self.kubectl('-n', self.namespace, 'rollout', 'status', 'deployment/llm-token-stats-' + name,
-                         '--timeout=240s', timeout=255)
+                         f'--timeout={rollout_timeout}s', timeout=rollout_timeout + 15)
         def ready():
             try:
                 raw = self.sql('SHOW BACKENDS;')
                 return doris_backend_ready(raw)
             except subprocess.CalledProcessError:
                 return False
-        wait_for('Doris BE 就绪', ready, 180)
+        wait_for('Doris BE 就绪', ready, startup_timeout or 180)
         def kafka_ready():
             try:
                 self.kafka('topics', '--list')
@@ -305,6 +309,10 @@ class Harness:
         for images in ((*k8s_integration.IMAGES[:2], self.proxy_image), self.images.values()):
             run(['kind', 'load', 'docker-image', *images, '--name', self.args.kind_cluster],
                 timeout=600, capture=False)
+
+        if 'coexistence' in self.selection['selected_groups']:
+            from k8s_coexistence import build_images
+            build_images(self)
 
     def manifest(self):
         resources = []
@@ -406,12 +414,12 @@ class Harness:
         return dump
 
     @contextlib.contextmanager
-    def forwarding(self, pod_name=None):
+    def forwarding(self, pod_name=None, *, service='llm-token-stats-wasm-gateway'):
         # 让 kubectl 选择空闲端口，进程由本用例持有，退出时必定停止。
-        log_path = self.output / ('port-forward.' + pod_name + '.log' if pod_name else 'port-forward.log')
+        log_path = self.output / ('port-forward.' + (pod_name or service) + '.log')
         with log_path.open('w') as log:
             process = subprocess.Popen([*self.kube, '-n', self.namespace, 'port-forward',
-                                        '--address=127.0.0.1', 'pod/' + pod_name if pod_name else 'service/llm-token-stats-wasm-gateway', ':8080'],
+                                        '--address=127.0.0.1', 'pod/' + pod_name if pod_name else 'service/' + service, ':8080'],
                                        cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, text=True)
             try:
                 def ready():
@@ -620,7 +628,8 @@ class Harness:
         pods = [p for p in self.get('-n', self.namespace, 'get', 'pods')['items']
                 if p['metadata'].get('labels', {}).get('app') in
                 ('llm-token-stats-observer-spool', 'llm-token-stats-consumer', 'llm-token-stats-collection-fixture', 'llm-token-stats-wasm-gateway')]
-        require(len(pods) == 4 + gateway_replicas, '测试 Pod 数量与 Observer/Consumer/fixture/网关副本数不符')
+        app_count = 3 if getattr(self.args, 'observer_output_mode', 'kafka') == 'doris' else 4
+        require(len(pods) == app_count + gateway_replicas, '测试 Pod 数量与 Observer/Consumer/fixture/网关副本数不符')
         for pod in pods:
             statuses = pod['status'].get('containerStatuses', [])
             require(statuses and all(s['ready'] and s['restartCount'] == 0 for s in statuses),
@@ -875,7 +884,7 @@ class Harness:
 
     def run_selected_groups(self, summary):
         groups = self.selection['selected_groups']
-        if 'deployment' in groups or 'ecds' in groups:
+        if set(groups) & {'deployment', 'ecds', 'coexistence'}:
             resource = self.prepare_mesh()
             summary.update(kafka_topic=self.topic, doris_database=self.database)
             if 'deployment' in groups:
@@ -886,7 +895,10 @@ class Harness:
             if 'ecds' in groups:
                 from k8s_ecds import checks
                 self.run_group(summary, 'ecds', lambda: {'ecds_faults': checks(self, resource)})
-            self.verify_pods(gateway_replicas=2 if 'deployment' in groups else 1)
+            if 'coexistence' in groups:
+                from k8s_coexistence import checks
+                self.run_group(summary, 'coexistence', lambda: {'coexistence': checks(self)})
+            self.verify_pods(gateway_replicas=2 if set(groups) & {'deployment', 'coexistence'} else 1)
         if 'integration' in groups:
             self.run_group(summary, 'integration', lambda: {'integration': k8s_integration.run_suite(
                 self, ROOT, MIGRATIONS, render_sql, self.selection['selected_tests'])})
@@ -960,11 +972,20 @@ def main(argv=None, *, action=None):
                         help='选择专项组，可重复指定；integration 表示全部 Go 集成用例')
     parser.add_argument('--observer-output-mode', choices=['kafka', 'doris'], default='kafka')
     parser.add_argument('--list-tests', action='store_true', help='仅列出 Go 顶层用例和专项组，不构建或连接集群')
+    parser.add_argument('--startup-timeout-seconds', type=int, help='覆盖 Doris/Kafka 的启动等待时间')
+    parser.add_argument('--rate-limiter-upgrade-image', help='共存专项使用的本地旧发行包镜像')
     args = parser.parse_args(argv)
+    if 'coexistence' in args.groups and (args.groups != ['coexistence'] or args.tests or args.proxy_version != '1.14.6'):
+        parser.error('coexistence 单独执行，使用 1.14.6 测试代理')
+    if args.rate_limiter_upgrade_image and 'coexistence' not in args.groups:
+        parser.error('--rate-limiter-upgrade-image 只用于 coexistence')
     if args.action != 'test' and (args.tests or args.groups or args.list_tests):
         parser.error('筛选和列举参数仅用于 test，清理只需指定相同的集群与命名空间')
-    if args.observer_output_mode == 'doris' and (args.groups != ['deployment'] or args.tests or args.action != 'test'):
-        parser.error('Doris 直写使用 --observer-output-mode doris --group deployment')
+    if args.startup_timeout_seconds is not None and args.startup_timeout_seconds < 1:
+        parser.error('--startup-timeout-seconds 必须为正整数')
+    if args.observer_output_mode == 'doris' and (args.groups not in (['deployment'], ['coexistence'])
+                                                 or args.tests or args.action != 'test'):
+        parser.error('Doris 直写使用 --observer-output-mode doris --group deployment 或 --group coexistence')
     if args.list_tests:
         if args.tests or args.groups:
             parser.error('--list-tests 不与 --test 或 --group 同用')

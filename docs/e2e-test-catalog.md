@@ -2,7 +2,7 @@
 
 ## Kubernetes 采集端到端测试
 
-统一入口为 `make k8s-test`，使用隔离的 kind/Istio 环境。可通过 `python3 scripts/k8s_collection.py test --list-tests` 列出 36 个 Go 顶层用例和 3 个专项组。用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd'` 运行单个 Go 顶层用例及其全部子用例。通过 `K8S_TEST_ARGS` 传入 `--group integration` 可运行全部 Go 用例，传入 `--group deployment` 或 `--group ecds` 可运行对应专项。不传筛选参数时执行默认 Kafka 模式的全部专项。环境要求和结果位置见 [Kubernetes 测试说明](../docs/kubernetes-collection-test.md)。
+统一入口为 `make k8s-test`，使用隔离的 kind/Istio 环境。可通过 `python3 scripts/k8s_collection.py test --list-tests` 列出 Go 顶层用例和 4 个专项组。用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd'` 运行单个 Go 顶层用例及其全部子用例。通过 `K8S_TEST_ARGS` 传入 `--group integration` 可运行全部 Go 用例，传入 `--group deployment` 或 `--group ecds` 可运行对应专项。不传筛选参数时执行采集全量测试。显式指定 `--group coexistence` 可执行双插件共存，验证两个网关副本的过滤器顺序、本地 429 采集、依赖停机与恢复。追加 `--rate-limiter-upgrade-image` 验证旧镜像和 Redis PVC 的原地升级。并发限流的独立用例通过 `make k8s-test-rate-limiter` 运行，详见[并发限流用例清单](../components/rate-limiter/docs/k8s-e2e-cases.md)。环境要求和结果位置见 [Kubernetes 测试说明](../docs/kubernetes-collection-test.md)。
 
 ### Go 集成用例（36 项）
 

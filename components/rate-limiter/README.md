@@ -1,0 +1,134 @@
+# 并发限流
+
+限流 Wasm 根据网关实际选择的 Kubernetes Service 和端口向 Counter Service 申请租约。Redis 持有规则和租约，长请求在进行中续约，结束后释放。安装、升级和回滚使用[主仓库离线包](../../README.md#按需部署并发限流)。
+
+在此目录运行 `make build` 构建独立限流 Wasm 和 Counter Service，`make image` 组装镜像，`make manifests` 渲染独立部署清单。主仓库 `make test` 同时覆盖限流和共享 Go 模块。真实 Istio 验收用例见[测试清单](docs/k8s-e2e-cases.md)。
+
+## 插件配置
+
+实际生效配置内嵌在 `deploy/istio/rate-limiter-envoyfilter.yaml`，独立示例文件不会自动被插件读取：
+
+```yaml
+# 省略或 [] 表示不按 Host 过滤；按需替换为域名列表。
+domains: []
+# domains:
+#   - api.example.com
+#   - "*.example.org"
+distributed_limit:
+  enabled: true
+  backend: counter_service
+  counter_service:
+    cluster: counter-service
+    acquire_path: /acquire
+    release_path: /release
+    renew_path: /renew
+    timeout_ms: 5000
+    lease_ttl_ms: 30000
+error_response:
+  status_code: 429
+  message: Rate limit exceeded
+```
+
+`domains` 只决定是否调用 Counter Service，不参与额度分组。列表支持精确域名和 `*.` 子域通配，任意一项命中即可；`*.example.org` 匹配各级子域，不包含 `example.org` 本身。省略、null 或空列表保持所有请求进入限流流程。
+
+优先读取 `:authority`，缺失或为空时读取 `Host`；配置和请求均忽略大小写、端口及末尾的域名点。配置了非空列表时，未命中、缺少 Host 或 Host 无法解析均直接转发，不暂停请求、不产生限流调用。空条目、非法类型、任意位置星号和正则语法均为配置错误，记录日志并禁用限流，代理仍正常启动。
+
+`cluster` 指向 Counter Service 的 Envoy cluster，与业务上游的 cluster 不同。`timeout_ms` 控制异步 HTTP 等待，未设置或超过5000ms时使用5000ms；独立看门狗最多每100ms检查一次，恢复仍依赖 Envoy 事件循环正常运行。`lease_ttl_ms` 默认30000ms且必须为正数；续约间隔为TTL的三分之一。TTL是异常回收窗口，不是业务请求的最长时长。
+
+### 服务身份和规则
+
+额度配置只接受 `namespace/name`，例如 `ai/inference`。`port` 必须填写 Service 的 `spec.ports[].port`，不填写 Pod 的 targetPort。例如 `port: 80 → targetPort: 8000`，额度配置应使用80。
+
+VirtualService 的 `destination.host` 可以使用短名或FQDN。位于 `ai` 命名空间的 VirtualService 使用 `host: inference` 时，Istio会解析为 `inference.ai.svc.cluster.local`；Counter Service 将对应 outbound cluster 转为 `ai/inference`。短名称的命名空间由 VirtualService 自身决定。
+
+Counter Service 的 `KUBERNETES_CLUSTER_DOMAIN` 默认 `cluster.local`，可配置其他集群域。仅识别 `outbound|port|subset|service.namespace.svc.<集群域>`；非Kubernetes目标或不能识别的目标正常放行，不访问Redis、不分配租约。
+
+并发按在途 HTTP 请求计数。同一服务端口下，具体 API Key 优先使用自己的独立槽，用满后再申请空 Key 规则定义的共享槽。未携带 Key、Bearer 格式错误、独立规则未配置、已禁用或处于窗口外的请求，直接申请共享槽。
+
+至少有一条规则生效且没有可用槽位时，Counter Service 返回策略拒绝。独立规则和共享规则均未生效时，请求直接放行。规则按请求到达 Counter Service 时的东八区时间生效。配置变更和时段切换影响后续申请，已有请求继续在原池续约和释放。
+
+### 配置管理 API
+
+使用 PUT `/config` 创建或更新规则。先写入服务端口的共享规则，再写入独立规则。
+
+```bash
+curl --fail-with-body -X PUT http://localhost:8080/config \
+  -H 'Content-Type: application/json' \
+  -d '{"service":"ai/inference","port":8000,"max_concurrent":20,"enabled":true}'
+
+curl --fail-with-body -X PUT http://localhost:8080/config \
+  -H 'Content-Type: application/json' \
+  -d '{"service":"ai/inference","port":8000,"api_key":"key001","periods":[{"start":"09:00","end":"18:00","max_concurrent":10}],"enabled":true}'
+```
+
+- `service` 必须为合法的小写 `namespace/name`，不接受裸名称、FQDN或通配符。
+- `port` 必须为 1 至 65535 的整数，`enabled` 必须显式提供布尔值。
+- `periods` 和顶层 `max_concurrent` 二选一。每项上限必须是非负整数，`0` 表示该池此时没有可分配的槽。顶层上限表示全天，也可写为 `"periods": [{"max_concurrent": 20}]`。
+- 时段使用 `HH:mm`，每日重复，含起点、不含终点，支持跨午夜。省略一项的两个时间端点表示全天。拒绝重叠时段、起止相同、只填写一个端点和空数组。未覆盖的时间内该规则不生效。
+- 写入独立规则前须存在同端口的共享配置。共享规则可以禁用。删除共享配置前须先删除该端口的全部独立配置。
+- `api_key` 保持原始字节，不去空格或改大小写。`api_key_hash` 可选，携带时必须严格等于该Key的SHA256小写十六进制摘要。
+- `description` 省略时保留原值，非空字符串覆盖，空字符串清空。字段出现时不接受null；非法写入不会修改Redis。
+- 接口不包含 `domain` 或 `tier` 字段；未知字段和查询参数返回400。
+
+查询、删除使用同一组身份参数：
+
+```bash
+curl --get http://localhost:8080/config \
+  --data-urlencode 'service=ai/inference' --data-urlencode 'port=8000' \
+  --data-urlencode 'api_key=key001'
+
+curl -X DELETE 'http://localhost:8080/config?service=ai/inference&port=8000&api_key=key001'
+curl 'http://localhost:8080/configs?cursor=0&limit=100'
+```
+
+GET `/config` 和 `/configs` 的对象包含 `service`、`port`、`api_key_hash`、`periods`、`enabled`、可选description和更新时间，不返回明文Key。列表只支持cursor/limit；即使某页为空，也要根据返回的cursor继续，直到`"0"`。不存在的单项查询返回404。
+
+编辑具体Key规则时需提供原始Key，不能把查询对象直接PUT回去：查询没有明文Key，返回对象也包含仅供读取的更新时间。批量导入使用JSON数组，每项按PUT契约填写：
+
+```bash
+scripts/import-service-configs.sh -f rules.json -u http://localhost:8080
+```
+
+脚本依赖 jq 和 curl，先导入共享规则，再导入独立规则。失败立即退出，日志省略明文 API Key。完整示例见[并发限流设计](docs/spec/service-concurrency-pools.md)。
+
+### 运行时 API 和 Redis
+
+Wasm 调用 POST `/acquire`：
+
+```json
+{
+  "upstream_cluster": "outbound|8000||inference.ai.svc.cluster.local",
+  "api_key": "key001",
+  "ttl_ms": 30000
+}
+```
+
+`upstream_cluster` 必须为1～1024字节，`ttl_ms`必须为正整数。Wasm读取不到目标、目标为空或过长时直接放行。服务转换全部位于Counter Service，不接受请求中的service/port覆盖转换结果。
+
+成功占用额度返回 `allowed=true`、`lease_id`、`max_concurrent` 和 `current_count`；没有匹配规则或目标不能识别时只返回 `{"allowed":true}`。明确超限返回HTTP200、`allowed=false`、`reason=limit_exceeded`。POST `/renew` 接收 `lease_id`、`ttl_ms`，POST `/release` 接收 `lease_id` 和可选 `api_key`；释放与续约均通过租约指针定位额度池。
+
+```text
+rl:service:config:<namespace/name>:<port>:<sha256(api_key)>  Hash
+rl:service:leases:<namespace/name>:<port>:<sha256(selected_key)>  ZSET
+rl:lease:<lease_id>  String，指向额度池，带TTL
+```
+
+可通过 `REDIS_KEY_PREFIX` 修改默认 `rl:` 前缀。Redis不保存明文API Key。默认规则使用 `sha256("")`，具体Key规则使用请求Key摘要。配置 Hash 保存 periods、enabled、description 和 updated_at。Counter Service 启动后后台检查规则，缺少共享配置的独立规则会记录服务、端口和 Key 摘要，并在运行时跳过。
+
+acquire使用Redis TIME清理过期ZSET成员后判定额度。指针TTL到期不代表ZSET成员自动消失，由下一次acquire清理。release幂等；renew同时延长指针和成员有效期，不复活已经释放或过期的租约。
+
+### 故障放行
+
+业务可用性优先于限流；只允许明确的超限策略拒绝业务。
+
+| 场景 | Counter Service 结果 | 网关行为 |
+| --- | --- | --- |
+| 启用规则明确超限 | HTTP200，allowed=false，limit_exceeded | 按配置拒绝，默认429 |
+| 无启用规则或目标不能识别 | HTTP200，allowed=true，无租约 | 转发，不续约、不释放 |
+| Redis配置字段损坏 | HTTP500，invalid_config | 放行，不回退其他规则或本地限流 |
+| Redis网络故障或超时 | HTTP503，redis_unavailable | 放行 |
+| 调用、解析、续约、释放异常 | 内部错误或无有效结果 | 继续业务请求和响应 |
+
+acquire的Redis连接等待、执行和重试共用500ms预算。Wasm对非200、超时、空体、非法JSON、缺少布尔allowed、未知拒绝原因和超大响应均放行；看门狗恢复暂停请求并忽略迟到拒绝。Counter Service在Redis不可用时仍能启动并提供Wasm下载。
+
+保留ECDS独立加载、Lua透传默认配置、`fail_open: true` 和 `vm_config.nack_on_code_cache_miss: true`。插件业务配置错误记录日志并禁用限流，不阻止监听器就绪。故障放行期间不保证严格并发上限；代理进程或业务上游自身的错误按原有网关行为处理。

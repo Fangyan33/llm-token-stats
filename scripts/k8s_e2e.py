@@ -7,17 +7,22 @@ import concurrent.futures
 import hashlib
 import http.client
 import json
+import re
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
 
 ROOT = Path(__file__).resolve().parents[1]
+COUNTER = "deployment/rate-limiter-e2e-counter-service"
+CLOCK = "/run/rate-limiter-e2e/epoch"
 
 
 def check(condition, detail):
@@ -142,8 +147,10 @@ class Suite:
         service("rate-limiter-e2e-redis", 6379)
         deployment("rate-limiter-e2e-counter-service", {"name": "rate-limiter-e2e-counter-service", "image": self.args.image,
                     "imagePullPolicy": "Never", "env": [{"name": "REDIS_ADDR", "value": "rate-limiter-e2e-redis:6379"}],
+                    "volumeMounts": [{"name": "policy-clock", "mountPath": "/run/rate-limiter-e2e"}],
                     "readinessProbe": {"httpGet": {"path": "/health", "port": 8080},
-                                       "periodSeconds": 2}})
+                                       "periodSeconds": 2}},
+                    volumes=[{"name": "policy-clock", "emptyDir": {}}])
         service("rate-limiter-e2e-counter-service")
         fixture_config = obj("ConfigMap", "rate-limiter-e2e-fixture", data={"server.py": (ROOT / "scripts/e2e_fixture.py").read_text()})
         if self.args.fault_wasm:
@@ -269,6 +276,8 @@ class Suite:
         return ports
 
     def setup(self):
+        if not self.args.loading_only:
+            check(shutil.which("nghttp"), "完整 E2E 需要 nghttp 验证 HTTP/2 串流")
         self.api_server = self.k("config", "view", "--minify", "-o",
                                  "jsonpath={.clusters[0].cluster.server}").strip()
         print(f"E2E 本地集群：{self.args.context} ({self.api_server})", flush=True)
@@ -325,6 +334,7 @@ class Suite:
             if lease:
                 self.release(lease)
             self.delete(self.service, self.key)
+            self.delete(self.service)
 
     def inventory(self):
         data = json.loads(self.k("get", "deployments,envoyfilters,configmaps", "-A", "-o", "json"))
@@ -336,9 +346,17 @@ class Suite:
     def api(self, path, data=None, method=None):
         return request(self.cs, path, method or ("POST" if data is not None else "GET"), data)
 
-    def config(self, service, key="", limit=1, enabled=True, port=8080):
-        response = self.api("/config", {"service": service, "port": port, "api_key": key,
-                            "max_concurrent": limit, "enabled": enabled}, "PUT")
+    def config(self, service, key="", limit=1, enabled=True, port=8080, periods=None):
+        if key:
+            query = "/config?" + urlencode({"service": service, "port": port})
+            if self.api(query)["status"] == 404:
+                self.config(service, enabled=False, port=port)
+        payload = {"service": service, "port": port, "api_key": key, "enabled": enabled}
+        if periods is None:
+            payload["max_concurrent"] = limit
+        else:
+            payload["periods"] = periods
+        response = self.api("/config", payload, "PUT")
         check(response["status"] == 200, response)
 
     def delete(self, service, key="", port=8080):
@@ -374,6 +392,19 @@ class Suite:
     def redis(self, *args):
         return self.k("-n", self.ns, "exec", "deployment/rate-limiter-e2e-redis", "--", "redis-cli", "--raw", *args).strip()
 
+    def set_policy_time(self, when):
+        if when is None:
+            self.k("-n", self.ns, "exec", COUNTER, "--", "rm", "-f", CLOCK)
+        else:
+            epoch = str(int(datetime.fromisoformat(when).timestamp()))
+            self.k("-n", self.ns, "exec", COUNTER, "--", "sh", "-c",
+                   'printf "%s\n" "$1" > "$2.tmp" && mv "$2.tmp" "$2"', "sh", epoch, CLOCK)
+
+    def restart_counter(self):
+        self.k("-n", self.ns, "rollout", "restart", COUNTER)
+        self.k("-n", self.ns, "rollout", "status", COUNTER, "--timeout=60s", timeout=70)
+        self.cs = self.forward("service/rate-limiter-e2e-counter-service", 8080)[0]
+
     def leases(self, service=None, key=None, port=8080):
         service = service or self.service
         key = self.key if key is None else key
@@ -402,8 +433,9 @@ class Suite:
             check(item["service"] == service and item["port"] == 8080 and "domain" not in item and "api_key" not in item, item)
             check(item["api_key_hash"] == hashlib.sha256(b"opaque").hexdigest(), item)
             self.config(service, "opaque", 3)
-            check(self.api(query)["body"]["max_concurrent"] == 3, "更新失败")
+            check(self.api(query)["body"]["periods"] == [{"max_concurrent": 3}], "更新失败")
             self.delete(service, "opaque")
+            self.delete(service)
             check(self.api(query)["status"] == 404, "删除失败")
             return "service/port CRUD、SHA256 和无 domain 响应契约正确"
         self.run_case("CS-服务配置CRUD", crud)
@@ -413,24 +445,25 @@ class Suite:
             key = "import-test-key"
             rule = {"service": service, "port": 8080, "api_key": key, "max_concurrent": 2, "enabled": True}
             source = self.out / "import-rules.json"
-            source.write_text(json.dumps([rule]))
+            source.write_text(json.dumps([rule, {**rule, "api_key": "", "enabled": False}]))
             command = ["bash", str(ROOT / "scripts/import-service-configs.sh"), "-f", str(source), "-u", f"http://127.0.0.1:{self.cs}"]
             result = subprocess.run(command, text=True, capture_output=True, timeout=20)
             check(result.returncode == 0 and key not in result.stdout + result.stderr, result.stdout + result.stderr)
             query = "/config?" + urlencode({"service": service, "port": 8080, "api_key": key})
-            check(self.api(query)["body"]["max_concurrent"] == 2, "导入未生效")
+            check(self.api(query)["body"]["periods"] == [{"max_concurrent": 2}], "导入未生效")
             source.write_text(json.dumps([{**rule, "enabled": "bad"}]))
             result = subprocess.run(command, text=True, capture_output=True, timeout=20)
             check(result.returncode != 0 and key not in result.stdout + result.stderr, result.stdout + result.stderr)
-            check(self.api(query)["body"]["max_concurrent"] == 2, "错误导入修改了已有规则")
+            check(self.api(query)["body"]["periods"] == [{"max_concurrent": 2}], "错误导入修改了已有规则")
             self.delete(service, key)
+            self.delete(service)
             return "JSON规则导入成功，非法规则失败退出且不修改原值，输出无明文Key"
         self.run_case("CS-服务规则导入脚本", import_cli)
 
         def pagination():
             check(self.api("/configs?cursor=0&limit=2")["body"]["configs"] == [], "空页不是空数组")
             for n in range(15):
-                self.config(self.ns + f"/page{n}", "page")
+                self.config(self.ns + f"/page{n}")
             cursor, seen = "0", set()
             for _ in range(100):
                 response = self.api("/configs?" + urlencode({"cursor": cursor, "limit": 2}))
@@ -466,9 +499,10 @@ class Suite:
             self.config(service, "", 1)
             self.config(service, "known", 1)
             key_lease = self.acquire(service, "known")["body"]
-            check(self.acquire(service, "known")["body"].get("reason") == "limit_exceeded", "满额规则错误回退")
-            default_lease = self.acquire(service, "unknown")["body"]
+            default_lease = self.acquire(service, "known")["body"]
             check(default_lease.get("lease_id"), default_lease)
+            check(self.acquire(service, "unknown")["body"].get("reason") == "limit_exceeded", "未知 Key 未共享剩余额度")
+            check(self.acquire(service)["body"].get("reason") == "limit_exceeded", "空 Key 未共享剩余额度")
             self.config(service, "known", 1, enabled=False)
             check(self.acquire(service, "known")["body"].get("reason") == "limit_exceeded", "禁用key未匹配默认额度")
             self.release(key_lease["lease_id"])
@@ -478,7 +512,7 @@ class Suite:
             check(self.acquire(service, "known")["body"] == {"allowed": True}, "全部禁用未放行")
             check(self.acquire(self.ns + "/missing")["body"] == {"allowed": True}, "无规则产生租约")
             check(self.api("/release", {"lease_id": default_lease["lease_id"]})["body"]["released"] is False, "重复释放不幂等")
-            return "key优先、满额不回退、禁用回退、独立额度池和无规则放行通过"
+            return "独立槽优先，满额借用共享，空 Key 和未知 Key 共享，全部规则禁用时放行"
         self.run_case("CS-规则优先级与独立额度池", policies)
 
         def ttl():
@@ -505,6 +539,153 @@ class Suite:
                 check(result["status"] == 200 and result["body"] == {"allowed": True}, result)
             return "非Kubernetes目标不创建租约并正常放行"
         self.run_case("CS-无法识别目标放行", unsupported)
+
+        def period_validation():
+            service = self.ns + "/period-validation"
+            shared = {"service": service, "port": 8080, "enabled": False}
+            independent = {**shared, "enabled": True, "api_key": "known", "max_concurrent": 0}
+            query = "/config?" + urlencode({"service": service, "port": 8080})
+            missing = self.api("/config", independent, "PUT")
+            check(missing["status"] == 400 and missing["body"] ==
+                  {"error": "配置错误，需要先设置无API Key的共享配置"}, missing)
+            valid = [{"start": "22:00", "end": "02:00", "max_concurrent": 0},
+                     {"start": "02:00", "end": "05:00", "max_concurrent": 3}]
+            check(self.api("/config", {**shared, "periods": valid}, "PUT")["status"] == 200, valid)
+            check(self.api("/config", independent, "PUT")["status"] == 200, "禁用的共享配置仍应满足前置条件")
+            before = self.api(query)
+            check(before["status"] == 200 and before["body"]["periods"] == valid, before)
+            check(self.api(query + "&api_key=known")["body"]["periods"] == [{"max_concurrent": 0}],
+                  "查询未将全天零额度转换为 periods")
+            invalid = [
+                {"periods": periods} for periods in (
+                    [], None, [{}], [{"max_concurrent": None}], [{"max_concurrent": -1}],
+                    [{"start": "09:00", "max_concurrent": 2}],
+                    [{"start": "", "end": "", "max_concurrent": 2}],
+                    [{"start": "09:00", "end": "09:00", "max_concurrent": 2}],
+                    [{"start": "9:00", "end": "12:00", "max_concurrent": 2}],
+                    [valid[0], {"start": "01:00", "end": "03:00", "max_concurrent": 3}],
+                    [{"max_concurrent": 1}, valid[0]],
+                )
+            ] + [{"periods": valid, "max_concurrent": 1}]
+            for fields in invalid:
+                response = self.api("/config", {**shared, **fields}, "PUT")
+                check(response["status"] == 400, {"fields": fields, "response": response})
+                check(self.api(query)["body"] == before["body"], "非法时段修改了原配置")
+            check(self.delete(service)["status"] == 409, "独立规则存在时删除了共享配置")
+            check(self.delete(service, "known")["status"] == 200, "删除独立规则失败")
+            check(self.delete(service)["status"] == 200, "删除共享规则失败")
+            return "前置错误与删除冲突准确，查询规范化，12 种非法更新保留原规则"
+        self.run_case("CS-分时规则校验与共享前置", period_validation)
+
+        def config_race():
+            for n in range(20):
+                service = self.ns + f"/race-{n}"
+                self.config(service, enabled=False)
+                payload = {"service": service, "port": 8080, "api_key": "a",
+                           "enabled": False, "max_concurrent": 0}
+                start = threading.Barrier(2)
+
+                def put():
+                    start.wait(timeout=5)
+                    return self.api("/config", payload, "PUT")
+
+                def delete():
+                    start.wait(timeout=5)
+                    return self.delete(service)
+
+                put_future, delete_future = self.pool.submit(put), self.pool.submit(delete)
+                written, deleted = put_future.result(), delete_future.result()
+                query = "/config?" + urlencode({"service": service, "port": 8080})
+                status = (written["status"], deleted["status"])
+                check(status in ((200, 409), (400, 200)), (written, deleted))
+                if status == (400, 200):
+                    check(written["body"] == {"error": "配置错误，需要先设置无API Key的共享配置"}, written)
+                expected = 200 if status == (200, 409) else 404
+                check(self.api(query)["status"] == self.api(query + "&api_key=a")["status"] == expected,
+                      "共享规则与独立规则的最终状态不一致")
+                self.delete(service, "a")
+                self.delete(service)
+            return "真实 Redis 上并发创建独立规则和删除共享规则，20 轮均保持引用一致"
+        self.run_case("CS-共享删除与独立写入竞态", config_race)
+
+        def concurrent_pools():
+            service = self.ns + "/concurrent-pools"
+            self.config(service, limit=5)
+            for key in ("a", "b"):
+                self.config(service, key, limit=1)
+            start = threading.Barrier(40)
+
+            def acquire(key):
+                start.wait(timeout=5)
+                return self.acquire(service, key, ttl=30000)
+
+            leases = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=40) as workers:
+                responses = list(workers.map(acquire, [("", "a", "b")[i % 3] for i in range(40)]))
+            try:
+                for response in responses:
+                    check(response["status"] == 200, response)
+                    result = response["body"]
+                    if result.get("allowed") is True:
+                        leases.append(result["lease_id"])
+                    else:
+                        check(result.get("reason") == "limit_exceeded", result)
+                check(len(set(leases)) == len(leases) == 7, leases)
+                for key, expected in (("", 5), ("a", 1), ("b", 1)):
+                    check(self.leases(service, key) == expected, {"key": key, "expected": expected})
+            finally:
+                for lease in leases:
+                    check(self.release(lease)["body"]["released"], "并发租约释放失败")
+            return "40 次请求共获得 7 个租约，两个独立池各 1 个，共享池 5 个"
+        self.run_case("CS-并发申请独立与共享槽", concurrent_pools)
+
+        def large_limit():
+            service = self.ns + "/large-limit"
+            limit = 2**63 - 1
+            self.config(service, limit=limit)
+            query = "/config?" + urlencode({"service": service, "port": 8080})
+            check(self.api(query)["body"]["periods"] == [{"max_concurrent": limit}], "配置查询丢失精度")
+            response = self.acquire(service)
+            check(response["status"] == 200 and response["body"].get("max_concurrent") == limit, response)
+            check(self.release(response["body"]["lease_id"])["body"]["released"], "释放租约失败")
+            return "64 位最大上限在 HTTP、Redis Lua 和查询中精确往返"
+        self.run_case("CS-最大整数额度往返", large_limit)
+
+        def renew_release():
+            service = self.ns + "/renew-release"
+            self.config(service)
+            lease = self.acquire(service, ttl=3000)["body"]["lease_id"]
+            try:
+                for ttl in (9000, 1000, 3000):
+                    result = self.api("/renew", {"lease_id": lease, "ttl_ms": ttl})
+                    check(result["status"] == 200 and result["body"].get("renewed") is True, result)
+                    check(int(self.redis("PTTL", "rl:lease:" + lease)) > 6000, "重复续约缩短了 TTL")
+            finally:
+                self.release(lease)
+
+            for _ in range(10):
+                lease = self.acquire(service, ttl=30000)["body"]["lease_id"]
+                start = threading.Barrier(2)
+
+                def renew():
+                    start.wait(timeout=5)
+                    return self.api("/renew", {"lease_id": lease, "ttl_ms": 30000})
+
+                def release():
+                    start.wait(timeout=5)
+                    return self.release(lease)
+
+                renewing, releasing = self.pool.submit(renew), self.pool.submit(release)
+                renewed, released = renewing.result(), releasing.result()
+                check(renewed["status"] == 200 and (renewed["body"].get("renewed") is True
+                      or renewed["body"].get("reason") == "lease_not_found"), renewed)
+                check(released["status"] == 200 and released["body"].get("released") is True, released)
+                check(self.redis("EXISTS", "rl:lease:" + lease) == "0" and self.leases(service, "") == 0,
+                      "并发续约恢复了已释放的租约")
+                result = self.api("/renew", {"lease_id": lease, "ttl_ms": 30000})
+                check(result["status"] == 200 and result["body"].get("reason") == "lease_not_found", result)
+            return "短 TTL 续约保留已延长的租约，10 轮续约与释放并发均清除租约"
+        self.run_case("CS-重复续约与释放竞态", renew_release)
 
     def gateway_cases(self):
         self.config(self.service, self.key)
@@ -551,9 +732,36 @@ class Suite:
                 check(held.result()["status"] == 200, "无头请求异常")
                 self.idle(key="")
             finally:
-                self.delete(self.service)
+                self.config(self.service, enabled=False)
             return "缺少凭据、非法头和未知key共用默认池，具体key独立"
         self.run_case("GW-服务端口默认额度", default_pool)
+
+        def shared_overflow():
+            self.config(self.service, periods=[{"max_concurrent": 1}])
+            holder = self.acquire(self.service, self.key, ttl=120000)["body"]["lease_id"]
+            try:
+                self.control(clear=True)
+                overflow = self.pool.submit(self.gateway, 0, None, self.key, {"stream": True, "hold_seconds": 4})
+                try:
+                    eventually(lambda: self.leases(key="") == 1)
+                    check(self.leases() == 1, "借用共享槽的请求重复占用了独立槽")
+                    check(self.gateway(pod=1, key=self.key)["status"] == 429, "两池均满时未拒绝")
+                    check(self.gateway(pod=1)["status"] == 429, "空 Key 未与借用请求争用共享池")
+                    check(overflow.result()["status"] == 200, "借用共享槽的 SSE 异常")
+                    self.idle(key="")
+                    check(self.gateway(pod=1, key=self.key)["status"] == 200, "共享槽释放后未恢复")
+                finally:
+                    overflow.result(timeout=10)
+                    self.idle(key="")
+            finally:
+                self.release(holder)
+                self.config(self.service, enabled=False)
+            return "两个副本网关验证独立槽优先、借用共享槽、两池满时 429 及释放后恢复"
+        self.run_case("GW-独立槽满后借用共享槽", shared_overflow)
+
+        self.timed_pool_cases()
+        self.orphan_rule_case()
+        self.http2_pool_case()
 
         def isolation():
             identities = [(self.service, 8081, "/port"), (self.ns + "/rate-limiter-e2e-fixture-alt", 8080, "/other"), (self.peer_ns + "/rate-limiter-e2e-fixture", 8080, "/peer")]
@@ -623,7 +831,7 @@ class Suite:
             redis_key = f"rl:service:config:{self.service}:8080:" + hashlib.sha256(key.encode()).hexdigest()
             self.config(self.service, "", 100)
             try:
-                for field in ("enabled", "max_concurrent"):
+                for field in ("enabled", "periods"):
                     for value in (None, "garbage", "TRUE", "0", "1.5"):
                         self.config(self.service, key)
                         if value is None:
@@ -637,7 +845,8 @@ class Suite:
                         check(self.leases(key=key) == 0 and self.leases(key="") == 0, "损坏配置产生计数")
                 return "10种损坏配置内部500，网关业务200，不回退或创建租约"
             finally:
-                self.delete(self.service, key);self.delete(self.service)
+                self.delete(self.service, key)
+                self.config(self.service, enabled=False)
         self.run_case("GW-损坏规则fail-open", corrupt)
 
         def direct_response():
@@ -658,6 +867,196 @@ class Suite:
                 self.idle()
             return "上游自身429/500/503及响应体原样透传，acquire明确允许"
         self.run_case("GW-上游错误原样透传", upstream_errors)
+
+    def timed_pool_cases(self):
+        shared_periods = [
+            {"start": "22:00", "end": "02:00", "max_concurrent": 2},
+            {"start": "02:00", "end": "05:00", "max_concurrent": 0},
+        ]
+        independent_periods = [{"start": "01:00", "end": "03:00", "max_concurrent": 1}]
+
+        def config_periods():
+            self.config(self.service, periods=shared_periods)
+            self.config(self.service, self.key, periods=independent_periods)
+
+        def reset():
+            self.set_policy_time(None)
+            self.config(self.service, enabled=False)
+            self.config(self.service, self.key, 1)
+
+        def midnight():
+            config_periods()
+            evidence = []
+            try:
+                samples = [
+                    ("2026-12-07T13:59:59+00:00", self.key, 200, None),
+                    ("2026-12-07T14:00:00+00:00", self.key, 200, 2),
+                    ("2026-12-07T15:59:59+00:00", self.key, 200, 2),
+                    ("2026-12-07T16:00:00+00:00", self.key, 200, 2),
+                    ("2026-12-07T16:59:59+00:00", self.key, 200, 2),
+                    ("2026-12-07T17:00:00+00:00", self.key, 200, 1),
+                    ("2026-12-07T18:00:00+00:00", self.key, 200, 1),
+                    ("2026-12-07T18:00:00+00:00", None, 429, None),
+                    ("2026-12-07T19:00:00+00:00", self.key, 429, None),
+                    ("2026-12-07T21:00:00+00:00", self.key, 200, None),
+                ]
+                for when, key, status, limit in samples:
+                    self.idle()
+                    self.idle(key="")
+                    self.set_policy_time(when)
+                    self.control(clear=True)
+                    response = self.gateway(pod=1, key=key)
+                    events = self.events("acquire", upstream_cluster=self.cluster())
+                    check(len(events) == 1, events)
+                    policy = json.loads(events[0]["body"])
+                    evidence.append({"utc": when, "status": response["status"], "policy": policy})
+                    check(response["status"] == status and events[0]["status"] == 200, evidence[-1])
+                    if status == 429:
+                        check(policy.get("allowed") is False and policy.get("reason") == "limit_exceeded", policy)
+                    elif limit is None:
+                        check(policy == {"allowed": True}, policy)
+                    else:
+                        check(policy.get("lease_id") and policy.get("max_concurrent") == limit, policy)
+            finally:
+                self.save("policy-midnight.json", evidence)
+                reset()
+            return "东八区跨日窗口、起止秒、独立排班、零额度及窗口外放行通过"
+        self.run_case("GW-东八区跨午夜分时边界", midnight)
+
+        def downgrade():
+            config_periods()
+            streams = []
+            try:
+                self.set_policy_time("2026-12-07T17:59:59+00:00")
+                self.control(clear=True)
+                for pod, limit in ((0, 1), (1, 2)):
+                    streams.append(self.pool.submit(self.gateway, pod, None, self.key,
+                                                    {"stream": True, "hold_seconds": 8}))
+                    events = eventually(lambda: len(found := self.events("acquire", api_key=self.key)) > pod and found)
+                    lease = json.loads(events[-1]["body"])
+                    check(lease.get("max_concurrent") == limit and lease.get("lease_id"), lease)
+                    check(self.leases(key="" if pod else self.key) == 1, "SSE 未占用预期池")
+                lease_ids = [json.loads(event["body"])["lease_id"] for event in events]
+                pointers = [self.redis("GET", "rl:lease:" + lease) for lease in lease_ids]
+                expected = [
+                    f"rl:service:leases:{self.service}:8080:" + hashlib.sha256(key.encode()).hexdigest()
+                    for key in (self.key, "")
+                ]
+                check(pointers == expected, pointers)
+                self.set_policy_time("2026-12-07T18:00:00+00:00")
+                self.control(clear=True)
+                for key in (self.key, None):
+                    check(self.gateway(key=key)["status"] == 429, "降为 0 后仍接收新请求")
+                for lease, pointer in zip(lease_ids, expected):
+                    renews = eventually(lambda: len(found := self.events("renew", lease_id=lease)) >= 4 and found)
+                    check(all(event["status"] == 200 and json.loads(event["body"]).get("renewed")
+                              for event in renews), renews)
+                    check(self.redis("GET", "rl:lease:" + lease) == pointer, "变更时段后租约脱离原池")
+                for stream in streams:
+                    response = stream.result()
+                    check(response["status"] == 200 and "[DONE]" in response["raw"], response)
+                self.idle()
+                self.idle(key="")
+                check(self.gateway(key=self.key)["status"] == 200, "独立槽释放后未恢复")
+                check(self.gateway()["status"] == 429, "共享额度仍应为零")
+                self.save("policy-downgrade.json", {"leases": lease_ids, "pointers": pointers,
+                          "events": request(self.fixture, "/control")["body"]["events"]})
+            finally:
+                for stream in streams:
+                    stream.result(timeout=15)
+                reset()
+            return "共享额度 2→0，两个既有 SSE 超过原 TTL 仍在原池续约并结束，新请求按新时段准入"
+        self.run_case("GW-时段降额后原槽续约", downgrade)
+
+    def orphan_rule_case(self):
+        def orphan():
+            port = 8081
+            key = "orphan-e2e-key"
+            bad_enabled = "malformed-e2e-key"
+            bad_period = "bad-window-e2e-key"
+            hashes = {key: hashlib.sha256(key.encode()).hexdigest() for key in (key, bad_enabled, bad_period)}
+            redis_key = {key: f"rl:service:config:{self.service}:{port}:{digest}" for key, digest in hashes.items()}
+            self.redis("HSET", redis_key[key], "enabled", "true", "max_concurrent", "1")
+            self.redis("HSET", redis_key[bad_enabled], "enabled", "bad")
+            self.redis("HSET", redis_key[bad_period], "enabled", "true",
+                       "periods", '[{"start":null,"end":null,"max_concurrent":"1"}]')
+            streams = []
+            try:
+                self.restart_counter()
+
+                def warnings():
+                    logs = self.k("-n", self.ns, "logs", COUNTER)
+                    reasons = {key: "配置错误，需要先设置无API Key的共享配置",
+                               bad_enabled: "enabled must be true or false", bad_period: "invalid period times"}
+                    found = []
+                    for name, reason in reasons.items():
+                        entry = next((line for line in logs.splitlines() if hashes[name] in line and reason in line
+                                      and self.service in line and "port=8081" in line and "当前规则不生效" in line), None)
+                        if entry is None:
+                            return None
+                        found.append(entry)
+                    check(all(name not in "\n".join(found) for name in hashes), found)
+                    return found
+
+                self.save("orphan-rule-startup.log", "\n".join(eventually(warnings, 15)) + "\n")
+                self.control(clear=True)
+                check(self.gateway(key=key, path="/port")["status"] == 200, "孤立规则阻断业务")
+                before = self.events("acquire", upstream_cluster=self.cluster(port=port), api_key=key)
+                check(len(before) == 1 and json.loads(before[0]["body"]) == {"allowed": True}, before)
+                self.config(self.service, enabled=False, port=port)
+                check(self.delete(self.service, port=port)["status"] == 409, "共享规则仍被引用时删除成功")
+                streams.append(self.pool.submit(self.gateway, 0, None, key,
+                                                {"stream": True, "hold_seconds": 4}, None, "/port"))
+                eventually(lambda: self.leases(key=key, port=port) == 1)
+                check(self.gateway(pod=1, key=key, path="/port")["status"] == 429, "补齐共享配置后未激活")
+                response = streams[0].result()
+                check(response["status"] == 200 and "[DONE]" in response["raw"], response)
+                self.idle(key=key, port=port)
+                self.save("orphan-rule-traffic.json", self.events("acquire", upstream_cluster=self.cluster(port=port)))
+            finally:
+                for stream in streams:
+                    stream.result(timeout=15)
+                for name in hashes:
+                    self.delete(self.service, name, port)
+                self.delete(self.service, port=port)
+            return "重启实测三条无效规则的告警；孤立规则先放行，补齐共享配置后即时限流"
+        self.run_case("GW-启动孤立规则告警与补齐恢复", orphan)
+
+    def http2_pool_case(self):
+        def http2():
+            self.config(self.service, limit=1)
+            self.config(self.service, self.key, limit=2)
+            body = self.out / "http2-request.json"
+            body.write_text(json.dumps({"stream": True, "hold_seconds": 5}))
+            command = ["nghttp", "-nv", "-m", "4", "-d", str(body),
+                       "-H", ":authority: " + self.host, "-H", "authorization: Bearer " + self.key,
+                       "-H", "content-type: application/json",
+                       f"http://127.0.0.1:{self.gw[0][0]}/v1/chat/completions"]
+            frames_path = self.out / "http2-frames.log"
+            try:
+                with frames_path.open("w") as log:
+                    client = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+                    try:
+                        eventually(lambda: self.leases() == 2 and self.leases(key="") == 1, 4)
+                    finally:
+                        try:
+                            client.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            client.kill()
+                            client.wait()
+                            raise
+                frames = frames_path.read_text()
+                statuses = re.findall(r"recv \(stream_id=(\d+)\) :status: (\d+)", frames)
+                check(client.returncode == 0 and frames.count("Connected") == 1, frames)
+                check(len({stream for stream, _ in statuses}) == 4
+                      and sorted(status for _, status in statuses) == ["200", "200", "200", "429"], statuses)
+                self.idle()
+                self.idle(key="")
+            finally:
+                self.config(self.service, enabled=False)
+                self.config(self.service, self.key, limit=1)
+            return "同一连接的四个 HTTP/2 流占两个独立槽和一个共享槽，第四个返回 429"
+        self.run_case("GW-单连接HTTP2并发流", http2)
 
     def apply_domains(self, domains):
         self.domains = domains
@@ -963,9 +1362,7 @@ class Suite:
             self.run_case("FAULT-Redis停机网关放行", gateway_response)
 
             def startup_without_redis():
-                self.k("-n", self.ns, "rollout", "restart", "deployment/rate-limiter-e2e-counter-service")
-                self.k("-n", self.ns, "rollout", "status", "deployment/rate-limiter-e2e-counter-service", "--timeout=60s", timeout=70)
-                self.cs = self.forward("service/rate-limiter-e2e-counter-service", 8080)[0]
+                self.restart_counter()
                 conn = http.client.HTTPConnection("127.0.0.1", self.cs, timeout=10)
                 try:
                     conn.request("GET", "/wasm/rate-limiter-plugin.wasm")
@@ -982,8 +1379,9 @@ class Suite:
             self.k("-n", self.ns, "scale", "deployment/rate-limiter-e2e-redis", "--replicas=1")
             self.k("-n", self.ns, "rollout", "status", "deployment/rate-limiter-e2e-redis", "--timeout=90s", timeout=100)
             # 测试 Redis 使用临时数据，恢复后重新初始化以验证恢复路径。
-            eventually(lambda: self.api("/config", {"service": self.service, "port": 8080, "api_key": self.key,
-                "max_concurrent": 1, "enabled": True}, "PUT")["status"] == 200, 30)
+            eventually(lambda: self.api("/config", {"service": self.service, "port": 8080,
+                "max_concurrent": 1, "enabled": False}, "PUT")["status"] == 200, 30)
+            self.config(self.service, self.key)
 
         def recovery():
             check(self.gateway(key=self.key)["status"] == 200, "Redis 恢复后请求失败")

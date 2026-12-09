@@ -29,6 +29,9 @@ func main() {
 	})
 	defer client.Close()
 	log.Printf("configured redis at %s; connections are established on demand", redisAddr)
+	auditCtx, stopAudit := context.WithCancel(context.Background())
+	defer stopAudit()
+	go checkStoredConfigs(auditCtx, client)
 
 	clusterDomain := getEnv("KUBERNETES_CLUSTER_DOMAIN", "cluster.local")
 	if !models.ValidClusterDomain(clusterDomain) {
@@ -84,6 +87,7 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
+	stopAudit()
 
 	log.Println("shutting down server...")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -93,6 +97,23 @@ func main() {
 		log.Fatalf("server shutdown error: %v", err)
 	}
 	log.Println("server stopped")
+}
+
+func checkStoredConfigs(ctx context.Context, client *redis.Client) {
+	for ctx.Err() == nil {
+		err := client.AuditConfigs(ctx, func(service string, port int, hash string, err error) {
+			log.Printf("WARNING service=%q port=%d api_key_hash=%q 当前规则不生效，原因=%v", service, port, hash, err)
+		})
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		log.Printf("WARNING 规则检查未完成，原因=%v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 func getEnv(key, defaultValue string) string {

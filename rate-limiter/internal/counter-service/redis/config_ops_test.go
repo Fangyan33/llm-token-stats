@@ -47,6 +47,7 @@ func TestSetGetConfig(t *testing.T) {
 	}
 
 	// Set
+	seedDisabledShared(t, client, cfg.Service)
 	err := client.SetConfig(context.Background(), cfg)
 	assert.NoError(t, err)
 	assert.True(t, s.Exists("rl:service:config:ai/inference:8000:"+sha256Hex(cfg.APIKey)))
@@ -59,7 +60,7 @@ func TestSetGetConfig(t *testing.T) {
 
 	assert.Equal(t, cfg.Service, got.Service)
 	assert.Equal(t, sha256Hex(cfg.APIKey), got.APIKeyHash)
-	assert.Equal(t, cfg.MaxConcurrent, got.MaxConcurrent)
+	assert.Equal(t, cfg.EffectivePeriods(), got.Periods)
 	assert.Equal(t, cfg.Enabled, got.Enabled)
 	assert.Equal(t, cfg.Description, got.Description)
 	assert.Greater(t, got.UpdatedAt, int64(0))
@@ -75,7 +76,8 @@ func TestDeleteConfig(t *testing.T) {
 		Enabled:       true,
 	}
 
-	_ = client.SetConfig(context.Background(), cfg)
+	seedDisabledShared(t, client, cfg.Service)
+	require.NoError(t, client.SetConfig(context.Background(), cfg))
 
 	err := client.DeleteConfig(context.Background(), cfg.Service, cfg.Port, cfg.APIKey)
 	assert.NoError(t, err)
@@ -97,12 +99,13 @@ func TestListConfigs(t *testing.T) {
 	}
 
 	for _, cfg := range cfgs {
-		_ = client.SetConfig(context.Background(), cfg)
+		seedDisabledShared(t, client, cfg.Service)
+		require.NoError(t, client.SetConfig(context.Background(), cfg))
 	}
 
 	result, err := client.ListConfigs(context.Background(), "rl:service:config:*", 0, 100)
 	require.NoError(t, err)
-	assert.Len(t, result.Configs, 3)
+	assert.Len(t, result.Configs, 6)
 
 	// 验证内容
 	found := 0

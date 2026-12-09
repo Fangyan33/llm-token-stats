@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"rate-limiter-wasm/rate-limiter/internal/counter-service/models"
 	"rate-limiter-wasm/rate-limiter/internal/counter-service/redis"
@@ -22,6 +25,9 @@ func NewConfigHandler(client *redis.Client) *ConfigHandler {
 
 // ServeHTTP 实现 http.Handler，支持多种方法
 func (h *ConfigHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
 	switch r.Method {
 	case http.MethodPut:
 		h.handlePutConfig(w, r)
@@ -57,6 +63,10 @@ func (h *ConfigHandler) handlePutConfig(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := h.redisClient.SetConfig(r.Context(), cfg); err != nil {
+		if errors.Is(err, redis.ErrSharedConfigRequired) {
+			h.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		h.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -94,6 +104,10 @@ func (h *ConfigHandler) handleDeleteConfig(w http.ResponseWriter, r *http.Reques
 	}
 
 	if err := h.redisClient.DeleteConfig(r.Context(), service, port, apiKey); err != nil {
+		if errors.Is(err, redis.ErrSharedConfigInUse) {
+			h.writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		h.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

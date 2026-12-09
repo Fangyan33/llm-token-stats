@@ -14,11 +14,13 @@ import (
 func TestConfigWriteValidationDoesNotMutateRedis(t *testing.T) {
 	acquire, _, mr := setupTestHandler(t)
 	configs := NewConfigHandler(acquire.redisClient)
+	setTestConfig(t, acquire.redisClient, "ai/inference", "", 1, false)
 	original := `{"service":"ai/inference","port":8000,"api_key":"known","max_concurrent":2,"enabled":true,"description":"original"}`
 	require.Equal(t, 200, serviceRequest(configs, http.MethodPut, "/config", original).Code)
 	key := testConfigKey("ai/inference", "known")
 	before, err := acquire.redisClient.Rdb().HGetAll(context.Background(), key).Result()
 	require.NoError(t, err)
+	keys := mr.Keys()
 	cases := map[string]any{
 		"missing enabled": nil, "null enabled": nil, "string enabled": "true", "number enabled": 1,
 		"bad hash": "wrong", "empty hash": "", "null hash": nil, "number hash": 1,
@@ -51,7 +53,7 @@ func TestConfigWriteValidationDoesNotMutateRedis(t *testing.T) {
 			after, err := acquire.redisClient.Rdb().HGetAll(context.Background(), key).Result()
 			require.NoError(t, err)
 			require.Equal(t, before, after)
-			require.Equal(t, []string{key}, mr.Keys())
+			require.ElementsMatch(t, keys, mr.Keys())
 		})
 	}
 	for _, body := range []string{original + ` {}`, original + ` null`, original + ` garbage`} {
@@ -70,13 +72,14 @@ func TestConfigWriteValidationDoesNotMutateRedis(t *testing.T) {
 func TestConfigViewsHashGuardAndNormalizedCRUD(t *testing.T) {
 	acquire, _, mr := setupTestHandler(t)
 	configs := NewConfigHandler(acquire.redisClient)
+	setTestConfig(t, acquire.redisClient, "ai/inference", "", 1, false)
 	payload := map[string]any{"service": "ai/inference", "port": 8000, "api_key": "Known key ", "api_key_hash": models.HashAPIKey("Known key "), "enabled": true, "max_concurrent": 2, "description": "保留描述"}
 	body, err := json.Marshal(payload)
 	require.NoError(t, err)
 	result := serviceRequest(configs, http.MethodPut, "/config", string(body))
 	require.Equal(t, 200, result.Code, result.Body.String())
 	key := testConfigKey("ai/inference", "Known key ")
-	require.Equal(t, []string{key}, mr.Keys())
+	keys := mr.Keys()
 	fields, err := acquire.redisClient.Rdb().HGetAll(context.Background(), key).Result()
 	require.NoError(t, err)
 	require.NotContains(t, fields, "api_key")
@@ -96,14 +99,15 @@ func TestConfigViewsHashGuardAndNormalizedCRUD(t *testing.T) {
 		Configs []map[string]any `json:"configs"`
 	}
 	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &page))
-	require.Len(t, page.Configs, 1)
+	require.Len(t, page.Configs, 2)
 	require.NotContains(t, page.Configs[0], "api_key")
 	listed, err := json.Marshal(page.Configs[0])
 	require.NoError(t, err)
 	require.Equal(t, 400, serviceRequest(configs, http.MethodPut, "/config", string(listed)).Code)
 	require.Equal(t, 400, serviceRequest(configs, http.MethodPut, "/config", get.Body.String()).Code)
-	require.Equal(t, []string{key}, mr.Keys(), "query round-trip must not create a domain rule")
+	require.ElementsMatch(t, keys, mr.Keys(), "query round-trip must not create a domain rule")
 	require.Equal(t, 200, serviceRequest(configs, http.MethodDelete, "/config?service=ai/inference&port=8000&api_key=Known+key+", "").Code)
+	require.Equal(t, 200, serviceRequest(configs, http.MethodDelete, "/config?service=ai/inference&port=8000", "").Code)
 	require.Empty(t, mr.Keys())
 	// Empty-key views can round-trip because their hash correctly identifies a domain rule.
 	hash := models.HashAPIKey("")
@@ -132,7 +136,7 @@ func TestDescriptionOmittedPreservesAndExplicitEmptyClears(t *testing.T) {
 }
 
 func TestCorruptRedisConfigIsNotReportedAsDisabled(t *testing.T) {
-	for _, field := range []string{"enabled", "max_concurrent"} {
+	for _, field := range []string{"enabled", "periods"} {
 		for _, value := range []string{"<missing>", "garbage", "TRUE", "0", "1.5"} {
 			t.Run(field+"/"+value, func(t *testing.T) {
 				acquire, _, mr := setupTestHandler(t)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -37,6 +38,9 @@ var (
 
 // Acquire 执行原子获取并发槽位（调用 Lua acquire_with_config）
 func (c *Client) Acquire(ctx context.Context, req models.ServiceAcquireRequest) (*AcquireResult, error) {
+	if req.ReceivedAt.IsZero() {
+		req.ReceivedAt = time.Now()
+	}
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
@@ -56,7 +60,8 @@ func (c *Client) Acquire(ctx context.Context, req models.ServiceAcquireRequest) 
 		c.Key(fmt.Sprintf("service:leases:%s:%d:%s", req.Service, req.Port, defaultHash)),
 	}
 
-	args := []interface{}{req.TTLMS, leaseID}
+	localTime := req.ReceivedAt.In(chinaTime)
+	args := []interface{}{req.TTLMS, leaseID, localTime.Hour()*60 + localTime.Minute()}
 
 	result, err := c.rdb.Eval(ctx, GetAcquireScript(), keys, args...).Result()
 	if err != nil {
@@ -71,10 +76,15 @@ func (c *Client) Acquire(ctx context.Context, req models.ServiceAcquireRequest) 
 		return nil, fmt.Errorf("script returned non-string: %T", result)
 	}
 
-	var res AcquireResult
-	if err := json.Unmarshal([]byte(jsonStr), &res); err != nil {
+	var reply struct {
+		AcquireResult
+		MaxConcurrent int `json:"max_concurrent,string"`
+	}
+	if err := json.Unmarshal([]byte(jsonStr), &reply); err != nil {
 		return nil, fmt.Errorf("unmarshal acquire result: %w", err)
 	}
+	res := reply.AcquireResult
+	res.MaxConcurrent = reply.MaxConcurrent
 
 	if !res.Allowed {
 		switch res.Reason {
@@ -89,6 +99,8 @@ func (c *Client) Acquire(ctx context.Context, req models.ServiceAcquireRequest) 
 
 	return &res, nil
 }
+
+var chinaTime = time.FixedZone("UTC+08:00", 8*60*60)
 
 func (c *Client) configKey(service string, port int, hash string) string {
 	return c.Key(fmt.Sprintf("service:config:%s:%d:%s", service, port, hash))

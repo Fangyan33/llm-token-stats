@@ -42,6 +42,8 @@ func TestServiceConfigAndLeaseFlow(t *testing.T) {
 	released := serviceRequest(release, "POST", "/release", fmt.Sprintf(`{"lease_id":%q}`, lease.LeaseID))
 	require.Equal(t, 200, released.Code)
 	require.Contains(t, released.Body.String(), `"released":true`)
+	require.Equal(t, 409, serviceRequest(configs, "DELETE", "/config?service=ai/inference&port=8000", "").Code)
+	require.Equal(t, 200, serviceRequest(configs, "DELETE", "/config?service=ai/inference&port=8000&api_key=disabled", "").Code)
 	require.Equal(t, 200, serviceRequest(configs, "DELETE", "/config?service=ai/inference&port=8000", "").Code)
 	require.Equal(t, 404, serviceRequest(configs, "GET", "/config?service=ai/inference&port=8000", "").Code)
 	unmetered := serviceRequest(acquire, "POST", "/acquire", `{"upstream_cluster":"outbound|8000||inference.ai.svc.cluster.local","ttl_ms":30000}`)

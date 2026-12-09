@@ -13,6 +13,8 @@ import (
 
 const acquireTimeout = 500 * time.Millisecond
 
+var acquireTime = time.Now
+
 // AcquireHandler 处理 POST /acquire 请求
 type AcquireHandler struct {
 	redisClient   *redis.Client
@@ -30,6 +32,7 @@ func NewAcquireHandlerWithClusterDomain(client *redis.Client, clusterDomain stri
 
 // ServeHTTP 实现 http.Handler 接口
 func (h *AcquireHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	receivedAt := acquireTime()
 	if r.Method != http.MethodPost {
 		h.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -59,7 +62,9 @@ func (h *AcquireHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 所有连接等待、命令执行和重试共用一个预算，预留 HTTP 响应时间。
 	ctx, cancel := context.WithTimeout(r.Context(), acquireTimeout)
 	defer cancel()
-	result, err := h.redisClient.Acquire(ctx, models.ServiceAcquireRequest{Service: service, Port: port, APIKey: req.APIKey, TTLMS: req.TTLMS})
+	result, err := h.redisClient.Acquire(ctx, models.ServiceAcquireRequest{
+		Service: service, Port: port, APIKey: req.APIKey, TTLMS: req.TTLMS, ReceivedAt: receivedAt,
+	})
 	if err != nil {
 		status := http.StatusInternalServerError
 		reason := "internal_error"

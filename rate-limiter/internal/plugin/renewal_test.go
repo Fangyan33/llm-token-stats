@@ -270,6 +270,8 @@ func testLongRequestThroughCounterService(t *testing.T, defaultOnly bool) {
 	apiKey := "key001"
 	if defaultOnly {
 		apiKey = ""
+	} else {
+		require.NoError(t, client.SetConfig(context.Background(), models.RateLimitConfig{Service: "ai/inference", Port: 8000}))
 	}
 	require.NoError(t, client.SetConfig(context.Background(), models.RateLimitConfig{
 		Service: "ai/inference", Port: 8000, APIKey: apiKey, MaxConcurrent: 1, Enabled: true,

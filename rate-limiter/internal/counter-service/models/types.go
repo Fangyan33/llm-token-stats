@@ -1,6 +1,9 @@
 package models
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // AcquireRequest is the Wasm wire contract; service identity is resolved server-side.
 type AcquireRequest struct {
@@ -11,10 +14,11 @@ type AcquireRequest struct {
 
 // ServiceAcquireRequest is internal and cannot be supplied through the HTTP API.
 type ServiceAcquireRequest struct {
-	Service string
-	Port    int
-	APIKey  string
-	TTLMS   int64
+	Service    string
+	Port       int
+	APIKey     string
+	TTLMS      int64
+	ReceivedAt time.Time
 }
 
 func (r *ServiceAcquireRequest) Validate() error {
@@ -77,8 +81,9 @@ type RenewResult struct {
 type RateLimitConfig struct {
 	Service        string
 	Port           int
-	APIKey         string // Empty selects the service-port default rule; never persisted in Redis.
+	APIKey         string // Empty selects the service-port shared rule; never persisted in Redis.
 	MaxConcurrent  int
+	Periods        []Period
 	Enabled        bool
 	Description    string
 	DescriptionSet bool // An explicit empty description clears the stored value.
@@ -86,13 +91,13 @@ type RateLimitConfig struct {
 
 // ConfigView deliberately has no plaintext API key field.
 type ConfigView struct {
-	Service       string `json:"service"`
-	Port          int    `json:"port"`
-	APIKeyHash    string `json:"api_key_hash"`
-	MaxConcurrent int    `json:"max_concurrent"`
-	Enabled       bool   `json:"enabled"`
-	Description   string `json:"description,omitempty"`
-	UpdatedAt     int64  `json:"updated_at,omitempty"`
+	Service     string   `json:"service"`
+	Port        int      `json:"port"`
+	APIKeyHash  string   `json:"api_key_hash"`
+	Periods     []Period `json:"periods"`
+	Enabled     bool     `json:"enabled"`
+	Description string   `json:"description,omitempty"`
+	UpdatedAt   int64    `json:"updated_at,omitempty"`
 }
 
 // Validate 验证 AcquireRequest
@@ -119,8 +124,12 @@ func (c *RateLimitConfig) Validate() error {
 	if err := ValidateService(c.Service, c.Port); err != nil {
 		return err
 	}
-	if c.MaxConcurrent <= 0 {
-		return ErrInvalidLimit
+	return ValidatePeriods(c.EffectivePeriods())
+}
+
+func (c *RateLimitConfig) EffectivePeriods() []Period {
+	if c.Periods == nil {
+		return []Period{{MaxConcurrent: c.MaxConcurrent}}
 	}
-	return nil
+	return c.Periods
 }

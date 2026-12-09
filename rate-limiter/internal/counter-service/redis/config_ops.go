@@ -3,42 +3,98 @@ package redis
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
 	"rate-limiter-wasm/rate-limiter/internal/counter-service/models"
 )
 
-// SetConfig 创建或更新限流配置
+var (
+	ErrSharedConfigRequired = errors.New("配置错误，需要先设置无API Key的共享配置")
+	ErrSharedConfigInUse    = errors.New("配置错误，请先删除该服务端口的独立配置")
+)
+
+// SetConfig validates the complete rule before replacing its periods in Redis.
 func (c *Client) SetConfig(ctx context.Context, cfg models.RateLimitConfig) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-
-	key := c.configKey(cfg.Service, cfg.Port, hashAPIKey(cfg.APIKey))
-
-	fields := map[string]interface{}{
-		"max_concurrent": cfg.MaxConcurrent,
-		"enabled":        strconv.FormatBool(cfg.Enabled),
-		"updated_at":     time.Now().Unix(),
+	periods, err := encodePeriods(cfg.EffectivePeriods())
+	if err != nil {
+		return err
 	}
 
+	key := c.configKey(cfg.Service, cfg.Port, hashAPIKey(cfg.APIKey))
+	fields := map[string]interface{}{
+		"periods":    string(periods),
+		"enabled":    strconv.FormatBool(cfg.Enabled),
+		"updated_at": time.Now().Unix(),
+	}
 	if cfg.Description != "" {
 		fields["description"] = cfg.Description
 	}
 
-	_, err := c.rdb.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+	write := func(pipe goredis.Pipeliner) {
 		pipe.HSet(ctx, key, fields)
+		pipe.HDel(ctx, key, "max_concurrent")
 		if cfg.DescriptionSet && cfg.Description == "" {
 			pipe.HDel(ctx, key, "description")
 		}
-		return nil
-	})
-	return err
+	}
+	if cfg.APIKey == "" {
+		_, err := c.rdb.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			write(pipe)
+			return nil
+		})
+		return err
+	}
+
+	shared := c.configKey(cfg.Service, cfg.Port, hashAPIKey(""))
+	version := c.configWriteVersionKey(cfg.Service, cfg.Port)
+	return c.watchConfig(ctx, func(tx *goredis.Tx) error {
+		exists, err := tx.Exists(ctx, shared).Result()
+		if err != nil {
+			return err
+		}
+		if exists == 0 {
+			return ErrSharedConfigRequired
+		}
+		// Check the target type before executing the transaction. A wrong-type
+		// HSET inside MULTI would not roll back the other Redis commands.
+		if _, err := tx.HGetAll(ctx, key).Result(); err != nil {
+			return err
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			write(pipe)
+			pipe.Set(ctx, version, uuid.NewString(), 0)
+			return nil
+		})
+		return err
+	}, shared, key)
+}
+
+func (c *Client) configWriteVersionKey(service string, port int) string {
+	return c.Key(fmt.Sprintf("service:config-version:%s:%d", service, port))
+}
+
+func (c *Client) watchConfig(ctx context.Context, fn func(*goredis.Tx) error, keys ...string) error {
+	for attempt := 0; attempt < 8; attempt++ {
+		err := c.rdb.Watch(ctx, fn, keys...)
+		if !errors.Is(err, goredis.TxFailedErr) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return goredis.TxFailedErr
 }
 
 // GetConfig 获取单个配置
@@ -63,13 +119,23 @@ func configView(service string, port int, hash string, fields map[string]string)
 	if fields["enabled"] != "true" && fields["enabled"] != "false" {
 		return nil, fmt.Errorf("%w: enabled must be true or false", ErrInvalidConfig)
 	}
-	limit, err := strconv.Atoi(fields["max_concurrent"])
-	if err != nil || limit <= 0 || strconv.Itoa(limit) != fields["max_concurrent"] {
-		return nil, fmt.Errorf("%w: max_concurrent must be a positive integer", ErrInvalidConfig)
+	var periods []models.Period
+	if raw, exists := fields["periods"]; exists {
+		var err error
+		periods, err = decodePeriods(raw)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		limit, err := strconv.Atoi(fields["max_concurrent"])
+		if err != nil || limit <= 0 || strconv.Itoa(limit) != fields["max_concurrent"] {
+			return nil, fmt.Errorf("%w: max_concurrent must be a positive integer", ErrInvalidConfig)
+		}
+		periods = []models.Period{{MaxConcurrent: limit}}
 	}
 	updatedAt, _ := strconv.ParseInt(fields["updated_at"], 10, 64)
 	return &models.ConfigView{
-		Service: service, Port: port, APIKeyHash: hash, MaxConcurrent: limit,
+		Service: service, Port: port, APIKeyHash: hash, Periods: periods,
 		Enabled: fields["enabled"] == "true", Description: fields["description"], UpdatedAt: updatedAt,
 	}, nil
 }
@@ -80,15 +146,89 @@ func (c *Client) DeleteConfig(ctx context.Context, service string, port int, api
 		return err
 	}
 	key := c.configKey(service, port, hashAPIKey(apiKey))
-	return c.rdb.Del(ctx, key).Err()
+	if apiKey != "" {
+		return c.rdb.Del(ctx, key).Err()
+	}
+
+	version := c.configWriteVersionKey(service, port)
+	return c.watchConfig(ctx, func(tx *goredis.Tx) error {
+		// Scan also catches rules written before the shared-rule prerequisite.
+		// Any concurrent independent write changes version and invalidates EXEC.
+		pattern := redisGlobLiteral(c.configKey(service, port, "")) + "*"
+		iter := tx.Scan(ctx, 0, pattern, 100).Iterator()
+		for iter.Next(ctx) {
+			if iter.Val() != key {
+				return ErrSharedConfigInUse
+			}
+		}
+		if err := iter.Err(); err != nil {
+			return err
+		}
+		_, err := tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			pipe.Del(ctx, key, version)
+			return nil
+		})
+		return err
+	}, key, version)
 }
 
-// ListConfigs 批量查询配置（使用 Lua 脚本分页）
+var globEscaper = strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[", "]", "\\]")
+
+func redisGlobLiteral(value string) string {
+	return globEscaper.Replace(value)
+}
+
 type ConfigListResult struct {
 	Cursor  string              `json:"cursor"`
 	Configs []models.ConfigView `json:"configs"`
 }
 
+// Redis Lua numbers use doubles. Keep the limit as decimal text in storage
+// and in Lua replies so Go can round-trip every supported integer exactly.
+type storedPeriod struct {
+	Start string `json:"start,omitempty"`
+	End   string `json:"end,omitempty"`
+	Limit string `json:"max_concurrent"`
+}
+
+func encodePeriods(periods []models.Period) ([]byte, error) {
+	stored := make([]storedPeriod, 0, len(periods))
+	for _, period := range periods {
+		stored = append(stored, storedPeriod{period.Start, period.End, strconv.Itoa(period.MaxConcurrent)})
+	}
+	return json.Marshal(stored)
+}
+
+func decodePeriods(raw string) ([]models.Period, error) {
+	var stored []map[string]string
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return nil, fmt.Errorf("%w: malformed periods", ErrInvalidConfig)
+	}
+	periods := make([]models.Period, 0, len(stored))
+	for _, fields := range stored {
+		rawLimit := fields["max_concurrent"]
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || strconv.Itoa(limit) != rawLimit {
+			return nil, fmt.Errorf("%w: invalid period limit", ErrInvalidConfig)
+		}
+		start, hasStart := fields["start"]
+		end, hasEnd := fields["end"]
+		if hasStart || hasEnd {
+			if len(fields) != 3 || start == "" || end == "" {
+				return nil, fmt.Errorf("%w: invalid period times", ErrInvalidConfig)
+			}
+		} else if len(fields) != 1 {
+			return nil, fmt.Errorf("%w: invalid period field", ErrInvalidConfig)
+		}
+		periods = append(periods, models.Period{Start: start, End: end, MaxConcurrent: limit})
+	}
+	if err := models.ValidatePeriods(periods); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	return periods, nil
+}
+
+// ListConfigs 批量查询配置（使用 Lua 脚本分页）。
 func (c *Client) ListConfigs(ctx context.Context, pattern string, cursor uint64, count int64) (*ConfigListResult, error) {
 	if count <= 0 {
 		count = 100
@@ -122,16 +262,11 @@ func (c *Client) ListConfigs(ctx context.Context, pattern string, cursor uint64,
 	configs := make([]models.ConfigView, 0, len(page))
 	for _, item := range page {
 		key := item["key"]
-		identity := strings.TrimPrefix(key, c.Key("service:config:"))
-		parts := strings.Split(identity, ":")
-		if len(parts) != 3 {
-			return nil, fmt.Errorf("%w: malformed config key", ErrInvalidConfig)
+		service, port, hash, err := c.parseConfigKey(key)
+		if err != nil {
+			return nil, err
 		}
-		port, err := strconv.Atoi(parts[1])
-		if err != nil || strconv.Itoa(port) != parts[1] || models.ValidateService(parts[0], port) != nil || len(parts[2]) != 64 {
-			return nil, fmt.Errorf("%w: malformed config key", ErrInvalidConfig)
-		}
-		view, err := configView(parts[0], port, parts[2], item)
+		view, err := configView(service, port, hash, item)
 		if err != nil {
 			return nil, err
 		}
@@ -142,4 +277,22 @@ func (c *Client) ListConfigs(ctx context.Context, pattern string, cursor uint64,
 		Cursor:  raw.Cursor,
 		Configs: configs,
 	}, nil
+}
+
+func (c *Client) parseConfigKey(key string) (string, int, string, error) {
+	identity := strings.TrimPrefix(key, c.Key("service:config:"))
+	parts := strings.Split(identity, ":")
+	malformed := fmt.Errorf("%w: malformed config key", ErrInvalidConfig)
+	if identity == key || len(parts) != 3 {
+		return "", 0, "", malformed
+	}
+	port, err := strconv.Atoi(parts[1])
+	digest, hashErr := hex.DecodeString(parts[2])
+	if hashErr != nil || len(digest) != 32 || strings.ToLower(parts[2]) != parts[2] {
+		return parts[0], port, "", malformed
+	}
+	if err != nil || strconv.Itoa(port) != parts[1] || models.ValidateService(parts[0], port) != nil {
+		return parts[0], port, parts[2], malformed
+	}
+	return parts[0], port, parts[2], nil
 }

@@ -28,9 +28,15 @@ func setupTestRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 	return s, client
 }
 
+func seedDisabledShared(t *testing.T, client *redis.Client, service string) {
+	t.Helper()
+	require.NoError(t, client.SetConfig(context.Background(), models.RateLimitConfig{Service: service, Port: 8000}))
+}
+
 func TestAcquire_ExactMatch(t *testing.T) {
 	s, client := setupTestRedis(t)
 	apiKeyHash := sha256Hex("key001")
+	seedDisabledShared(t, client, "ai/inference")
 
 	// 准备精确配置
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "max_concurrent", "5")
@@ -75,6 +81,7 @@ func TestAcquire_ConfigNotFound(t *testing.T) {
 func TestAcquire_APIKeyDisabled(t *testing.T) {
 	s, client := setupTestRedis(t)
 	apiKeyHash := sha256Hex("key001")
+	seedDisabledShared(t, client, "ai/inference")
 
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "max_concurrent", "5")
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "enabled", "false")
@@ -93,6 +100,7 @@ func TestAcquire_APIKeyDisabled(t *testing.T) {
 func TestAcquire_LimitExceeded(t *testing.T) {
 	s, client := setupTestRedis(t)
 	apiKeyHash := sha256Hex("key001")
+	seedDisabledShared(t, client, "ai/inference")
 
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "max_concurrent", "2")
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "enabled", "true")
@@ -126,6 +134,7 @@ func TestAcquire_LimitExceeded(t *testing.T) {
 func TestRelease_Success(t *testing.T) {
 	s, client := setupTestRedis(t)
 	apiKeyHash := sha256Hex("key001")
+	seedDisabledShared(t, client, "ai/inference")
 
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "max_concurrent", "5")
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "enabled", "true")
@@ -149,6 +158,7 @@ func TestRelease_Success(t *testing.T) {
 func TestAcquire_LeaseExpiredAutoRecovery(t *testing.T) {
 	s, client := setupTestRedis(t)
 	apiKeyHash := sha256Hex("key001")
+	seedDisabledShared(t, client, "ai/inference")
 
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "max_concurrent", "1")
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "enabled", "true")
@@ -179,6 +189,7 @@ func TestAcquire_LeaseExpiredAutoRecovery(t *testing.T) {
 func TestRelease_Idempotent(t *testing.T) {
 	s, client := setupTestRedis(t)
 	apiKeyHash := sha256Hex("key001")
+	seedDisabledShared(t, client, "ai/inference")
 
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "max_concurrent", "5")
 	s.HSet("rl:service:config:ai/inference:8000:"+apiKeyHash, "enabled", "true")

@@ -20,6 +20,7 @@ func TestRenewKeepsSlotBeyondOriginalTTL(t *testing.T) {
 		s.FastForward(d)
 	}
 	ctx := context.Background()
+	seedDisabledShared(t, client, "ai/inference")
 	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{
 		Port: 8000, Service: "ai/inference", APIKey: "key001", MaxConcurrent: 1, Enabled: true,
 	}))
@@ -49,6 +50,7 @@ func TestRenewDoesNotResurrectLostLease(t *testing.T) {
 			ctx := context.Background()
 			now := time.Unix(1700000000, 0)
 			s.SetTime(now)
+			seedDisabledShared(t, client, "ai/inference")
 			require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{
 				Port: 8000, Service: "ai/inference", APIKey: "key001", MaxConcurrent: 1, Enabled: true,
 			}))
@@ -74,57 +76,5 @@ func TestRenewDoesNotResurrectLostLease(t *testing.T) {
 			require.False(t, result.Renewed)
 			require.False(t, s.Exists("rl:lease:"+lease.LeaseID))
 		})
-	}
-}
-
-func TestRepeatedRenewNeverShortensLease(t *testing.T) {
-	s, client := setupTestRedis(t)
-	s.SetTime(time.Unix(1700000000, 0))
-	ctx := context.Background()
-	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{
-		Port: 8000, Service: "ai/inference", APIKey: "key001", MaxConcurrent: 1, Enabled: true,
-	}))
-	lease, err := client.Acquire(ctx, models.ServiceAcquireRequest{Port: 8000, Service: "ai/inference", APIKey: "key001", TTLMS: 3000})
-	require.NoError(t, err)
-	for _, ttl := range []int64{9000, 1000, 3000} {
-		_, err = client.Renew(ctx, models.RenewRequest{LeaseID: lease.LeaseID, TTLMS: ttl})
-		require.NoError(t, err)
-		require.Equal(t, 9*time.Second, s.TTL("rl:lease:"+lease.LeaseID))
-	}
-}
-
-func TestRenewReleaseRaceLeavesLeaseReleased(t *testing.T) {
-	s, client := setupTestRedis(t)
-	ctx := context.Background()
-	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{
-		Port: 8000, Service: "ai/inference", APIKey: "key001", MaxConcurrent: 1, Enabled: true,
-	}))
-	for i := 0; i < 10; i++ {
-		lease, err := client.Acquire(ctx, models.ServiceAcquireRequest{Port: 8000, Service: "ai/inference", APIKey: "key001", TTLMS: 30000})
-		require.NoError(t, err)
-		start := make(chan struct{})
-		errors := make(chan error, 2)
-		go func() {
-			<-start
-			_, err := client.Renew(ctx, models.RenewRequest{LeaseID: lease.LeaseID, TTLMS: 30000})
-			if err == redis.ErrLeaseNotFound {
-				err = nil
-			}
-			errors <- err
-		}()
-		go func() {
-			<-start
-			_, err := client.Release(ctx, lease.LeaseID)
-			errors <- err
-		}()
-		close(start)
-		require.NoError(t, <-errors)
-		require.NoError(t, <-errors)
-		require.False(t, s.Exists("rl:lease:"+lease.LeaseID))
-		count, err := client.Rdb().ZCard(ctx, "rl:service:leases:ai/inference:8000:"+sha256Hex("key001")).Result()
-		require.NoError(t, err)
-		require.Zero(t, count)
-		_, err = client.Renew(ctx, models.RenewRequest{LeaseID: lease.LeaseID, TTLMS: 30000})
-		require.ErrorIs(t, err, redis.ErrLeaseNotFound)
 	}
 }

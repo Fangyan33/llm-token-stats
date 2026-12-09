@@ -4,22 +4,24 @@ Istio E2E 使用本地 Kubernetes 集群，当前为本机 kind 集群 `kind`，
 
 脚本在本地集群中创建独立命名空间，复用现有 Istio 控制面，运行两个测试网关副本、当前限流 WASM 插件（使用 `--rate-limiter-only`）、Counter Service 和临时 Redis。HTTP/SSE 上游由测试 fixture 提供；透明代理把正常 acquire/release/renew 转发给真实 Counter Service，并为故障用例注入 500、503、非法 JSON 和超时。
 
-依赖 Python 3 标准库、kubectl，以及已有的 Kubernetes/Istio 集群。本次执行环境为 Kubernetes 1.22.17、Istio 1.13.5。`token-stats` 已废弃、停止维护；限流专项不部署该插件，也不要求 `extraStatTags`。原完整入口仅为保留现状，已废弃的统计用例不属于本轮验收。
+依赖 Python 3 标准库、kubectl，以及已有的 Kubernetes/Istio 集群。完整测试还需安装 `nghttp` 命令以验证 HTTP/2 多路复用。本次执行环境为 Kubernetes 1.22.17、Istio 1.13.5。`token-stats` 已废弃、停止维护；限流专项不部署该插件，也不要求 `extraStatTags`。原完整入口仅为保留现状，已废弃的统计用例不属于本轮验收。
 
 在仓库根目录构建并将镜像导入本地 kind 集群：
 
 ```bash
-make image VERSION=e2e-local DIST_DIR=dist/e2e-build
-kind load docker-image counter-service:e2e-local python:3.10-slim redis:8.6.1 --name kind
+make e2e-image VERSION=e2e-local DIST_DIR=dist/e2e-build
+kind load docker-image rate-limiter-counter-service:e2e-local python:3.10-slim redis:8.6.1 --name kind
 
 python3 -B scripts/k8s_e2e.py \
   --context kind-kind --rate-limiter-only \
-  --image counter-service:e2e-local \
+  --image rate-limiter-counter-service:e2e-local \
   --artifacts dist/e2e-build/e2e-local/linux-amd64 \
   --output dist/e2e/latest
 ```
 
 `--image` 必须对应 `--artifacts` 中的 Wasm；原双插件构建及制品保留，限流专项只加载 rate-limiter。测试清单使用 `imagePullPolicy: Never`，需事先保证各节点存在所需镜像。其他本地集群需自行导入这些镜像。
+
+`make e2e-image` 为测试 Counter Service 编译策略时钟。套件在它的 Pod 内设置申请判定时刻，以验证东八区午夜与时段切换。Redis 租约 TTL 和网关续约定时继续使用真实时间。普通 `make image` 生成的镜像使用系统时钟。
 
 脚本自动生成主测试命名空间和用于同名Service隔离测试的peer命名空间，结束时删除两处测试资源并停止本机 port-forward。使用 `--keep` 可保留资源调试，实际命名空间记录在 `environment.json` 和报告中。脚本比较测试前后的原有 Deployment、EnvoyFilter 和 ConfigMap 配置，结果也进入报告。
 
@@ -35,7 +37,7 @@ Host过滤专项验证省略和空列表保持调用、精确和多级子域匹�
 tinygo build -o dist/fault.wasm -scheduler=none -target=wasi scripts/testdata/fault-wasm/main.go
 python3 -B scripts/k8s_e2e.py \
   --context kind-kind --rate-limiter-only \
-  --image counter-service:e2e-local \
+  --image rate-limiter-counter-service:e2e-local \
   --artifacts dist/e2e-build/e2e-local/linux-amd64 \
   --fault-wasm dist/fault.wasm \
   --output dist/e2e/fail-open

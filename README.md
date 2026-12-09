@@ -110,32 +110,29 @@ VirtualService 的 `destination.host` 可以使用短名或FQDN。位于 `ai` �
 
 Counter Service 的 `KUBERNETES_CLUSTER_DOMAIN` 默认 `cluster.local`，可配置其他集群域。仅识别 `outbound|port|subset|service.namespace.svc.<集群域>`；非Kubernetes目标或不能识别的目标正常放行，不访问Redis、不分配租约。
 
-规则顺序为：
+并发按在途 HTTP 请求计数。同一服务端口下，具体 API Key 优先使用自己的独立槽，用满后再申请空 Key 规则定义的共享槽。未携带 Key、Bearer 格式错误、独立规则未配置、已禁用或处于窗口外的请求，直接申请共享槽。
 
-1. 服务、端口和具体 API Key。
-2. 同一服务端口的空 API Key 默认规则。
-
-不存在或 `enabled=false` 的规则跳过。启用规则一旦命中，超限就拒绝，不再使用默认规则。全部候选无效时放行，不分配租约。API Key 从 `Authorization: Bearer <key>` 提取，缺失或格式错误视为空Key，可使用服务端口默认额度。
-
-具体Key与默认规则使用独立额度池，默认规则供未命中具体Key的请求共享，不是叠加于所有请求的服务总上限。动态更新只影响后续acquire，已有租约继续在原额度池续约和释放。
+至少有一条规则生效且没有可用槽位时，Counter Service 返回策略拒绝。独立规则和共享规则均未生效时，请求直接放行。规则按请求到达 Counter Service 时的东八区时间生效。配置变更和时段切换影响后续申请，已有请求继续在原池续约和释放。
 
 ### 配置管理 API
 
-PUT `/config` 创建或更新一条规则：
+使用 PUT `/config` 创建或更新规则。先写入服务端口的共享规则，再写入独立规则。
 
 ```bash
 curl --fail-with-body -X PUT http://localhost:8080/config \
   -H 'Content-Type: application/json' \
-  -d '{"service":"ai/inference","port":8000,"api_key":"key001","max_concurrent":10,"enabled":true,"description":"推理服务并发额度"}'
+  -d '{"service":"ai/inference","port":8000,"max_concurrent":20,"enabled":true}'
 
-# 服务端口默认规则，可省略 api_key
 curl --fail-with-body -X PUT http://localhost:8080/config \
   -H 'Content-Type: application/json' \
-  -d '{"service":"ai/inference","port":8000,"max_concurrent":20,"enabled":true}'
+  -d '{"service":"ai/inference","port":8000,"api_key":"key001","periods":[{"start":"09:00","end":"18:00","max_concurrent":10}],"enabled":true}'
 ```
 
 - `service` 必须为合法的小写 `namespace/name`，不接受裸名称、FQDN或通配符。
-- `port` 必须为1～65535的整数；`max_concurrent` 必须为正整数，`enabled` 必须显式提供布尔值。
+- `port` 必须为 1 至 65535 的整数，`enabled` 必须显式提供布尔值。
+- `periods` 和顶层 `max_concurrent` 二选一。每项上限必须是非负整数，`0` 表示该池此时没有可分配的槽。顶层上限表示全天，也可写为 `"periods": [{"max_concurrent": 20}]`。
+- 时段使用 `HH:mm`，每日重复，含起点、不含终点，支持跨午夜。省略一项的两个时间端点表示全天。拒绝重叠时段、起止相同、只填写一个端点和空数组。未覆盖的时间内该规则不生效。
+- 写入独立规则前须存在同端口的共享配置。共享规则可以禁用。删除共享配置前须先删除该端口的全部独立配置。
 - `api_key` 保持原始字节，不去空格或改大小写。`api_key_hash` 可选，携带时必须严格等于该Key的SHA256小写十六进制摘要。
 - `description` 省略时保留原值，非空字符串覆盖，空字符串清空。字段出现时不接受null；非法写入不会修改Redis。
 - 接口不包含 `domain` 或 `tier` 字段；未知字段和查询参数返回400。
@@ -151,7 +148,7 @@ curl -X DELETE 'http://localhost:8080/config?service=ai/inference&port=8000&api_
 curl 'http://localhost:8080/configs?cursor=0&limit=100'
 ```
 
-GET `/config` 和 `/configs` 的对象包含 `service`、`port`、`api_key_hash`、`max_concurrent`、`enabled`、可选description和更新时间，不返回明文Key。列表只支持cursor/limit；即使某页为空，也要根据返回的cursor继续，直到`"0"`。不存在的单项查询返回404。
+GET `/config` 和 `/configs` 的对象包含 `service`、`port`、`api_key_hash`、`periods`、`enabled`、可选description和更新时间，不返回明文Key。列表只支持cursor/limit；即使某页为空，也要根据返回的cursor继续，直到`"0"`。不存在的单项查询返回404。
 
 编辑具体Key规则时需提供原始Key，不能把查询对象直接PUT回去：查询没有明文Key，返回对象也包含仅供读取的更新时间。批量导入使用JSON数组，每项按PUT契约填写：
 
@@ -159,7 +156,7 @@ GET `/config` 和 `/configs` 的对象包含 `service`、`port`、`api_key_hash`
 scripts/import-service-configs.sh -f rules.json -u http://localhost:8080
 ```
 
-脚本依赖jq和curl，逐条导入，失败立即退出；不记录明文API Key。
+脚本依赖 jq 和 curl，先导入共享规则，再导入独立规则。失败立即退出，日志省略明文 API Key。完整示例见[并发限流设计](docs/spec/service-concurrency-pools.md)。
 
 ### 运行时 API 和 Redis
 
@@ -183,7 +180,7 @@ rl:service:leases:<namespace/name>:<port>:<sha256(selected_key)>  ZSET
 rl:lease:<lease_id>  String，指向额度池，带TTL
 ```
 
-可通过 `REDIS_KEY_PREFIX` 修改默认 `rl:` 前缀。Redis不保存明文API Key。默认规则使用 `sha256("")`，具体Key规则使用请求Key摘要。配置Hash保存max_concurrent、enabled、description和updated_at。
+可通过 `REDIS_KEY_PREFIX` 修改默认 `rl:` 前缀。Redis不保存明文API Key。默认规则使用 `sha256("")`，具体Key规则使用请求Key摘要。配置 Hash 保存 periods、enabled、description 和 updated_at。Counter Service 启动后后台检查规则，缺少共享配置的独立规则会记录服务、端口和 Key 摘要，并在运行时跳过。
 
 acquire使用Redis TIME清理过期ZSET成员后判定额度。指针TTL到期不代表ZSET成员自动消失，由下一次acquire清理。release幂等；renew同时延长指针和成员有效期，不复活已经释放或过期的租约。
 
@@ -228,6 +225,8 @@ go test ./rate-limiter/internal/counter-service/models -run '^$' -bench ParseUps
 ```
 
 真实Istio专项步骤见[本地Kubernetes E2E](docs/k8s-e2e.md)。Go测试、制品校验、隔离Istio功能验证和生产容量/稳定性验收分别记录。
+
+各场景的用例名称、预期断言和执行条件见 [Istio 端到端测试用例清单](docs/k8s-e2e-cases.md)。
 
 排查限流未生效时，先确认插件已加载以及请求路由的实际cluster，再检查Service port与规则是否一致、规则是否启用和Key摘要是否正确。不能用无规则时HTTP200证明插件已激活；应通过实际占满租约后的429验证。
 

@@ -36,6 +36,15 @@ func setupTestHandler(t *testing.T) (*AcquireHandler, *ReleaseHandler, *miniredi
 
 func setTestConfig(t *testing.T, client *redis.Client, service, apiKey string, limit int, enabled bool) {
 	t.Helper()
+	if apiKey != "" {
+		shared, err := client.GetConfig(context.Background(), service, 8000, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if shared == nil {
+			setTestConfig(t, client, service, "", 1, false)
+		}
+	}
 	if err := client.SetConfig(context.Background(), models.RateLimitConfig{
 		Port: 8000, Service: service, APIKey: apiKey, MaxConcurrent: limit, Enabled: enabled,
 	}); err != nil {
@@ -199,6 +208,7 @@ func TestAcquireHandler_DisabledConfig(t *testing.T) {
 func TestAcquireHandler_InvalidConfig(t *testing.T) {
 	handler, _, mr := setupTestHandler(t)
 
+	setTestConfig(t, handler.redisClient, "ai/inference", "", 1, true)
 	mr.HSet(testConfigKey("ai/inference", "invalid-config-key"), "max_concurrent", "0", "enabled", "true")
 
 	reqBody := map[string]interface{}{

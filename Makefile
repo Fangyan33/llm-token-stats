@@ -13,7 +13,7 @@ DIST_DIR ?= dist
 OUTPUT_DIR := $(abspath $(DIST_DIR))/$(VERSION)/linux-$(ARCH)
 ARCHIVE := $(abspath $(DIST_DIR))/rate-limiter-wasm-$(VERSION)-linux-$(ARCH).tar.gz
 
-.PHONY: all build wasm counter-service image artifacts version help check-version check-image check-output manifests
+.PHONY: all build wasm counter-service image e2e-image artifacts version help check-version check-image check-output manifests
 
 all: artifacts
 
@@ -36,7 +36,7 @@ wasm: check-version check-output
 
 counter-service: check-version check-output
 	mkdir -p "$(OUTPUT_DIR)"
-	CGO_ENABLED=0 GOOS=linux GOARCH="$(ARCH)" go build -buildvcs=false -o "$(OUTPUT_DIR)/rate-limiter-counter-service" ./rate-limiter/cmd/counter-service
+	CGO_ENABLED=0 GOOS=linux GOARCH="$(ARCH)" go build -buildvcs=false $(COUNTER_SERVICE_BUILD_TAGS) -o "$(OUTPUT_DIR)/rate-limiter-counter-service" ./rate-limiter/cmd/counter-service
 
 # 从同一批文件组装镜像，保证独立 WASM 与镜像内下载的 WASM 一致。
 check-image:
@@ -46,6 +46,9 @@ image: check-image build
 	docker build --platform "linux/$(ARCH)" \
 		--label "org.opencontainers.image.version=$(VERSION)" \
 		-t "$(IMAGE)" -f "$(CURDIR)/rate-limiter/Dockerfile.counter-service-artifacts" "$(OUTPUT_DIR)"
+
+e2e-image: COUNTER_SERVICE_BUILD_TAGS := -tags=k8s_e2e_clock
+e2e-image: image
 
 manifests: check-image wasm
 	go run -buildvcs=false ./rate-limiter/cmd/render-manifests --output "$(OUTPUT_DIR)" --image "$(IMAGE)" --namespace "$(NAMESPACE)"
@@ -69,6 +72,7 @@ help:
 		'make wasm              仅构建两个 WASM' \
 		'make counter-service   仅构建 Linux counter-service 二进制' \
 		'make image             构建二进制、WASM 和 Counter Service 镜像' \
+		'make e2e-image         构建带时段测试时钟的隔离 E2E 镜像' \
 		'make manifests         生成规范命名的部署清单及 simple 示例（默认 metering）' \
 		'make version           输出自动选择的版本号' \
 		'可选变量：VERSION、ARCH（默认 amd64）、IMAGE_REPOSITORY（末级名称以 rate-limiter- 开头）、NAMESPACE（默认 metering）、DIST_DIR'

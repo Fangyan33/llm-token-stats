@@ -53,7 +53,7 @@ SSE 采用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件�
 
 ### 与并发限制的兼容契约
 
-Counter Service 在现有 HTTP 服务上新增 `/token-quotas` 路由族。既有调用方继续使用[组件 README 的配置管理 API](../../components/rate-limiter/README.md#配置管理-api)。兼容要求覆盖以下边界。
+Counter Service 在现有 HTTP 服务上新增 `/token-quotas` 路由族。既有调用方继续使用[组件 README 的配置管理 API](../rate-limiter.md#配置管理-api)。兼容要求覆盖以下边界。
 
 | 边界 | 要求 |
 | --- | --- |

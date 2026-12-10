@@ -6,15 +6,15 @@
 
 | 代码位置 | 修改内容 |
 | --- | --- |
-| [Counter Service 入口](../../../components/rate-limiter/rate-limiter/cmd/counter-service/main.go)、[现有 HTTP 处理器](../../../components/rate-limiter/rate-limiter/internal/counter-service/handler/) | 注册规则 CRUD、列表、用量查询和内部 check。新增业务 Service 归属客户端；复用已有归属协议、Host 规范化和凭据约定。保留 `/config`、`/configs` 和并发租约接口。 |
-| [限流插件](../../../components/rate-limiter/rate-limiter/internal/plugin/root.go)、[定时器和租约](../../../components/rate-limiter/rate-limiter/internal/plugin/renewal.go) | 扩展请求头阶段的有界异步状态机，先检查 token、再按原规则 acquire 并发租约。释放、续租只面向实际取得的并发租约。 |
-| [限流共享模块](../../../components/rate-limiter/shared/go.mod) | 新增 `tokenquota` 包，统一定义键、摘要、数值校验、窗口、规则存储及扣减脚本。Redis 客户端适配放子包，避免 Wasm 链入网络库。根模块通过本地 require/replace 引用同一实现。更新根模块构建上下文，在 `go mod download` 之前复制本地依赖的 go.mod；验证两个模块脱离开发机 go.work 也能构建。 |
+| [Counter Service 入口](../../../cmd/counter-service/main.go)、[现有 HTTP 处理器](../../../internal/counterservice/handler/) | 注册规则 CRUD、列表、用量查询和内部 check。新增业务 Service 归属客户端；复用已有归属协议、Host 规范化和凭据约定。保留 `/config`、`/configs` 和并发租约接口。 |
+| [限流插件](../../../plugins/rate-limiter/internal/plugin/root.go)、[定时器和租约](../../../plugins/rate-limiter/internal/plugin/renewal.go) | 扩展请求头阶段的有界异步状态机，先检查 token、再按原规则 acquire 并发租约。释放、续租只面向实际取得的并发租约。 |
+| [根模块共享包](../../../pkg/) | 规划的 tokenquota 包在此定义键、摘要、窗口和规则校验。Redis 访问归属服务端。 |
 | [采集 Wasm](../../../plugins/gateway-observer/)、[观察协议](../../../api/observation/v1/observation.proto)、[Observer](../../../internal/observation/server.go) | 读取可信 Key ID 和原始 user-id，扩展 Start，Observer 冻结归属与用量并提交实时任务。请求及响应回调直接 Continue。 |
 | [事件](../../../internal/events/)、[Doris 批处理](../../../internal/consumer/processor.go)、[直写恢复](../../../internal/producer/direct.go)、[消费位点](../../../internal/ingestworker/batching.go) | 将配额结算字段纳入版本化事件、规范编码和 Doris 批次；登记可恢复的待扣明细。增加共用补扣执行逻辑，由当前写入端在回执确认后触发，并运行持久任务扫描。 |
 
 ## 2. 管理 API 实现
 
-在现有 Counter Service 的同一个 HTTP mux 上增量注册 token 路由。[并发配置处理器](../../../components/rate-limiter/rate-limiter/internal/counter-service/handler/config.go)继续使用自己的请求模型、响应编码和参数校验。ETag 中间件、管理鉴权策略和结构化错误处理只挂到新增管理路由。并发列表及启动审计继续扫描 `service:config:*`，token 列表只读自己的 index；现有批量导入脚本仍向 `/config` 写入。仅配置并发的实例应能在缺少 token 账本、归属端点或 Doris 连接时启动并提供旧接口及 Wasm 下载。
+在现有 Counter Service 的同一个 HTTP mux 上增量注册 token 路由。[并发配置处理器](../../../internal/counterservice/handler/config.go)继续使用自己的请求模型、响应编码和参数校验。ETag 中间件、管理鉴权策略和结构化错误处理只挂到新增管理路由。并发列表及启动审计继续扫描 `service:config:*`，token 列表只读自己的 index；现有批量导入脚本仍向 `/config` 写入。仅配置并发的实例应能在缺少 token 账本、归属端点或 Doris 连接时启动并提供旧接口及 Wasm 下载。
 
 按[管理 API](../user-token-quota.md#管理-api)分别实现 RuleHandler、ListHandler、UsageHandler。注册更具体的 `POST /token-quotas/check`，确保路由与三段业务 ID 的资源路径无歧义。管理访问控制与网关内部 check 分开配置。限制请求体大小，严格解码 JSON，直接解码 int64，拒绝尾随内容。保留 HTTP 条件头的引号，先判断前置条件，再判断是否相同配置。服务端生成 revision、生效时间和路径 ID；拒绝请求体覆盖它们。
 
@@ -67,7 +67,7 @@ Check(ctx, request):
 
 实现分支要短路：明确命中后的缺头、零额度均可在配置确认后判定，无须访问 used；整体账本处于恢复态时走故障放行。读取或解析计数失败返回 503。只有在健康账本读到不存在的计数键时取 0。新规则并发创建时，“规则不存在”的放行也要基于一致的 head 读取。内部请求错误不能映射为业务缺头。
 
-在插件配置中增加可选的顶层 `token_quota`。先分别解析两个功能的启用状态；旧配置省略新段时直接进入原来的并发入口。token 段的配置或初始化失败只禁用 token 检查。单独启用 token 时也要建立独立超时恢复，不能依赖并发模块已启动续租定时器。共同的 `domains` 范围在两种检查前匹配。
+在插件配置中增加可选的顶层 `token_quota`。先分别解析两个功能的启用状态；旧配置省略新段时直接进入原来的并发入口。token 段的配置或初始化失败只禁用 token 检查。单独启用 token 时也要建立独立超时恢复，不能依赖并发模块已启动续租定时器。共同的 `accepted_request_hosts` 范围在两种检查前匹配。
 
 双启用时，每条流依次经过 `token_check → concurrent_acquire → finished`。token 回调、派发失败和独立看门狗超时都只能推进一次；进入并发阶段后忽略迟到的 token 拒绝，断流后忽略所有迟到决策。明确的 token 拒绝结束本流，其他结果进入原有并发入口。token 使用自己的有界等待；开始 acquire 时按原配置重新计算其 deadline，原服务端 500 ms Redis 预算和网关看门狗继续生效。这样 token 超时后并发仍有完整的判定机会。业务 upstream cluster 和并发租约条件只用于并发阶段。
 
@@ -215,4 +215,4 @@ Settle(task):
 | 两类规则同时存在 | token 已耗尽或命中且缺头时验证 acquire 调用数为 0；token 有余额但独立和共享槽均满时验证并发拒绝。分别注入 token 查询超时、迟到拒绝和并发依赖故障，验证每条流最多完成一次且现有租约能释放。 |
 | 停用、回滚及存储隔离 | 灰度失败先关闭 token 开关并恢复旧配置，再回滚插件或服务；已入库的待扣由兼容结算端继续排空。停用或重建 token 后核查原并发规则、租约数据及列表，确认没有全库清理、键迁移或隐式重置。 |
 
-复用[并发管理契约测试](../../../components/rate-limiter/rate-limiter/internal/counter-service/handler/config_contract_test.go)和[并发依赖故障测试](../../../components/rate-limiter/rate-limiter/internal/counter-service/handler/acquire_fail_open_test.go)，在此基础上增加跨版本和双策略用例。上述场景属于 token 扩展实现后的验收条件。
+复用[并发管理契约测试](../../../internal/counterservice/handler/config_contract_test.go)和[并发依赖故障测试](../../../internal/counterservice/handler/acquire_fail_open_test.go)，在此基础上增加跨版本和双策略用例。上述场景属于 token 扩展实现后的验收条件。

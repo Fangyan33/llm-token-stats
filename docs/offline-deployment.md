@@ -1,4 +1,4 @@
-# 离线包部署
+# AI 网关离线包部署
 
 以下命令在分发包根目录执行。包内默认使用 Doris 直写，开发清单采用单节点和开发凭据。生产使用满足实际容量、持久化和认证要求的基础设施。目标集群需已有 Istio、业务路由和鉴权，节点需能拉取或已导入 `manifest.json` 的 `external_images`。
 
@@ -54,6 +54,8 @@ python3 options/rate-limiter/reload_gateway_filter.py --context "$CONTEXT" \
 2. 使用新 Redis 时，在限流服务命名空间创建 `rate-limiter-redis-secret`，用键 `redis-password` 提供实际密码。已有部署复用同一 Secret 和 PVC。按顺序应用 `rate-limiter-redis.yaml` 和 `rate-limiter-counter-service-deployment.yaml`。
 3. 等待 Counter Service 就绪。从管理网络通过 `/config` 或包内 `options/rate-limiter/import-service-configs.sh` 写入 Service 端口规则。共享规则先于具体 Key 的独立规则写入。确认 `/wasm/rate-limiter-plugin.wasm` 的 SHA-256 与 `manifest.json` 相符，再应用 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。
 4. 关闭了 Agent Wasm 下载转换的网关，可使用包内 `options/rate-limiter/reload_gateway_filter.py` 重推限流 ECDS。运行 `python3 options/rate-limiter/reload_gateway_filter.py --context <目标上下文> --gateway-namespace <网关命名空间> --rate-limiter`。旧源码部署需增加 `--envoyfilter-name rate-limiter`。网关需启用 `.*extension_config_discovery.*` 指标。使用真实路由验证放行及超限 429。单独停用限流可删除限流 EnvoyFilter。回滚限流时同时恢复对应版本的 Counter Service 镜像和 EnvoyFilter，保持 Redis 原卷及配置。Observer 有独立的升级和回滚入口。
+
+升级时将限流 EnvoyFilter 中的 `domains` 迁移到 `accepted_request_hosts`。省略或空名单会跳过限流，所有合法 DNS 域名参与限流需写入 `["*"]`。采集使用自己的名单。
 
 已有旧发行包的集群沿用 `rate-limiter-plugin`、`rate-limiter-counter-service`、`rate-limiter-redis` 及其 Secret、PVC。包的限流命名空间须与旧服务相同，对应打包参数为 `--rate-limiter-namespace`。若旧集群直接应用过源码模板，使用通过 `--rate-limiter-legacy-source-names` 生成的分发包，以沿用 `rate-limiter`、`counter-service`、`redis-deployment`、`redis-service`、`redis-secret` 和 `redis-pvc`。部署前先核对现网名称、selector、Secret 和 PVC。旧 `token-stats` 若还挂载在网关上，先移除其过滤器并确认活动监听器已更新，再升级 Wasm 下载服务。旧限流 Wasm 使用旧构建方式时只在原代理版本上验证过。跨代理版本升级时先更新 Counter Service 和限流 EnvoyFilter，在原代理上验证 429，再升级代理并启用采集。回到旧发行包前要核对旧 Wasm 与目标代理的兼容性。
 

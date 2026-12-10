@@ -8,6 +8,8 @@
 - [ECDS 故障与恢复](envoyfilter-ecds-verification.md)、[请求标识](request-id-verification.md)、[请求头](request-header-verification.md)、[请求模型](request-model-verification.md)
 - [请求输入估算正式事件](request-body-token-event-verification.md)、[请求输入估算原型](request-body-token-prototype-verification.md)、[TTFT 和 TPOT](request-performance-verification.md)
 
+- [限流合仓验证](rate-limiter-reorganization-verification.md)
+
 ## 数据库与汇总
 
 - [Consumer 大批次](consumer-batch-limits-verification.md)、[数据库迁移精简](database-schema-cleanup-verification.md)、[北京时间日历](beijing-calendar-verification.md)、[T+1 日/月汇总](async-usage-summary-verification.md)
@@ -17,4 +19,4 @@
 - [单网关 200 QPS](gateway-capacity-200qps-verification.md)、[1M 混合上下文与 1000 QPS](gateway-capacity-1m-1000qps-verification.md)
 - [QPS 和 RSS 诊断](gateway-performance-diagnosis-and-optimization.md)、[优化后的复测](gateway-performance-optimization-verification.md)
 
-复现入口见[采集测试手册](../collection-testing.md)。
+复现入口见[AI 网关测试手册](../collection-testing.md)。

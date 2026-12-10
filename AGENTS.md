@@ -1,6 +1,8 @@
 # 仓库指引
 
-使用简体中文交流，保留工作区已有修改。服务入口在 `cmd/`，实现和共享代码在 `internal/`、`pkg/`。采集 Wasm 是独立 Go 模块 `plugins/gateway-observer/`，并发限流在 `components/rate-limiter/`。
+本仓库是一套基于 Istio 的 AI 网关，包含用量采集、并发限流和 Token 用量限流设计。
+
+使用简体中文交流，保留工作区已有修改。服务入口在 `cmd/`，实现和共享代码在 `internal/`、`pkg/`。采集 Wasm 是独立 Go 模块 `plugins/gateway-observer/`，限流 Wasm 是独立 Go 模块 `plugins/rate-limiter/`，Counter Service 实现在 `internal/counterservice/`。
 
 功能规格放 `docs/spec/`，实现计划放 `docs/spec/plan/`，实测记录放 `docs/verification/`。运行与部署入口见 [README](README.md)，功能状态以规格和实现为准。
 
@@ -28,3 +30,13 @@
 - 每 Worker 使用固定数量共享 gRPC 流，结束单个观察不关闭共享流。Pod 级 SharedData CAS 统一限制所有 Worker 的观察、待发和未确认记录。额度不足时立即跳过，超时或传输故障时有界清理，业务和旁路均不重发。
 - 加载、初始化、配置、旁路、指标和入库均须故障放行。加载须具备可验证的透传兜底。验收须覆盖修改涉及的故障阶段，说明 VM/Envoy 宿主故障等未覆盖边界。配置 `fail_open: true` 和单元测试不能替代真实转发验证。
 - 容量目标为单 Pod 200 QPS、60 秒流，输入分布为 20% 1M、50% 200K、20% 500K、10% 100K。额外 RSS 上限为每 Pod 2048 MiB，含 Wasm 与 Envoy native 状态，以启用前后的实测对照验收。详见 [采集规格](docs/spec/gateway-collection.md)。
+
+## 限流插件链路故障必须 fail-open
+
+业务可用性优先于限流。插件及其依赖的任一节点失败、异常、超时或过载，必须跳过故障功能并继续转发业务请求；不得因此拒绝、无限挂起或中断业务流，也不得回退到本地限流阻断业务。
+
+- 覆盖全链路：Wasm 下载、校验、加载、初始化、运行，Counter Service、Redis、acquire/renew/release、异步回调。
+- 保留加载保障：限流插件使用 ECDS 独立加载及透传默认配置，同时设置 `fail_open: true` 和 `vm_config.nack_on_code_cache_miss: true`；业务配置错误应记录日志并禁用功能，不得阻止代理启动或监听器就绪。
+- 保留执行保障：外部调用必须有超时，暂停请求必须有独立超时恢复并忽略迟到的拒绝；续约和释放异常不得影响业务流。
+- 区分有效策略与故障：仅 `HTTP 200 + allowed=false` 且原因为 `limit_exceeded` 时，按配置拒绝（默认 429）；内部错误、未知原因、缺字段或非法响应一律放行。业务上游自身错误原样透传。
+- 相关改动必须验证故障放行和正常策略拒绝；加载及运行时改动须通过真实 Istio 故障注入验证，明确区分本地验证与生产验收。

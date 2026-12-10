@@ -24,7 +24,6 @@ BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 ROOT = Path(__file__).resolve().parents[1]
 WASM_FILE = ROOT / 'dist/gateway-observer-v1.wasm'
-RATE_LIMITER = ROOT / 'components/rate-limiter'
 RATE_LIMITER_WASM = ROOT / 'dist/rate-limiter-plugin.wasm'
 PROJECT_COMPONENTS = ('observer', 'consumer', 'usage-worker', 'counter-service')
 RUNTIME_IMAGES = {'redis': 'redis:8.6.1','kafka': 'apache/kafka:3.9.2', 'doris': 'apache/doris:all-in-one-4.1.3',
@@ -400,7 +399,7 @@ def render_rate_limiter(args, labels, images, output):
     destination = output / 'options/rate-limiter'
     destination.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix='limiter-manifests-', dir=output.parent) as staging:
-        command = ['go', 'run', '-buildvcs=false', './rate-limiter/cmd/render-manifests',
+        command = ['go', 'run', '-buildvcs=false', './cmd/render-rate-limiter-manifests',
                    '--output', staging, '--namespace', args.rate_limiter_namespace or args.namespace,
                    '--gateway-namespace', args.gateway_namespace,
                    '--image', images['counter-service'], '--wasm', str(RATE_LIMITER_WASM)]
@@ -408,11 +407,11 @@ def render_rate_limiter(args, labels, images, output):
             command.extend(['--gateway-label', f'{key}={value}'])
         if args.rate_limiter_legacy_source_names:
             command.append('--legacy-source-names')
-        subprocess.run(command, cwd=RATE_LIMITER, check=True)
+        subprocess.run(command, cwd=ROOT, check=True)
         for name in ('rate-limiter-redis.yaml', 'rate-limiter-counter-service-deployment.yaml',
                      'rate-limiter-plugin-envoyfilter.yaml', 'rate-limiter-plugin-config.yaml'):
             shutil.copyfile(Path(staging) / 'deploy/istio' / name, destination / name)
-    shutil.copy2(RATE_LIMITER / 'scripts/import-service-configs.sh', destination)
+    shutil.copy2(ROOT / 'scripts/import-service-configs.sh', destination)
     for script in ('reload_gateway_filter.py', 'gateway_workload.py'):
         shutil.copyfile(ROOT / 'scripts' / script, destination / script)
     wasm_dir = output / 'wasm'
@@ -424,11 +423,11 @@ def render_rate_limiter(args, labels, images, output):
 def build_counter_image(args, image):
     with tempfile.TemporaryDirectory(prefix='limiter-image-', dir=ROOT / 'dist') as staging:
         arch = args.platform.split('/')[1]
-        run(['make', '-C', str(RATE_LIMITER), 'counter-service',
-             f'ARCH={arch}', f'VERSION={image.rsplit(":", 1)[1]}', f'OUTPUT_DIR={staging}'], capture=False)
+        run(['make', '-C', str(ROOT), 'counter-service',
+             f'ARCH={arch}', f'OUTPUT_DIR={staging}'], capture=False)
         shutil.copyfile(RATE_LIMITER_WASM, Path(staging) / RATE_LIMITER_WASM.name)
         run(['docker', 'build', '--platform', args.platform, '--network', args.build_network,
-             '-f', str(RATE_LIMITER / 'rate-limiter/Dockerfile.counter-service-artifacts'),
+             '-f', str(ROOT / 'deploy/rate-limiter/Dockerfile.counter-service-artifacts'),
              '-t', image, staging], capture=False)
 
 

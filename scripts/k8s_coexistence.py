@@ -1,5 +1,6 @@
 """在隔离 Istio 网关验证限流与采集共存、独立故障及限流原地升级。"""
 
+import copy
 import hashlib
 import json
 import subprocess
@@ -12,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from k8s_collection import ROOT, decode_resources, require, run, wait_for, walk, write_json
-from package_distribution import RATE_LIMITER, RATE_LIMITER_WASM, RUNTIME_IMAGES, build_counter_image
+from package_distribution import RATE_LIMITER_WASM, RUNTIME_IMAGES, build_counter_image
 from reload_gateway_filter import Reloader
 
 COUNTER = 'rate-limiter-counter-service'
@@ -53,8 +54,8 @@ def checks(h):
 
     def render(image, wasm):
         with tempfile.TemporaryDirectory(dir=h.output) as path:
-            run(['go', '-C', str(RATE_LIMITER), 'run', '-buildvcs=false',
-                 './rate-limiter/cmd/render-manifests', '--namespace', ns,
+            run(['go', '-C', str(ROOT), 'run', '-buildvcs=false',
+                 './cmd/render-rate-limiter-manifests', '--namespace', ns,
                  '--gateway-namespace', ns, '--gateway-label', f'istio={ns}',
                  '--image', image, '--wasm', str(wasm), '--output', path], timeout=120)
             resources = {}
@@ -63,6 +64,20 @@ def checks(h):
                 for obj in decode_resources(h.kubectl('create', '--dry-run=client', '-f', str(rendered), '-o', 'json')):
                     resources[obj['kind'], obj['metadata']['name']] = obj
             return resources
+
+    def host_scope(resource, hosts):
+        resource = copy.deepcopy(resource)
+        patch = next(p for p in resource['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
+        config = patch['patch']['value']['typed_config']['config']['configuration']
+        lines = config['value'].splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith('accepted_request_hosts:'))
+        if hosts is None:
+            # Historical releases used every host when their domains field was absent.
+            del lines[index]
+        else:
+            lines[index] = 'accepted_request_hosts: ' + json.dumps(hosts)
+        config['value'] = '\n'.join(lines) + '\n'
+        return resource
 
     def rollout(workload):
         h.kubectl('-n', ns, 'rollout', 'status', workload, '--timeout=180s', timeout=190)
@@ -208,7 +223,7 @@ def checks(h):
         # The historical Wasm imports proc_exit from its command-mode toolchain.
         # Establish the old policy on its original proxy before upgrading.
         pods = set_wasm_conversion('true')
-        h.apply(previous_filter)
+        h.apply(host_scope(previous_filter, None))
         limit(0)
         wait_policy_denial(pods)
         expect_filter_order(pods, None, LIMITER_EXTENSION)
@@ -279,4 +294,11 @@ def checks(h):
     finally:
         scale('statefulset/' + OBSERVER, observer_replicas)
     record('observer_recovered', [traffic(pod, 200, observed=True) for pod in pods])
+
+    limit(0)
+    wait_policy_denial(pods)
+    h.apply(host_scope(limiter, ['other.example.invalid']))
+    active_limiter = reload_limiter()
+    expect_filter_order(pods, active_observer, active_limiter)
+    record('independent_host_lists', [traffic(pod, 200, observed=True) for pod in pods])
     return results

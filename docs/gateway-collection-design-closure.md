@@ -63,7 +63,7 @@ Start/响应头/End 元数据序列化后必须满足插件 metadata_max_bytes�
 
 ACK reason 封闭为 accepted、finalized、protocol_error、parse_limit、resource_limit、observation_timeout；正常累计 ACK 用 accepted，End 用 finalized。无有效 Start 时不发送缺 ID 的 ACK，以 gRPC INVALID_ARGUMENT / RESOURCE_EXHAUSTED / UNAVAILABLE 关闭；关闭详情不携带输入值。已接纳流发生错误时可发送带既有 ID 的 close_stream ACK，发送失败仍执行一次定稿与有界清理。gRPC close status、插件 drop/rewrite/ignored 指标原因、Kafka anomaly_codes 分别使用自己的封闭枚举，不能混为同一自由文本字段。
 
-正文业务 JSON 同样拒绝重复键、非法 UTF-8、过深/过多元素。模型超限置 null/invalid_model，不能阻止合法 usage 被保留；合法模型字符串非空。raw_usage_json 只保留六个来源路径的有效非负 Int64 数字及 details 对象；其他键和非法类型/数值丢弃并标 raw_usage_truncated，空依据为 "{}"。含量关系冲突保留合法数字但不进入有效统计；多个不同终结候选则所有归一化值清空，首份过滤依据仍可保留。
+正文业务 JSON 同样拒绝重复键、非法 UTF-8、过深/过多元素。模型超限置 null/invalid_model，不能阻止合法 usage 被保留；合法模型字符串非空。raw_usage_json 只保留六个来源路径的有效非负 Int64 数字及 details 对象；其他键和非法类型/数值丢弃并标 raw_usage_truncated，空依据为 "{}"。同一 SSE 响应使用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件，归一化值与过滤后的原始用量整体替换。所选用量内部数值关系冲突时保留合法数字，并记录 `usage_conflict`。
 
 响应诊断字段只接受部署登记的有限枚举，每项 ≤128 字节；未登记或读取失败为 null。默认诊断白名单为空。不得保存可能夹带响应文本的 response_code_details 原值，Consumer 再按同一发布清单校验。
 

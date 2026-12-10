@@ -93,14 +93,20 @@ func TestCollectionEndToEnd(t *testing.T) {
 	db := database(t)
 	cl := kafka(t)
 	for _, tc := range []struct {
-		name            string
-		stream, missing bool
-	}{{"json", false, false}, {"sse", true, false}, {"unknown", true, true}} {
+		name, testCase string
+		stream         bool
+	}{
+		{"json", "", false},
+		{"sse", "", true},
+		{"unknown", "missing_usage", true},
+		{"multiple_usage", "multiple_usage", true},
+		{"missing_done", "missing_done", true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			xid := uuid(t)
 			body := map[string]any{"model": "fixture", "messages": []any{map[string]any{"role": "user", "content": "synthetic fixture"}}, "stream": tc.stream}
-			if tc.missing {
-				body["test_case"] = "missing_usage"
+			if tc.testCase != "" {
+				body["test_case"] = tc.testCase
 			}
 			b, _ := json.Marshal(body)
 			req, _ := http.NewRequest("POST", "http://llm-token-stats-e2e-gateway:8080/v1/chat/completions", bytes.NewReader(b))
@@ -117,8 +123,9 @@ func TestCollectionEndToEnd(t *testing.T) {
 			if err != nil || res.StatusCode != 200 {
 				t.Fatalf("business response: status=%d err=%v", res.StatusCode, err)
 			}
-			if tc.stream && !bytes.Contains(out, []byte("data: [DONE]")) {
-				t.Fatal("SSE did not finish")
+			incomplete := tc.testCase == "missing_done"
+			if tc.stream && bytes.Contains(out, []byte("data: [DONE]")) != !incomplete {
+				t.Fatal("unexpected SSE end marker")
 			}
 			if len(res.Header.Values("x-metering-request-id")) != 0 {
 				t.Fatal("observation ID leaked into response headers")
@@ -140,14 +147,20 @@ func TestCollectionEndToEnd(t *testing.T) {
 			if event.MappingStatus != "lookup_not_implemented" || event.CustomerMappingStatus != "lookup_not_implemented" || event.IdentityStatus != "invalid" || event.ServiceID != nil || event.ProviderID != nil || event.ApiKeyID != nil || event.CustomerID != nil || strings.Contains(raw, "synthetic-sentinel-key") {
 				t.Fatal("unsafe or fabricated mapping")
 			}
-			if observation != "complete" {
-				t.Fatalf("observation=%s", observation)
+			wantObservation, wantOutcome, wantEligible := "complete", "response_complete", 1
+			if incomplete {
+				wantObservation, wantOutcome, wantEligible = "partial", "stream_incomplete", 0
 			}
-			if tc.missing {
+			if observation != wantObservation || event.BusinessOutcome == nil || *event.BusinessOutcome != wantOutcome ||
+				events.Has(event.AnomalyCodes, "protocol_incomplete") != incomplete ||
+				events.Has(event.AnomalyCodes, "usage_conflict") {
+				t.Fatalf("unexpected SSE status: observation=%s event=%s", observation, raw)
+			}
+			if tc.testCase == "missing_usage" {
 				if status != "unknown" || eligible != 0 || input.Valid || output.Valid {
 					t.Fatal("unknown usage became zero or eligible")
 				}
-			} else if status != "known" || eligible != 1 || input.Int64 != 10 || output.Int64 != 4 {
+			} else if status != "known" || eligible != wantEligible || input.Int64 != 10 || output.Int64 != 4 {
 				t.Fatal("reported usage mismatch")
 			}
 			var count int

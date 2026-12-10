@@ -137,6 +137,10 @@ func TestResponseTimingEvents(t *testing.T) {
 			if wantLast && *e.LastOutputElapsedUS != elapsed[1] {
 				t.Fatal("usage tail counted as generation")
 			}
+			if mode == "missing_end" && (*e.BusinessOutcome != "unknown" || *e.ObservationStatus != "partial" ||
+				!events.Has(e.AnomalyCodes, "missing_end") || !events.Has(e.AnomalyCodes, "transport_lost")) {
+				t.Fatalf("lost transport must leave the business outcome unknown: %#v", e)
+			}
 			if mode == "unsupported" {
 				if e.ResponseStreaming != nil {
 					t.Fatal("unsupported response type guessed")

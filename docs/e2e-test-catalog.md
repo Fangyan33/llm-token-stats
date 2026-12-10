@@ -10,7 +10,7 @@
 
 | 名称 | 描述 | 测试代码文件 |
 | --- | --- | --- |
-| `TestCollectionEndToEnd` | 验证普通 JSON、完整 SSE 和缺失 usage 从网关进入 Kafka 和 Doris。检查事件身份、用量及资格、相同事件重放去重和冲突隔离。子用例为 `json`、`sse`、`unknown`、`ignored_methods_and_paths`，最后一项验证非白名单方法和路径跳过采集。 | [tests/integration/collection_test.go](../tests/integration/collection_test.go#L92) |
+| `TestCollectionEndToEnd` | 验证普通 JSON、完整 SSE 和缺失 usage 从网关进入 Kafka 和 Doris。检查事件身份、用量及资格、相同事件重放去重和冲突隔离。另验证多份 usage 取最后一份，以及缺少 `[DONE]` 时保留用量并记录未完成原因。子用例为 `json`、`sse`、`unknown`、`multiple_usage`、`missing_done`、`ignored_methods_and_paths`，最后一项验证非白名单方法和路径跳过采集。 | [tests/integration/collection_test.go](../tests/integration/collection_test.go#L92) |
 | `TestHTTPRequestPassthroughBoundariesAndSlowUpload` | 校验 256 KiB、超边界 1 字节、1 MiB、慢上传和延迟 SSE 下的正文透传及存储结果。子用例为 `boundary`、`over_limit`、`one_megabyte`、`slow_upload`、`slow_response_without_id_header`。 | [tests/integration/collection_test.go](../tests/integration/collection_test.go#L435) |
 | `TestWasmRequestPassthroughFailOpen` | 分别在 `http1` 和 `http2` 下验证正文原样转发、trailer 保留及慢上传时前缀先到上游。每种协议包含 `streaming_json`、`invalid_json`、`oversized`、`32_mebibytes`、`trailers`、`slow_upload`。 | [tests/integration/rewrite_fail_open_test.go](../tests/integration/rewrite_fail_open_test.go#L25) |
 | `TestWasmDownloadArtifact` | 请求 Observer 的 Wasm 下载端点，逐字节核对下载产物与本次构建一致。 | [tests/integration/wasm_download_test.go](../tests/integration/wasm_download_test.go#L33) |

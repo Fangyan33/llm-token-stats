@@ -232,7 +232,7 @@ Observer 不再接受 max_observation_ms 配置项。内部从接纳 Start 后�
 
 ### 5.2 解析规则
 
-支持 application/json 与 text/event-stream、identity 或空 Content-Encoding。JSON 最大 1 MiB，单 SSE 事件最大 256 KiB，每观察响应累计最大 8 MiB；这些限制是响应采集边界，不是上下文输入限制。SSE usage 仅接受 choices=[] 的有效数字字段。缺字段、非法字段、冲突与不完整流按事件契约保留 null/unknown 和异常码。
+支持 application/json 与 text/event-stream、identity 或空 Content-Encoding。JSON 最大 1 MiB，单 SSE 事件最大 256 KiB，每观察响应累计最大 8 MiB；这些限制是响应采集边界，不是上下文输入限制。SSE 从 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件取用量，缺失字段保留 null/unknown。已收到网关 End 和响应正文结束标记但缺少 `[DONE]` 时，保留已观测用量，记为 `observation_status=partial`、`business_outcome=stream_incomplete`，并记录 `protocol_incomplete`。旁路断连或观测超时且未收到网关 End 时，`business_outcome=unknown`，并记录 `missing_end` 和对应原因。
 
 request_model 仅在开始事件中由 Observer 复用请求正文解析提取；response_model 及计时来自响应。响应解析不运行 tokenizer，也不以客户端请求值代替上游 reported usage；可选请求体的 tokenizer 由独立工作池执行，只写开始事件的 usage.input_tokens，来源为 estimated/unknown。完整 End 与两个方向 EOS 用于判断业务完成；默认请求方向仅校验 End 的事实；启用请求体采集时另外校验请求分片与完整性。
 

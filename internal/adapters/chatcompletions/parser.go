@@ -20,15 +20,15 @@ type Parser struct {
 	timingBroken                bool
 	previousUS                  *int64
 
-	Response, line, data              []byte
-	SSE, Done, RespSupported          bool
-	ResponseModel                     *string
-	Usage                             *events.Usage
-	Raw                               string
-	Truncated, Conflict, hasCandidate bool
-	Anomalies                         []string
-	ResponseBytes                     int
-	MaxJSON, MaxEvent, MaxResponse    int
+	Response, line, data           []byte
+	SSE, Done, RespSupported       bool
+	ResponseModel                  *string
+	Usage                          *events.Usage
+	Raw                            string
+	Truncated                      bool
+	Anomalies                      []string
+	ResponseBytes                  int
+	MaxJSON, MaxEvent, MaxResponse int
 }
 
 func New() *Parser {
@@ -248,27 +248,14 @@ func (p *Parser) document(b []byte, sse bool) error {
 		}
 	}
 	encoded, _ := json.Marshal(safe)
-	if p.Raw != "{}" || p.hasCandidate {
-		a, _ := json.Marshal(p.Usage)
-		c, _ := json.Marshal(u)
-		if !bytes.Equal(a, c) || p.Raw != string(encoded) {
-			p.Conflict = true
-			p.Anomaly("usage_conflict")
-		}
-	} else {
-		p.Usage = u
-		p.Raw = string(encoded)
-		p.Truncated = truncated
-	}
-	p.hasCandidate = true
+	p.Usage = u
+	p.Raw = string(encoded)
+	p.Truncated = truncated
 	return nil
 }
 func (p *Parser) Finalize() {
 	if p.SSE && p.RespSupported && !p.Done {
 		p.Anomaly("protocol_incomplete")
-	}
-	if p.Conflict {
-		p.Usage = events.Unknown()
 	}
 	s, bad := events.Status(p.Usage)
 	if bad {

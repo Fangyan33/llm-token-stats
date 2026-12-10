@@ -366,6 +366,14 @@ func (o *observation) finalize() {
 		observation = "complete"
 		business = "response_complete"
 	}
+	if p.SSE && p.RespSupported {
+		if end != nil && eos[1] && !p.Done {
+			business = "stream_incomplete"
+		}
+		if end == nil && (reason == "transport_lost" || reason == "observation_timeout") {
+			business = "unknown"
+		}
+	}
 	for _, a := range p.Anomalies {
 		if events.Has([]string{"protocol_error", "protocol_incomplete", "parse_limit", "transport_lost", "observation_timeout"}, a) {
 			if observation == "complete" {
@@ -379,9 +387,9 @@ func (o *observation) finalize() {
 	if e.IdentityStatus != "known" {
 		e.AnomalyCodes = events.Add(e.AnomalyCodes, "identity_invalid")
 	}
-	e.UsageStatus, _ = events.Status(p.Usage)
-	_, conflict := events.Status(p.Usage)
-	if conflict || p.Conflict {
+	usageStatus, conflict := events.Status(p.Usage)
+	e.UsageStatus = usageStatus
+	if conflict {
 		e.UsageStatus = "conflict"
 	}
 	eligible := observation == "complete" && e.UsageStatus == "known"

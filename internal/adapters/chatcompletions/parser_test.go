@@ -19,18 +19,34 @@ func TestSSEEverySplit(t *testing.T) {
 		}
 	}
 }
-func TestConflictingCandidates(t *testing.T) {
+func TestSSELastUsageReplacesEarlierCandidate(t *testing.T) {
 	p := New()
 	p.Content("text/event-stream", "")
-	b := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
-	if p.Feed(b, true) != nil {
-		t.Fatal("parse")
+	b := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":99,\"extra\":true}}\n\ndata: {\"choices\":[],\"usage\":{\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")
+	if err := p.Feed(b, true); err != nil {
+		t.Fatal(err)
 	}
 	p.Finalize()
-	if !p.Conflict || p.Usage.InputTokens.Value != nil || p.Raw == "{}" {
-		t.Fatal("conflict not isolated")
+	if p.Usage.InputTokens.Value != nil || p.Usage.OutputTokens.Value == nil || *p.Usage.OutputTokens.Value != 4 ||
+		p.Usage.ReportedTotalTokens.Value != nil || p.Raw != `{"completion_tokens":4}` || p.Truncated || len(p.Anomalies) != 0 {
+		t.Fatalf("last usage was not retained: raw=%s truncated=%v anomalies=%v", p.Raw, p.Truncated, p.Anomalies)
 	}
 }
+
+func TestSSELastUsageWithInconsistentTotal(t *testing.T) {
+	p := New()
+	p.Content("text/event-stream", "")
+	b := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":4}}\n\ndata: [DONE]\n\n")
+	if err := p.Feed(b, true); err != nil {
+		t.Fatal(err)
+	}
+	p.Finalize()
+	if p.Usage.ReportedTotalTokens.Value == nil || *p.Usage.ReportedTotalTokens.Value != 4 ||
+		len(p.Anomalies) != 1 || p.Anomalies[0] != "usage_conflict" {
+		t.Fatalf("usage inconsistency was not preserved: raw=%s anomalies=%v", p.Raw, p.Anomalies)
+	}
+}
+
 func TestRawAllowlistAndInt64(t *testing.T) {
 	p := New()
 	p.Content("application/json", "")

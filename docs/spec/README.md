@@ -1,5 +1,7 @@
 # 功能规格
 
+这里记录功能范围、用户可见行为、组件设计、配置及数据协议。管理 API 契约在对应规格中定义，包括请求、响应、错误及兼容性。
+
 ## 已实现
 
 - [网关采集](gateway-collection.md)、[请求头、请求正文与输入估算](request-collection.md)、[TTFT 与 TPOT](request-performance.md)

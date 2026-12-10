@@ -1,6 +1,6 @@
 # 请求头、请求正文与输入 token 估算
 
-显式开启 Wasm 的 `request_body_capture_enabled` 后，Observer 使用完整合法请求正文计算输入 token 估算，只记录到正式 `request_started` 事件的 `usage.input_tokens`，经 Kafka、Consumer 写入 Doris `events_raw` 和 `event_details`。成功值的 source 为 `estimated`；关闭时不读取或传输请求正文。
+显式开启 Wasm 的 `request_body_capture_enabled` 后，Observer 使用完整合法请求正文计算输入 token 估算，只记录到正式 `request_started` 事件的 `usage.input_tokens`，经 Kafka、Consumer 写入 Doris `events_raw` 和 `event_details`。成功值的 source 为 `estimated`；关闭时不读取或传输请求正文。 [实现计划](plan/request-collection.md)
 
 响应事件 `usage_observed` 继续使用模型服务返回的准确 usage，只允许 `reported/unknown`。上游缺失时保持 null/unknown，不使用请求估算补齐。`requests`、`usage_effective`、日/月汇总及 TPOT 继续使用响应事件的数值。request_model 由同一次请求 JSON 解析提取，仅写请求事件，关闭采集或未知时为 null。
 
@@ -27,7 +27,7 @@ observer:
 
 Wasm 仅在取得额度后按单片最多 16 KiB 读取并旁路发送；不解析、校验 JSON，不完整缓冲、改写或暂停业务。请求方向使用独立序号、偏移和 EOS。请求体最多占 Pod 传输字节与条数额度的四分之一，并同时计入总额度；额度不足只停止请求输入采集，响应观察继续。共享传输故障仍可能影响同通道的响应观察，业务按 fail-open 路径透传。
 
-Observer 在独立有界池分词。等待条数和字节先达到任一限制即拒绝本次计数；任务出队后继续持有正文与执行额度。请求方向计入 parser_budget_bytes，最多使用其中一半，拼接/JSON/BPE 前另预留 `32 × body_bytes + 65536` 临时额度。运行任务持有槽位直到返回，关闭时不创建替补 goroutine。逻辑额度不能代替网关 RSS 对照验收。
+Observer 为请求处理设置独立有界资源。等待条数或字节数先达到上限时，本次输入计数为未知。逻辑额度不能代替网关 RSS 对照验收。
 
 200 项队列用于吸收突发，不是 200 QPS 的吞吐承诺。持续能力取决于文本、Worker、CPU 和 Observer 分流；扩大队列不能提高分词持续吞吐。
 
@@ -62,7 +62,7 @@ Observer 在独立有界池分词。等待条数和字节先达到任一限制�
 
 Wasm 与内部传输协议不变。已开启 request_body_capture_enabled 时，Observer 复用现有的完整 JSON 校验及顶层字段扫描提取 model，保存到 request_started.request_model。Consumer 原样写入已有 request_model 类型化列和 event_json，event_details 可直接查询；响应事件的 request_model 仍为 null，response_model 来自上游响应。
 
-该字段仅记录客户端请求的模型标识，不切换固定的分词编码，也不用于推断实际执行模型。仅保存非空白、无控制字符、合法 UTF-8 的字符串，最多 1024 字节。对编码后的字段先按最大 JSON 转义长度限制，再解码，避免恶意超长 model 分配大临时副本。缺失、类型错误、超长或非法 model 只将该字段置 null，不影响输入计数或响应用量。
+该字段仅记录客户端请求的模型标识，不切换固定的分词编码，也不用于推断实际执行模型。仅保存非空白、无控制字符、合法 UTF-8 的字符串，最多 1024 字节。缺失、类型错误、超长或非法 model 只将该字段置 null，不影响输入计数或响应用量。
 
 JSON 完整合法且 model 有效时，即使 messages 不支持计数，仍可保存 model，同时输入 token 保持 null/unknown。正文不完整、非法 JSON、超限、队列或执行额度不足时，不尝试从前缀猜测 model。新增处理只在 Observer 进行，不增加网关请求体读取、复制或旁路传输。
 
@@ -72,9 +72,9 @@ JSON 完整合法且 model 有效时，即使 messages 不支持计数，仍可�
 
 不计算 role/name 等额外字段，不加聊天模板补偿，不计算图片、音频、视频本身；特殊 token 字面量按普通文本处理。仅完整合法 UTF-8 JSON、非空 messages 数组且包含有效计数项时产生数值。因此这是通用文本与工具估算，与 vLLM/SGLang 的模型 tokenizer、聊天模板产生的准确 prompt_tokens 可能不同。
 
-Observer 原生依赖 github.com/tiktoken-go/tokenizer v0.7.0，不编入 Wasm。Go 1.25.0、TinyGo 0.40.1、proxy-wasm-go-sdk v0.24.0 不升级。Kafka 和 Doris 仅保留依配置提取的请求字段，日志不记录正文或字段值。
+Kafka 和 Doris 仅保留依配置提取的请求字段，日志不记录正文或字段值。
 
-## 查询与上线
+## 查询与兼容性
 
 ```sql
 SELECT observation_id, request_model, input_tokens, input_tokens_source, usage_status
@@ -83,13 +83,7 @@ WHERE event_type = 'request_started'
   AND observation_id = '<observation_id>';
 ```
 
-输入估算沿用现有 token 类型化列。先升级 Consumer 接受请求输入 estimated，再升级 Observer，最后更新 Wasm 并显式开启开关。schema_version 保持 1；旧 Consumer 会拒绝带估算的请求事件，不能先开启采集。关闭开关可恢复原有请求事件形态，响应契约和汇总口径保持一致。
-
-验证使用 `make test`、`make wasm`、`make k8s-test K8S_TEST_ARGS='--context kind-kind'`。正式集成用例覆盖开启/关闭、1M 输入、合法空文本、无效正文、缺少正文、非法/缺失模型及响应缺 usage，逐请求核对 Kafka 到 Doris，检查请求估算未替代响应数值或进入有效用量。
-
-输入 token 的正式接入证据见[正式事件接入验证](../verification/request-body-token-event-verification.md)；后续 request_model 验证见[请求模型验证](../verification/request-model-verification.md)。
-
-原型专用证据 CLI、基准程序和压测脚本已移除，回归保留正式单元及集成用例。[原型阶段 RSS 报告](../verification/request-body-token-prototype-verification.md)仅记录当时本地 2 QPS 的测量：请求体开关的网关 RSS 稳态增量 16.70–18.06 MiB（16.19%–17.72%），插件相对未安装最大采样增量 67.27 MiB。它不代表本轮正式事件集成后的重新容量验收；单 Pod 200 QPS、60 秒流、额外 RSS ≤2048 MiB 仍未通过。
+输入估算沿用现有 token 列，事件 `schema_version` 保持 1。旧 Consumer 会拒绝带估算的请求事件。升级及实测入口见[读写升级与验证](plan/request-collection.md#读写升级)。
 
 ## 按字段采集请求正文
 
@@ -120,7 +114,7 @@ WHERE event_type = 'request_started'
   AND request_body['tenant'] = 'team-a';
 ```
 
-已有库先执行 007 添加 Map 列，确认列变更完成，再执行 008 更新明细视图。Kafka 模式随后升级 Consumer，两种模式均在升级 Observer 后配置选择器。禁用选择器可将 `request_body_selectors` 恢复为空列表，已入库字段仍可查询。日、月汇总使用原有的列和统计口径。
+关闭选择器可将 `request_body_selectors` 恢复为空列表，已入库字段仍可查询。日、月汇总沿用现有口径。
 
 ## 请求头与用户用量查询
 

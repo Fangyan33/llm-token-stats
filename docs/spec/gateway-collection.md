@@ -1,6 +1,6 @@
 # 网关采集规格
 
-状态：已实现。部署见[组件运行说明](../collection-components.md)。配置额度与生产 RSS 实测是两项独立的验收证据。
+状态：已实现。部署见[组件运行说明](../collection-components.md)。配置额度与生产 RSS 实测是两项独立的验收证据。 [实现计划](plan/gateway-collection.md)
 
 ## 1. 范围与技术决策
 
@@ -9,8 +9,6 @@
 支持 OpenAI 兼容 Chat Completions JSON/SSE。模型服务负责返回 usage；网关不添加或覆盖 include_usage；默认不读取请求正文，显式开启请求体采集时仅有界分片发送，仍禁止在 Wasm 中解析、校验、完整缓冲或改写正文。响应未知用量保持 null/unknown，不估算、不补零；请求输入估算仅写开始事件。关闭请求体采集时，1M 上下文 token 不产生采集正文副本；32 MiB 只是透传边界测试，不是请求大小限制。网关原有请求上限继续由业务配置决定。
 
 Wasm 保留请求头元数据、状态及时间事实，request_model 由 Observer 从已采集请求正文提取，仅写开始事件，关闭采集或未知为 null；response_model 仍来自响应。只观察入口服务的最终响应，不推测内部调用或隐藏重试的消耗。完整请求和响应正文只临时处理，密钥不进入事件、持久化或日志。显式配置的请求字段可随开始事件写入 Kafka 或 Doris，见[请求采集规格](request-collection.md)。
-
-当前基线为 Go 1.25.0、TinyGo 0.40.1、固定 SDK v0.24.0 本地扩展。Kubernetes E2E 使用 kind-kind、Istio 1.13.5 和 proxyv2:1.13.5（Envoy 1.21.3-dev）；本地结果不等于私有生产镜像或生产容量验收。
 
 ## 2. 架构与接入契约
 
@@ -57,33 +55,19 @@ Wasm 与 Observer 通过共享双向 gRPC 传输，升级时配套发布。Kafka
 
 每 Worker 默认 4 条长期双向 gRPC 流。各流批次序号从 1 连续递增；单批最多 32 KiB、128 个 CaptureFrame，tick 每 10 ms 刷新未满批。每个 capture 的帧序号从 1 连续递增：Start、ResponseHeaders、RESPONSE BodyChunk、End。请求正文默认不传输；显式开启 request_body_capture_enabled 时允许 REQUEST BodyChunk，独立停止该方向不会取消响应观察。响应片段最多 16 KiB；只有原回调最后一个分片带 EOS，拆片保留相同原回调时间。
 
-ObservationAckBatch 累计确认已处理的最高批次序号，释放待发及未确认记录的逻辑额度。它不保证 Kafka/Doris 持久化。CaptureAck 返回 UUID 和该观察已处理帧序号；close_stream 仅关闭该观察，不关闭共享 gRPC。Observer 按递增 capture_id 的高水位忽略已关闭观察的迟到片段，无长期 tombstone 表。
+ObservationAckBatch 的 `accepted_batch_seq` 是按上述接管语义累计确认的最高批次序号，Wasm 据此释放已确认批次的逻辑额度。CaptureAck 返回 UUID 和该观察已处理帧序号；close_stream 仅关闭该观察，不关闭共享 gRPC。Observer 按递增 capture_id 的高水位忽略已关闭观察的迟到片段，无长期 tombstone 表。
 
 Cancel 是独立控制帧，不声称业务 End 或 EOS。单条采集的解析/序号/超限错误定稿该观察，其他观察继续；批次协议错误或连接故障影响该传输中的观察。ACK 超过 2 秒关闭受影响传输，100 ms 后允许重新建立，不重传旧观察。Wasm 默认 30 分钟、最长 1 小时，Observer 内部固定 1 小时加 5 秒。有效 End 先保存，迟到 ACK 写失败不丢弃已见终态。
 
-## 4. WASM 插件实现
+## 4. Wasm 采集行为与额度
 
-### 4.1 SDK 最小扩展
+请求、响应回调直接 Continue。默认只记录请求正文长度和 EOS，显式开启后按最多 16 KiB 单片旁路，响应也按此上限读取。插件不保留每个请求的响应尾部。模型服务决定是否返回 usage，缺失时记为 null/unknown 和 missing_usage。慢上传的前缀立即转发。
 
-固定 SDK 副本只增加 gRPC stream/send/cancel、Root token 回调和不 panic 的指标操作。更改记录在 third_party/proxy-wasm-go-sdk/PATCHES.md。不将 gRPC-Go、tokenizer 或 JSON/SSE 解析器编入 Wasm。
-
-### 4.2 上下文和状态机
-
-HTTP context 保存必要标志及轻量观察指针，Root 保存观察表、超时堆、固定传输及批次账本。Start 元数据最多 6144 字节。请求正文默认只统计字节数及 EOS；显式开启时先申请总额度和四分之一请求体子额度，按单片最多 16 KiB 读取并旁路发送，不解析或校验 JSON。所有回调 Continue。响应每次最多读取 16 KiB，逐片进入共享批次，不为每请求保留响应尾部窗口。
-
-Wasm 直接向每条共享传输的固定上限批缓冲编码，先领取 Pod 额度再读取最多 16 KiB 响应；发送和接收缓冲使用后清零。普通确认单遍校验并复用 ACK 数组；累计确认清空记录中的引用并复用队列。通道故障先标记失效，回调最多回收 64 项，tick 合计另回收最多 256 项；通道观察通过双向链表定位，取消控制帧进入共享批次。取消未确认前继续持有 native 额度。卸载没有后续 tick，需要排空残余状态，不将这部分生命周期成本等同于正常回调上限。
-
-metrics_enabled 默认为 false：不定义或更新 Wasm 自定义 metering_* 指标；与采集数据、额度控制独立。true 时 Counter 在事件发生时更新，三个资源 Gauge 每秒汇总，加载和清理时同步最终值。Observer/Consumer 指标及原始回调时间不受此开关影响。
-
-HTTP context 完成后发送 End，Root 在收到关闭 ACK 或超时后释放观察。共享流关闭后清理其观察和账本。指标失败不得 panic。主线程初始化共享账本，Worker 克隆后使用同一账本分块领取额度；vm_id 必须稳定且 Pod 只能安装一个本采集插件实例。
-
-### 4.3 正文透传
-
-模型服务决定是否返回 usage。缺失时结果记录 null/unknown 和 missing_usage。慢上传时前缀立即转发。
+`metrics_enabled` 默认 false，与采集数据和额度独立。开启时，计数器在事件发生时更新，三个资源 Gauge 每秒汇总，加载及清理时同步最终值。Observer/Consumer 指标及原回调时间不受此开关影响。
 
 ### 4.4 流控、内存与释放
 
-Pod 级 SharedData CAS 账本同时限制观察数、待发及未确认载荷、记录数。Worker 分块额度为 1 MiB、1024 条记录、256 个观察；无额度立即放弃，不排队等待。额度包括尚未 flush 的批次，累计 ACK 后释放。Worker 不活动时归还空闲块，正常卸载归还剩余额度；不靠租约到期回收可能仍持有 native 缓冲的额度。额度配置不一致时新实例停用采集，调整额度须重启 Pod；异常 VM 无法清理时可能保守保留额度，恢复前允许漏采。
+Pod 级总额度同时限制观察数、待发及未确认载荷、记录数。额度不足立即跳过采集。未发送批次计入额度，累计 ACK 后释放。稳定 `vm_id` 下每个 Pod 只安装一个采集实例。配置额度不一致时停用新实例的采集，调整额度须重启 Pod。
 
 | 字段 | 类型 | 默认值 |
 | --- | --- | --- |
@@ -102,21 +86,15 @@ Pod 级 SharedData CAS 账本同时限制观察数、待发及未确认载荷、
 | transport_batch_max_bytes | 整数 | 32768 |
 | transport_batch_max_frames | 整数 | 128 |
 
-默认总量为 131072 个观察、256 MiB 载荷、524288 条记录。它们不随 Worker 数或发布代数成倍增大；运行时只能使用同 vm_id 的共享账本。发布中须控制同时存活代数，旧新 Wasm 代码可能拥有独立 VM 状态，不能仅凭逻辑额度宣称 RSS 达标。
+默认总量为 131072 个观察、256 MiB 载荷、524288 条记录。它们不随 Worker 数或发布代数成倍增大。发布中须控制同时存活代数，旧新 Wasm 代码可能拥有独立 VM 状态，不能仅凭逻辑额度宣称 RSS 达标。
 
 采集时长只通过 Wasm 的 observation_max_ms 设置，省略时及模板默认均为 1800000 ms（30 分钟），显式配置允许范围 1–3600000 ms（最多 1 小时），0 和 null 不合法。从请求头进入开始计时，包含请求上传、上游等待及流式响应。正常结束立即清理；到期只停止该观察，业务继续透传。ACK 和结束确认超时仍分别受 2000 ms 上限约束，不随采集时长增加。
 
-额外 RSS 上限是每 Pod 2048 MiB，包含 Wasm heap、Envoy native 缓冲、HTTP/2 和元数据。256 MiB 载荷额度不是 RSS 硬上限。取消 hostcall 失败时保留未确认 native 缓冲的额度并重试；卸载时仍失败则保守保留共享额度直至 Pod 重启。VM/Envoy 故障和代码替换期 native 状态的实际释放仍须在目标镜像测量；业务优先。不要通过降低观察数来替代用户最新确认的单 Pod 200 QPS / 60 秒流容量目标。
+额外 RSS 上限是每 Pod 2048 MiB，包含 Wasm heap、Envoy native 缓冲、HTTP/2 和元数据。256 MiB 载荷额度不是 RSS 硬上限。VM/Envoy 故障和代码替换可能保留 native 状态，释放与 RSS 需在目标镜像验证。
 
 ## 5. Observer 解析及一次定稿
 
-### 5.1 状态管理
-
-每条共享流只有接收、ACK 写入和串行处理协程及有界队列，不按观察创建永久协程、ticker 或 gRPC 流。归属查询只在开始时产生独立有界任务。观察表及超时堆独立定稿，单次 ACK 最多 32 KiB/128 项，阻塞写超过 2 秒结束传输。
-
-Observer 不再接受 max_observation_ms 配置项。内部从接纳 Start 后固定 1 小时＋5 秒清理没有收到 End/Cancel 的观察，避免共享传输仍正常时残留观察永久占用额度；正常 End/Cancel 或传输故障仍会提前清理。更新部署时移除旧配置字段，先更新并确认 Observer 就绪，再更新 Wasm 配置及制品。该兜底不表示所有观察至少保留 1 小时。
-
-取消累计 100 ms 墙钟解析期限和输入 16 倍累计预留。每观察按必要状态及实际保留响应缓冲计账；分配前做有界临时预留，解析后按保留容量归还，较大的已完成 SSE 行/事件立即释放。parser_budget_bytes 默认 10 GiB、最大 64 GiB，按内存实际需要配置 Observer 资源；超过额度只取消采集。max_active_observations 默认/最大 1048576，max_connections 默认 1024、最大 4096。
+Observer 对每个接纳的观察只定稿一次。正常 End/Cancel 或连接故障清理观察，未收到终态的兜底清理期限为接纳 Start 后 1 小时加 5 秒。`max_observation_ms` 已从 Observer 配置移除。解析额度耗尽只取消采集。配置默认值为 `parser_budget_bytes` 10 GiB（最大 64 GiB）、`max_active_observations` 1048576（也是最大值）、`max_connections` 1024（最大 4096）。
 
 ### 5.2 解析规则
 
@@ -144,7 +122,7 @@ usage 六类 token 的 value/source、raw_usage_json 安全白名单、资格及
 
 两类事件使用相同固定字段集；`x_request_id` 在同一请求的开始与结果事件中相同，无法取得时显式为 null。关闭请求体采集时 start 的 `usage=null`、`usage_status=not_applicable`；开启时仅 input_tokens 可以是 estimated，其余子项为 null/unknown，状态为 partial 或 unknown。start 始终 `usage_eligible=false`、`raw_usage_json="{}"`，结束时间为 null、`terminal_observed=false`。请求事件等待冻结归属和输入计数后只发一次，可晚于响应结果事件到达。结果事件同时保存用量、`terminal_observed` 和可取得的结束时间；未收到有效 End 时结束时间为 null，不填零或虚构完成状态。未获得模型、HTTP 状态等字段显式写 null；结果事件的 observation_status 反映采集完整性，不能因 HTTP 200 强行标 complete。
 
-字段值由 Go 固定 struct 编码，字段顺序固定、无缩进，按 Schema 对可空字段输出 null，可省略的请求正文 Map 只在存在有效选中项时输出，字符串采用 Go encoding/json 默认转义；不接受同名重复 JSON key、未知顶层字段或自由扩展 map。Consumer 解码后按同一 schema struct 重编码为 `event_json`，计算 SHA-256 小写十六进制 `payload_hash`。摘要不含 Kafka 坐标/入库时间，包含 producer_id、事件时间和全部业务字段。重放保留原事件，不重新生成时间或 producer_id。
+事件使用规范 JSON 编码。相同规范内容重放时摘要相同，Kafka 坐标和入库时间不影响摘要。编码和冲突核验见[实现计划](plan/gateway-collection.md#事件编码投递与冲突恢复)。
 
 模型长度扩大后，两个模型字段在 JSON 转义情况下最多占约 12 KiB；单事件最大 **32 KiB**（按序列化后字节计），Observer 和 Consumer 使用同一上限，独立于 gRPC 单帧 32 KiB 限制；超限在发送前丢弃并计数。`anomaly_codes` 去重排序，最多 32 个固定枚举；不放异常堆栈、正文和密钥。v1 封闭枚举为 invalid_model、identity_invalid、invalid_usage、usage_conflict、missing_usage、missing_end、protocol_error、protocol_incomplete、unsupported_encoding、unsupported_content_type、parse_limit、transport_lost、observation_timeout、clock_anomaly。
 
@@ -183,7 +161,7 @@ Observer 先将定稿事件提交到副本独占的 SQLite 持久队列。Kafka 
 
 `requests` 一行代表一个已记录请求，不能直接对事件表 `COUNT(*)` 当调用量。有开始事件而没有结果事件时，`usage_status=not_observed`，token 为 NULL，不意味着零用量。`usage_effective` 只用于当前有效用量核验；未知、部分、冲突与未观察到的状态仍需分别展示。
 
-Consumer 在提交 offset 前按本批 UUID 跨全部在线分区核对事件变体、开始时间和身份摘要，发现冲突即写 `request_conflict_ids` 并确认可见。每分钟补偿检测从持久消费水位及在线分区巡检恢复输入，不依赖内存中的最近 UUID；详见[组件运行说明](../collection-components.md#consumer-恢复与统计边界)。当前变体共存时视图立即隔离；标记保证其中一份过期后仍隔离。检测器若无法在最早证据过期前持久化标记，暂停对外有效用量查询并报警。日志仅输出事件 ID/摘要，不输出 `event_json`。
+相同请求的不同内容保留为冲突证据。在线变体共存时立即隔离，持久冲突标记在较早证据过期后仍阻止该请求重新进入有效用量。无法及时保存冲突标记时暂停对外有效用量查询并报警。
 
 ### 7.3 查询样例
 
@@ -234,7 +212,7 @@ WHERE request_date = ? AND customer_id = ?;
 
 Kafka 模式按分区连续提交 offset。原始或拒收记录、冲突标记、日期通知及批次回执确认可见后才提交。未知版本暂停分区，已支持版本的永久非法消息只保存故障诊断。冻结、重试、再均衡和断点恢复见[组件运行说明](../collection-components.md#consumer-恢复与统计边界)。
 
-## 9. 配置、构建与部署
+## 9. 配置与部署
 
 ### 9.1 插件配置
 
@@ -298,21 +276,17 @@ Kafka 模式按分区连续提交 offset。原始或拒收记录、冲突标记�
 
 默认名称 llm-token-stats-envoyfilter-wasm，源码渲染保留代理命名空间匹配，离线包依赖工作负载选择器。两种发布路径与核验步骤见[部署说明](../deployment.md)。远程 Wasm 保留 SHA-256、ECDS 透明兜底及 nack_on_code_cache_miss，模板不能原样用于生产；配套更新两端后验证配置实际激活和故障透传。
 
-### 9.4 当前代码组织与构建
-
-make generate、make build、make wasm、make test。网关变更另运行 make k8s-test，完整具名 PASS、无跳过才是全套 E2E 通过，不能以 Job 成功代替。测试资源由 make k8s-clean 按所有权清理。
-
 ## 10. 指标、故障及上线
 
 active_streams 历史 Wasm 指标名现在表示观察数，inflight_bytes/messages 表示待发及未确认的逻辑载荷/记录。Observer 暴露 active_observations、parser_reserved_bytes、定稿、ACK 失败和 Producer 结果。日志只含固定原因及非敏感状态，不含正文、凭据或 capture_id 高基数标签。
 
 资源不足、Observer 中断、ACK 超时、解析超限、Kafka/Doris 不可用都不阻塞业务。采集完整性和业务 200 必须分别检查。上游缺 usage 应产生完整终态、null 用量及 missing_usage；采集损失必须通过缺行、transport_lost、missing_end 等独立归因。
 
-## 11. 验证样例、性能与任务拆分
+## 11. 容量与验收
 
 执行入口为 [回归与容量工具](../collection-testing.md#本地-docker-回归与容量测试)。按用户最新确认的容量目标：单 Pod 开环 200 QPS、60 秒 SSE（约 12000 活跃流），预热 60 秒、稳定 300 秒、排空后对账。输入分布为 20% 1M、50% 200K、20% 500K、10% 100K，按实际字节生成合成正文并记录；token 数以独立 tokenizer 核验为证，不以字节数直接替代。对照不安装/启用插件，采样 Envoy RSS 峰值、平台期、排空值、CPU、业务错误和采集异常，额外 RSS <=2048 MiB。可控服务始终返回 usage 时必须 100% 采集并最终 Doris 可见；上游主动省略 usage 单独验证为 null。
 
-本地回归另包括 100 请求/并发 2、16k 合成输入/1k 输出及超过旧 60 秒边界的流，32 MiB 透传、响应大片拆分、ACK 停滞、连接重建、Observer 重启、共享额度/多 Worker/卸载释放。容量工具和报告必须保留原始参数及失败，机器不足时不得降低目标后称容量通过。仅有本地环境无法证明生产 15c、原有约 12 GiB RSS 网关的最终容量。
+本地用例和目标环境的隔离边界见[构建、部署与验证](plan/gateway-collection.md#构建部署与验证)。
 
 ## 请求性能时间事实
 

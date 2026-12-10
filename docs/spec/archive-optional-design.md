@@ -2,7 +2,7 @@
 
 状态：后续可选方案，修订日期：2026-10-13。当前不交付 archive-worker、归档状态 schema、S3/MinIO 部署或归档查询接口；一期仅依赖 Doris 一年明细、日/月汇总及[Doris 协调状态](../doris-summary-coordination.md)，采集与汇总无需额外 PostgreSQL。
 
-当前代码已交付采集/Consumer、日/月物化视图和 usage-worker，尚无归档运行组件。本文为可选目标；归属字段采用[接口实现](identity-lookup.md)的唯一事件模型，不在归档侧重新查询 PG 或第三方 API 改写历史归属。
+当前代码已交付采集/Consumer、日/月物化视图和 usage-worker，尚无归档运行组件。 [实现计划](plan/archive-optional-design.md)本文为可选目标；归属字段采用[接口实现](identity-lookup.md)的唯一事件模型，不在归档侧重新查询 PG 或第三方 API 改写历史归属。
 
 ## 1. 何时采用
 

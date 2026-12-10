@@ -5,7 +5,7 @@ import re
 import shutil
 import time
 
-IMAGES = ('apache/kafka:3.9.2', 'apache/doris:all-in-one-4.1.3', 'istio/proxyv2:1.14.6')
+IMAGES = ('apache/kafka:3.9.2', 'apache/doris:all-in-one-4.1.3', 'istio/proxyv2:1.13.5')
 
 
 def discover_tests(root):

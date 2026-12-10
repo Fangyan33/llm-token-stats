@@ -51,7 +51,7 @@ flowchart LR
 
 主模块使用 Go 1.25.0，插件使用 TinyGo 0.40.1 和仓库内固定的 Proxy-Wasm SDK，Python 脚本需要 3.10+。`make test` 包含 Go 竞态测试，需要可用的 C 编译器；开发联调还需要 Docker Engine 和 Docker Compose v2。以下命令均在仓库根目录执行。
 
-Compose 直接加载联调使用 proxyv2 1.13.5；ECDS 隔离评估使用 proxyv2 1.14.6 数据平面，保留原 1.13.5 控制面。Kafka 和 Doris 分别使用 3.9.2、4.1.3。替换网关或 SDK 版本后，需要重新验证 ABI、hostcall 和过滤器行为。
+Compose 直接加载联调使用 proxyv2 1.13.5；ECDS 隔离评估的数据面和控制面均固定为 1.13.5。Kafka 和 Doris 分别使用 3.9.2、4.1.3。替换网关或 SDK 版本后，需要重新验证 ABI、hostcall 和过滤器行为。
 
 ```sh
 make test       # 契约检查、Python 测试、主模块和独立插件模块的 Go 竞态测试
@@ -101,7 +101,7 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
   PACKAGE_ARGS='--accepted-request-host api.company.com --include-dependency-images'
 ```
 
-`make package` 构建两个 Wasm 和 Observer、Consumer、usage-worker、Counter Service 四个应用镜像。可分别用 `make wasm-observer` 和 `make wasm-limiter` 构建对应插件。两个独立 Wasm 位于 `wasm/`，应用镜像共用 `images/images.tar`，默认平台为 `linux/amd64`。增加 `--include-dependency-images` 时同时归档 Redis 8.6.1、Kafka 3.9.2、Doris 4.1.3 和 Istio proxyv2 1.14.6。
+`make package` 构建两个 Wasm 和 Observer、Consumer、usage-worker、Counter Service 四个应用镜像。可分别用 `make wasm-observer` 和 `make wasm-limiter` 构建对应插件。两个独立 Wasm 位于 `wasm/`，应用镜像共用 `images/images.tar`，默认平台为 `linux/amd64`。增加 `--include-dependency-images` 时同时归档 Redis 8.6.1、Kafka 3.9.2、Doris 4.1.3 和 Istio proxyv2 1.13.5。
 
 默认部署使用 Doris 直写。Kafka 的 broker、Consumer 和切换配置随包放在 `options/kafka/`。应用镜像归档包含 Consumer，供离线启用 Kafka 选项。默认部署需要在目标节点准备 Doris 镜像，启用 Kafka 时再准备 Kafka 镜像。Istio 复用已有网关。`manifest.json` 记录镜像及可选清单路径。
 
@@ -551,7 +551,7 @@ python3 scripts/render_gateway_filter.py \
 kubectl apply -f "$DEPLOY_DIR/envoyfilter.enabled.yaml"
 ```
 
-上述源码渲染命令通过代理版本条件排除已复现崩溃的 Istio 1.13.x。候选验收数据平面为 `istio/proxyv2:1.14.6` / Envoy 1.22.7-dev。该历史版本仅用于隔离评估，生产需选择受支持的完整版本组合完成验收。[ECDS 验证记录](docs/spec/plan/envoyfilter-ecds-verification.md)
+上述源码渲染命令通过代理版本条件排除已复现崩溃的 Istio 1.13.x。隔离测试固定为 `istio/proxyv2:1.13.5` / Envoy 1.21.3-dev，测试入口单独匹配该版本。该历史版本仅用于隔离评估，生产需选择受支持的完整版本组合完成验收。[ECDS 验证记录](docs/spec/plan/envoyfilter-ecds-verification.md)
 
 目标网关需在 Pod 注解中保留 ECDS 指标，合并到既有 `proxy.istio.io/config`，不要覆盖其他代理设置：
 
@@ -612,7 +612,7 @@ make k8s-test
 
 默认 context 为 `kind-kind`，测试命名空间为 `metering-wasm-verify`。Observer、Consumer、fixture、integration 镜像统一使用 Git tag 或 commit 短 hash 作为版本，测试 topic、消费组和诊断目录则使用随机 run-id。
 
-测试结束后会保留资源和 `.tmp/k8s-collection/` 下的结果；再次执行时，会先清理归属于本测试的旧环境。隔离采集网关及临时 Envoy 使用原始 `istio/proxyv2:1.14.6`，不挂载或打包 Wasm 到采集网关。完整前置条件、断言和自定义参数见[测试用例](docs/kubernetes-collection-test.md)，实际结果见[验证记录](docs/spec/plan/gateway-collection-verification.md)。
+测试结束后会保留资源和 `.tmp/k8s-collection/` 下的结果；再次执行时，会先清理归属于本测试的旧环境。隔离采集网关及临时 Envoy 使用原始 `istio/proxyv2:1.13.5`，不挂载或打包 Wasm 到采集网关。完整前置条件、断言和自定义参数见[测试用例](docs/kubernetes-collection-test.md)，实际结果见[验证记录](docs/spec/plan/gateway-collection-verification.md)。
 
 ```sh
 kubectl --context kind-kind -n metering-wasm-verify get deployment,pod,svc

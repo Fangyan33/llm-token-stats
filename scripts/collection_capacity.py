@@ -17,7 +17,7 @@ import uuid
 from render_doris_sql import MIGRATIONS, render_sql
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGES = {'envoy': 'istio/proxyv2:1.14.6', 'kafka': 'apache/kafka:3.9.2',
+IMAGES = {'envoy': 'istio/proxyv2:1.13.5', 'kafka': 'apache/kafka:3.9.2',
           'doris': 'apache/doris:all-in-one-4.1.3'}
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MIXED_CONTEXTS = (1000000, 200000, 200000, 500000, 200000,

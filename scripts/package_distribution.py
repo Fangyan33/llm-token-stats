@@ -28,7 +28,7 @@ RATE_LIMITER = ROOT / 'components/rate-limiter'
 RATE_LIMITER_WASM = ROOT / 'dist/rate-limiter-plugin.wasm'
 PROJECT_COMPONENTS = ('observer', 'consumer', 'usage-worker', 'counter-service')
 RUNTIME_IMAGES = {'redis': 'redis:8.6.1','kafka': 'apache/kafka:3.9.2', 'doris': 'apache/doris:all-in-one-4.1.3',
-                  'gateway': 'istio/proxyv2:1.14.6'}
+                  'gateway': 'istio/proxyv2:1.13.5'}
 
 
 def run(command, capture=True):

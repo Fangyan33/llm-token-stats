@@ -191,7 +191,7 @@ class Harness:
             self.selection = select_tests(k8s_integration.discover_tests(ROOT),
                                           getattr(args, 'tests', ()), getattr(args, 'groups', ()))
         self.namespace = args.namespace
-        self.proxy_version = getattr(args, 'proxy_version', '1.14.6')
+        self.proxy_version = getattr(args, 'proxy_version', '1.13.5')
         self.proxy_image = 'istio/proxyv2:' + self.proxy_version
         self.kube = ['kubectl', '--context', args.context]
         self.base = ROOT / '.tmp/k8s-collection' / args.context / args.namespace
@@ -356,7 +356,6 @@ class Harness:
                           'stringData': credentials})
         text = (ROOT / 'deploy/k8s-test/fixtures.yaml').read_text()
         text = text.replace('TEST_NAMESPACE', self.namespace).replace('TEST_FIXTURE_IMAGE', self.images['fixture'])
-        text = text.replace('docker.io/istio/proxyv2:1.14.6', 'docker.io/' + self.proxy_image)
         resources.extend(decode_resources(self.kubectl('create', '--dry-run=client', '-f', '-',
                                                        '-o', 'json', input=text)))
         for resource in resources:
@@ -969,7 +968,7 @@ def main(argv=None, *, action=None):
     parser.add_argument('--context', default='kind-kind')
     parser.add_argument('--kind-cluster', default='kind')
     parser.add_argument('--namespace', type=namespace_name, default='metering-wasm-verify')
-    parser.add_argument('--proxy-version', choices=['1.13.5', '1.14.6'], default='1.14.6',
+    parser.add_argument('--proxy-version', choices=['1.13.5'], default='1.13.5',
                         help='仅指定隔离测试的数据平面版本，不修改控制面和既有网关')
     parser.add_argument('--test', dest='tests', action='append', default=[], metavar='TestXxx',
                         help='精确选择 Go 顶层用例，可重复指定；运行其全部子用例')
@@ -980,8 +979,8 @@ def main(argv=None, *, action=None):
     parser.add_argument('--startup-timeout-seconds', type=int, help='覆盖 Doris/Kafka 的启动等待时间')
     parser.add_argument('--rate-limiter-upgrade-image', help='共存专项使用的本地旧发行包镜像')
     args = parser.parse_args(argv)
-    if 'coexistence' in args.groups and (args.groups != ['coexistence'] or args.tests or args.proxy_version != '1.14.6'):
-        parser.error('coexistence 单独执行，使用 1.14.6 测试代理')
+    if 'coexistence' in args.groups and (args.groups != ['coexistence'] or args.tests):
+        parser.error('coexistence 单独执行，使用 1.13.5 测试代理')
     if args.rate_limiter_upgrade_image and 'coexistence' not in args.groups:
         parser.error('--rate-limiter-upgrade-image 只用于 coexistence')
     if args.action != 'test' and (args.tests or args.groups or args.list_tests):

@@ -10,7 +10,7 @@
 
 Wasm 保留请求头元数据、状态及时间事实，request_model 由 Observer 从已采集请求正文提取，仅写开始事件，关闭采集或未知为 null；response_model 仍来自响应。只观察入口服务的最终响应，不推测内部调用或隐藏重试的消耗。正文和密钥不写入日志、Kafka 或 Doris；响应只在有界旁路和 Observer 解析内存中临时存在。
 
-当前基线为 Go 1.25.0、TinyGo 0.40.1、固定 SDK v0.24.0 本地扩展。Kubernetes E2E 使用 kind-kind、Istio 1.13.5 和 proxyv2:1.14.6（Envoy 1.22.7-dev）；本地结果不等于私有生产镜像或生产容量验收。
+当前基线为 Go 1.25.0、TinyGo 0.40.1、固定 SDK v0.24.0 本地扩展。Kubernetes E2E 使用 kind-kind、Istio 1.13.5 和 proxyv2:1.13.5（Envoy 1.21.3-dev）；本地结果不等于私有生产镜像或生产容量验收。
 
 ## 2. 架构与接入契约
 

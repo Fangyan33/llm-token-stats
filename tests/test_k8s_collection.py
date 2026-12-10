@@ -13,9 +13,9 @@ import k8s_collection as k8s
 
 class KubernetesCollectionTests(unittest.TestCase):
     def test_builds_and_kind_import_use_git_version_for_all_images(self):
-        for version, proxy_version in (('v1.2.3', '1.13.5'), ('0123456789ab', '1.14.6')):
+        for version in ('v1.2.3', '0123456789ab'):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
-                harness = self.harness(directory, proxy_version)
+                harness = self.harness(directory)
                 harness.run_id = 'unrelated-random-run-id'
                 with patch.object(k8s, 'resolve_image_tag', return_value=version), \
                         patch.object(k8s, 'run') as run, \
@@ -26,7 +26,7 @@ class KubernetesCollectionTests(unittest.TestCase):
                 self.assertEqual([cmd[cmd.index('-t') + 1] for cmd in builds], expected)
                 self.assertEqual(run.call_args_list[-2].args[0], ['kind', 'load', 'docker-image',
                                                                  *k8s.k8s_integration.IMAGES[:2],
-                                                                 'istio/proxyv2:' + proxy_version, '--name', 'kind'])
+                                                                 'istio/proxyv2:1.13.5', '--name', 'kind'])
                 self.assertEqual(run.call_args_list[-1].args[0], ['kind', 'load', 'docker-image',
                                                                  *expected, '--name', 'kind'])
                 saved = json.loads((Path(directory) / 'images.json').read_text())
@@ -60,7 +60,7 @@ class KubernetesCollectionTests(unittest.TestCase):
             with self.assertRaises(argparse.ArgumentTypeError):
                 k8s.namespace_name(name)
 
-    def harness(self, directory, proxy_version='1.14.6'):
+    def harness(self, directory, proxy_version='1.13.5'):
         harness = k8s.Harness(argparse.Namespace(context='kind-kind', kind_cluster='kind',
                                                  namespace='metering-wasm-verify', proxy_version=proxy_version))
         harness.base = harness.output = Path(directory)

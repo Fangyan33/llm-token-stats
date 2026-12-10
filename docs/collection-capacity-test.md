@@ -1,6 +1,6 @@
 # 响应采集回归与容量对照
 
-测试入口只创建带唯一运行 ID 的本地 Docker 容器，使用固定 Envoy 1.22.7-dev 镜像、实际 Observer Producer 和 Kafka。模型为合成 SSE 服务，不调用生产模型；输入正文可用独立工具离线核验 token 数。Kafka 收完事件并停止网关、负载和 Observer 后，再启动实际 Consumer/Doris 对账，以减少本地同时运行的内存需求。结束时只删除本轮容器，原始请求结果、配置、日志和报告保存在 `.tmp/collection-capacity/<运行ID>/`。
+测试入口只创建带唯一运行 ID 的本地 Docker 容器，使用固定 proxyv2:1.13.5 镜像、实际 Observer Producer 和 Kafka。模型为合成 SSE 服务，不调用生产模型；输入正文可用独立工具离线核验 token 数。Kafka 收完事件并停止网关、负载和 Observer 后，再启动实际 Consumer/Doris 对账，以减少本地同时运行的内存需求。结束时只删除本轮容器，原始请求结果、配置、日志和报告保存在 `.tmp/collection-capacity/<运行ID>/`。
 
 ```sh
 # 100 请求/并发 2，16K 合成输入/1K 合成输出

@@ -32,7 +32,7 @@ def build_images(h):
         run(['docker', 'pull', redis], timeout=180, capture=False)
     images = [h.images['counter-service'], redis]
     if h.args.rate_limiter_upgrade_image:
-        images.extend((h.args.rate_limiter_upgrade_image, 'istio/proxyv2:1.13.5'))
+        images.append(h.args.rate_limiter_upgrade_image)
     run(['kind', 'load', 'docker-image', *images, '--name', h.args.kind_cluster], timeout=240, capture=False)
 
 
@@ -144,8 +144,8 @@ def checks(h):
             write_json(h.output / ('chain-' + pod + '.json'),
                        wait_for('活动监听器按预期加载过滤器', ordered, 60))
 
-    def select_proxy(version, conversion):
-        image = 'docker.io/istio/proxyv2:' + version
+    def set_wasm_conversion(conversion):
+        image = 'docker.io/' + h.proxy_image
         patch = {'spec': {'template': {'spec': {'containers': [
             {'name': 'istio-proxy', 'image': image, 'env': [
                 {'name': 'ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION', 'value': conversion}]}]}}}}
@@ -207,7 +207,7 @@ def checks(h):
     if previous_image:
         # The historical Wasm imports proc_exit from its command-mode toolchain.
         # Establish the old policy on its original proxy before upgrading.
-        pods = select_proxy('1.13.5', 'true')
+        pods = set_wasm_conversion('true')
         h.apply(previous_filter)
         limit(0)
         wait_policy_denial(pods)
@@ -219,7 +219,7 @@ def checks(h):
         h.apply(workload)
         rollout('deployment/' + COUNTER)
         h.apply(limiter)
-        pods = select_proxy(h.proxy_version, 'false')
+        pods = set_wasm_conversion('false')
         require(h.get('-n', ns, 'get', 'envoyfilter', LIMITER)['metadata']['uid'] == old_uid,
                 '升级重建了限流 EnvoyFilter')
         require(h.get('-n', ns, 'get', 'pvc', REDIS + '-pvc')['metadata']['uid'] == rule_pvc, '升级重建了 Redis PVC')

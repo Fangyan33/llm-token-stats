@@ -191,7 +191,7 @@ sha256sum dist/gateway-observer-v1.wasm dist/gateway-observer.download.wasm
 
 网关通过 ECDS 使用原生 `code.remote` 加载，下载超时 5 秒、额外重试 0 次，设置 `fail_open: true` 和 `nack_on_code_cache_miss: true`。HTTP 过滤器配置 Lua 透传默认值及 `apply_default_config_without_warming: true`，首次下载不会阻塞监听器；后续 ECDS 更新被拒绝则保留上一份有效配置。关闭态直接安装 Lua，不依赖 Wasm。
 
-当前 ECDS 候选验收网关使用原始 `istio/proxyv2:1.14.6`（Envoy 1.22.7-dev）。1.13.x 已复现宿主崩溃，关闭态 Lua 适用于旧代理。独立渲染的启用补丁默认以 `proxyVersion` 排除 1.13.x。应用分发包中的启用清单前，须确认所有匹配网关均使用兼容 ECDS 的代理版本。本地控制面仍为 1.13.5，仅用于隔离兼容性评估。生产应选择受支持的完整 Istio 版本组合并完成 G0–G5。
+当前隔离验收网关固定为 `istio/proxyv2:1.13.5`（Envoy 1.21.3-dev）。1.13.x 已复现宿主崩溃，关闭态 Lua 适用于旧代理。独立渲染的启用补丁默认以 `proxyVersion` 排除 1.13.x。应用分发包中的启用清单前，须确认所有匹配网关均使用兼容 ECDS 的代理版本。本地控制面仍为 1.13.5，仅用于隔离兼容性评估。生产应选择受支持的完整 Istio 版本组合并完成 G0–G5。
 
 目标网关需设置 `ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false` 并完成滚动，否则 Istio 1.13.5 默认由 Agent 下载并重写为本地文件，不能据 YAML 中的 outbound 集群推断实际下载路径。开关影响同一网关上的所有 ECDS 远程 Wasm，须核对其他插件。为使重推命令能确认加载，在 Pod 的 `proxy.istio.io/config` 中将 `.*extension_config_discovery.*` 合并到 `proxyStatsMatcher.inclusionRegexps`，保留既有设置并完成滚动；旧版默认统计匹配规则不导出这些指标。下载集群默认是 `outbound|9093||llm-token-stats-observer.metering.svc.cluster.local`，保留网格 mTLS；采集 gRPC 仍使用 9090 的 HTTP/2 集群。下载端口默认 ClusterIP，Observer 本身不终止 TLS、不提供下载鉴权。
 

@@ -20,7 +20,7 @@ class KubernetesSelectionTests(unittest.TestCase):
     def harness(self, directory, tests=(), groups=()):
         harness = k8s.Harness(argparse.Namespace(
             context='kind-kind', kind_cluster='kind', namespace='metering-wasm-selection',
-            proxy_version='1.14.6', tests=tests, groups=groups))
+            proxy_version='1.13.5', tests=tests, groups=groups))
         harness.base = harness.output = Path(directory)
         harness.state_file = harness.base / 'state.json'
         harness.run_id = '0123456789ab'
@@ -74,7 +74,8 @@ class KubernetesSelectionTests(unittest.TestCase):
             for name in self.names | set(k8s.TEST_GROUPS):
                 self.assertIn(name, output.getvalue())
             for args in (['--test', 'TestNotPresent'], ['--test', 'TestCollectionEndToEnd/json'],
-                         ['--test', 'TestCollection.*'], ['--test', ''], ['--group', 'unknown']):
+                         ['--test', 'TestCollection.*'], ['--test', ''], ['--group', 'unknown'],
+                         ['--proxy-version', '1.14.6']):
                 with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                     k8s.main(['test', *args])
                 self.assertEqual(error.exception.code, 2)

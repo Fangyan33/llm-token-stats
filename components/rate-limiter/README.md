@@ -4,6 +4,8 @@
 
 在此目录运行 `make build` 构建独立限流 Wasm 和 Counter Service，`make image` 组装镜像，`make manifests` 渲染独立部署清单。主仓库 `make test` 同时覆盖限流和共享 Go 模块。真实 Istio 验收用例见[测试清单](docs/k8s-e2e-cases.md)。
 
+Counter Service 当前提供下文的并发配置和租约接口。按用户限制 token 用量是同一服务的拟实现扩展，接口和升级方式见[用户 token 配额扩展](#用户-token-配额扩展拟实现)。
+
 ## 插件配置
 
 实际生效配置内嵌在 `deploy/istio/rate-limiter-envoyfilter.yaml`，独立示例文件不会自动被插件读取：
@@ -132,3 +134,17 @@ acquire使用Redis TIME清理过期ZSET成员后判定额度。指针TTL到期�
 acquire的Redis连接等待、执行和重试共用500ms预算。Wasm对非200、超时、空体、非法JSON、缺少布尔allowed、未知拒绝原因和超大响应均放行；看门狗恢复暂停请求并忽略迟到拒绝。Counter Service在Redis不可用时仍能启动并提供Wasm下载。
 
 保留ECDS独立加载、Lua透传默认配置、`fail_open: true` 和 `vm_config.nack_on_code_cache_miss: true`。插件业务配置错误记录日志并禁用限流，不阻止监听器就绪。故障放行期间不保证严格并发上限；代理进程或业务上游自身的错误按原有网关行为处理。
+
+## 用户 token 配额扩展（拟实现）
+
+扩展沿用同一个 Counter Service 地址。两类规则可以单独配置，也可以同时应用到一次请求。
+
+| 操作 | 现有并发限制 | 拟新增的用户 token 配额 |
+| --- | --- | --- |
+| 创建、查询、删除 | `PUT/GET/DELETE /config` 按 Service、端口和可选原始 API Key 操作；PUT 无需版本头 | `PUT/GET/DELETE /token-quotas/{provider_id}/{service_id}/{api_key_id}`。创建用 `If-None-Match: *`，更新、停用用 `If-Match` |
+| 列表 | `GET /configs` 返回 `configs` 和 `cursor`，游标为字符串 `"0"` 时结束 | `GET /token-quotas` 返回 `items` 和 `next_cursor`，游标为 `null` 时结束 |
+| 执行限制 | `/acquire` 申请在途槽位，`/renew`、`/release` 操作已发租约 | `POST /token-quotas/check` 检查用户窗口余额；Observer 在响应中取得实际用量后扣减 |
+
+例如，同一把 Key 被甲、乙使用时，两人各有自己的 token 额度；同时进行的请求仍竞争该 Key 在目标 Service 端口的并发槽，独立槽用满后可尝试共享槽。两项都启用时先查 token，明确缺头或耗尽时直接返回 400 或 429，此次请求不占并发槽。token 检查放行或发生故障后，继续执行原有并发检查；槽位用满仍可按现有 `error_response` 拒绝。
+
+设计中的网关开关为 `token_quota.enabled`，省略时关闭。只使用并发限制的部署可继续用原插件配置、Redis 数据和 `scripts/import-service-configs.sh`。升级时先更新 Counter Service 和结算组件，再更新插件，最后显式开启 token 检查。接口示例、错误码和用量查询见[管理 API 契约](../../docs/spec/user-token-quota.md#管理-api)，新旧版本的验收场景见[实施计划](../../docs/spec/plan/user-token-quota.md#并发兼容验收)。

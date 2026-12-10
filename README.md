@@ -5,7 +5,7 @@ LLM Token Stats 是一套基于 Istio 和 Envoy 的 AI 网关。网关通过 Ist
 | 能力 | 当前状态 |
 | --- | --- |
 | Service 端口并发限流 | 已实现，可按 Service、端口和 API Key 配置并发额度。Counter Service 通过 Redis 管理共享池、独立池和租约。 [并发限流规格](docs/spec/service-concurrency-pools.md) |
-| Token 用量限流 | 设计已完成，拟按业务 Service、API Key、用户和时段控制用量。 [Token 配额规格](docs/spec/user-token-quota.md) |
+| Token 用量限流 | 设计已完成，拟按路由选中的上游 Service、API Key、用户和时段控制用量。 [Token 配额规格](docs/spec/user-token-quota.md) |
 | 模型调用与用量采集 | 已实现。有界异步旁路采集调用和服务端上报用量，写入 Doris 生成日/月汇总。未知用量保留为 `null/unknown`。 [网关采集规格](docs/spec/gateway-collection.md) |
 
 [独立 Auth 服务](docs/spec/api-key-auth.md)和[计费与对账平台](docs/spec/token-metering-platform.md)也处于设计阶段。

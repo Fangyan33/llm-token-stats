@@ -1,10 +1,12 @@
-# 按用户、API Key 和业务 Service 限制 token 用量
+# 按上游 Service、API Key 和用户限制 token 用量
 
 状态：拟实现。已有的 Service 端口并发策略独立生效。 [实施计划](plan/user-token-quota.md)
 
 ## 配额和时间窗
 
-每条规则属于一个 `(provider_id, service_id, api_key_id)`。规则定义每天各时段的额度，每个 `user-id` 单独享有全额。计数账户为 `(provider_id, service_id, api_key_id, user_id, window_start_ms)`。同一用户换 Key、换 Service 或进入下一窗口，各自重新计数。Provider 用来区分所属的业务 Service；配置配额不会授予 Key 调用 Service 的权限。
+每条规则属于一个 `(service, api_key_hash)`。规则定义每天各时段的额度，每个 `user-id` 单独享有全额。计数账户为 `(service, api_key_hash, user_id, window_start_ms)`。同一用户换密钥、换 Service 或进入下一窗口时独立计数。轮换前为新摘要单独配置规则，新密钥从自己的余额开始。使用旧密钥已经放行的请求仍按旧摘要和原窗口结算。访问授权由前置鉴权决定。
+
+`service` 是 Envoy 请求头阶段选中的实际 Kubernetes 上游，表示为小写 `namespace/name`。例如 `outbound|8000|v1|service-1.default.svc.cluster.local` 解析为 `default/service-1`。同一 Service 的不同端口、subset 和入口域名共用 token 额度。同名 Service 位于不同命名空间时分别计数。
 
 例如 Key K 在 Service A 的白天额度为 100000，夜间为 200000。白天用户甲已用 99000，又有一个请求实际使用 3000，入账后记录 102000。甲在同一窗口的下一次请求返回 429；同用 K 的用户乙仍可用自己的 100000。余额检查不预占，并发请求及 Redis 入账前到达的请求都可能放行。已开始的流一直转发到结束。
 
@@ -14,17 +16,17 @@
 
 ## 准入规则
 
-规则绑定可信鉴权结果中的 `api_key_id`。用户维度使用调用方提供的 `user-id` 请求头，依赖调用方保证该身份真实。配额使用归属查询取得的业务 Provider 和 Service，按业务请求开始时间确定窗口。
+限流 Wasm 和采集 Wasm 使用现有并发限流的 Bearer 解析规则从 Envoy 的 `Authorization` 取出密钥原始字节。两者调用同一个 SHA-256 函数得到 `api_key_hash`，即 64 个小写十六进制字符。摘要只覆盖解析出的密钥字节，保留其大小写，计算时不加盐、不附加换行。调用方的摘要请求头和鉴权返回的 Key ID 均不参与 token 规则选择。用户维度使用调用方提供的 `user-id` 请求头，依赖调用方保证该身份真实。网关在请求头阶段固定路由选中的上游 cluster 和请求开始时间，分别用于确定 Service 和配额窗口。
 
 | 条件 | token 准入结果 |
 | --- | --- |
-| 无 API Key，或没有匹配到 Key、业务 Service、当前时段的规则 | 放行，包括缺少 `user-id` 的请求 |
+| 缺少有效 Bearer 密钥、上游不可识别，或没有匹配到摘要、Service、当前时段的规则 | 放行，包括缺少 `user-id` 的请求 |
 | 明确命中规则，`user-id` 缺失或为空 | 返回 400，即使额度为 0 |
 | 命中规则且有用户，额度为 0 或 Redis 已用量达到上限 | 返回 429；可在响应中给出距窗口结束的 `Retry-After` 秒数 |
 | 命中规则且有用户，已用量小于上限 | 放行，不预扣 |
-| 缺少可信 Key ID、归属或规则查询失败，或无法确定已用量 | 放行并记录具体故障；已明确可判定的 400 或零额度 429 无须查询用量 |
+| 规则查询失败或无法确定已用量 | 放行并记录具体故障；已明确可判定的 400 或零额度 429 无须查询用量 |
 
-超时、异常返回或依赖故障按表放行，鉴权结果仍生效。准入放行后，如果观察侧能独立确定规则和用量，仍可按请求开始时的窗口入账。准入和观察分别查询归属，查询间发生路由映射变化时，结算采用观察侧结果。
+超时、异常返回或依赖故障按表放行，鉴权结果仍生效。准入和结算使用同一请求头阶段选中的 Service。加权路由按实际选中的分支计数。后续重试或改投其他 Service 时，响应的实际用量仍归请求头阶段选中的 Service。若请求头阶段上游为空、不可读、无法按 Istio Kubernetes outbound cluster 解析或属于外部上游，跳过 token 检查和结算。依赖故障导致准入放行后，若 Observer 已取得有效上游且能确定规则与用量，仍可按原窗口入账。
 
 ## 结算与恢复
 
@@ -43,9 +45,9 @@ SSE 采用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件�
 
 | 组件 | 输入及职责 |
 | --- | --- |
-| 前置鉴权、限流 Wasm | 从可信鉴权结果取稳定的 `api_key_id`；直接读取 `user-id` 请求头。网关传递的配额身份只有这两项。缺头与读取失败分别处理。 |
-| Counter Service | 管理规则；用请求 Host 和本地配置的集群、环境调用 `service_lookup`，取得业务 ID，选择规则并检查 Redis。现有并发策略继续按 Kubernetes Service、端口和 Key 工作，两种限制分别判定。 |
-| 采集 Wasm、Observer | 复用观察帧中的 authority 和请求开始时间。Observer 独立执行 `service_lookup`，按观察侧归属和请求开始时的规则解析窗口，不传准入凭据。配额身份与现有统计身份分别保存。 |
+| 前置鉴权、限流 Wasm | 前置鉴权负责访问授权。限流 Wasm 从 Bearer 密钥原文计算摘要，读取 `user-id` 与 Envoy 的 `cluster_name`，向 token 检查发送摘要及请求上下文。 |
+| Counter Service | 管理规则。解析 Envoy cluster 得到 `namespace/name`，选择规则并检查 Redis。并发检查使用同一解析规则，并将端口计入并发池。 |
+| 采集 Wasm、Observer | 采集 Wasm 在请求头阶段把计算出的摘要和同一个 Envoy cluster 随观察开始帧发送。Observer 解出 Service，按请求开始时间确定窗口。统计字段 `api_key_id` 继续使用 `customer_lookup` 返回的稳定 ID，`service_lookup` 继续为统计事件提供归属。 |
 | Redis | 提供有效规则版本、用户窗口已用量和全局观察去重。Observer 拿到已定稿的用量及账户后单笔异步直写。 |
 | Doris 写入端、补扣执行器 | 两种写入模式都将补扣明细和批次回执持久化。回执可见即可补扣；Redis 暂不可用时保留任务并重试。Observer 直写 Doris 的部署无需 Kafka。 |
 
@@ -58,14 +60,14 @@ Counter Service 在现有 HTTP 服务上新增 `/token-quotas` 路由族。既�
 | 边界 | 要求 |
 | --- | --- |
 | 旧管理客户端与导入脚本 | `PUT /config` 仍接受原始 `api_key`、`max_concurrent` 或其时段配置及 `enabled`，成功返回 200 和 `{"status":"ok"}`。旧接口沿用原字段校验、错误体、删除约束与分页；`GET /configs` 只列并发规则。ETag 及新的错误对象仅用于 token 管理接口。 |
-| 两类规则的依赖 | 端口并发独立规则仍须先有该端口的共享配置。token 规则直接按业务 Provider、Service、Key ID 创建，每名用户独立计数；创建、停用或删除任一类配置都不会隐式修改另一类。 |
-| 网关启用条件 | `distributed_limit.enabled` 继续控制并发；新增独立的 `token_quota.enabled`，默认 false。省略新配置时沿用原请求路径，无 token 检查往返，也无需配置归属查询或 Observer。仅开启 token 时只检查 token，不申请租约。 |
+| 两类规则的依赖 | 端口并发独立规则仍须先有该端口的共享配置。token 规则直接按上游 Service 和 Key 摘要创建，每名用户独立计数；创建、停用或删除任一类配置都不会隐式修改另一类。 |
+| 网关启用条件 | `distributed_limit.enabled` 继续控制并发；新增独立的 `token_quota.enabled`，默认 false。省略新配置时沿用原请求路径，无 token 检查往返，也无需配额账本或 Observer。仅开启 token 时只检查 token，不申请租约。 |
 | 双策略结果 | token 明确拒绝则跳过并发申请；token 允许、未匹配或依赖故障则执行已启用的并发检查。并发 `/acquire` 只把原有 HTTP 200、`allowed=false`、`reason=limit_exceeded` 解释为策略拒绝，仍使用原可配置状态码和消息。token 的 400/429 由其独立响应契约产生。 |
 | Redis 与运行中请求 | 沿用现有前缀下的 `service:config:*`、`service:leases:*` 和 `lease:*`。token 读写使用独立的 `tq:v1:{tq}:` 子前缀。升级后已签发的租约按原 lease_id 续约、释放；重建 token 账本只处理其子前缀。 |
 
 ### Token 规则资源
 
-由 Counter Service 在受控管理入口提供。沿用部署方的管理访问控制，管理写入和用户用量查询仅开放给有相应权限的调用方。HTTP 请求和响应使用 UTF-8 JSON。下文的 `{rule}` 代表路径 `/token-quotas/{provider_id}/{service_id}/{api_key_id}`。路径的三项都是稳定业务 ID，每段分别 URL 编码，解码一次；空值、路径分隔符、控制字符或超过 128 个 UTF-8 字节的 ID 返回 400。API 不接收原始 Bearer 密钥作为规则标识。
+由 Counter Service 在受控管理入口提供。沿用部署方的管理访问控制，管理写入和用户用量查询仅开放给有相应权限的调用方。HTTP 请求和响应使用 UTF-8 JSON。下文的 `{rule}` 代表路径 `/token-quotas/{namespace}/{name}/{api_key_hash}`，前两段组合成响应中的 `service: "default/service-1"`，两段都须为 1–63 字节的小写 DNS 标签。每段独立 URL 编码并解码一次，段内路径分隔符和空值返回 400。末段必须匹配 `^[0-9a-f]{64}$`，可直接复制并发管理接口 `GET /config` 或 `GET /configs` 为具体 Key 返回的 `api_key_hash`。管理 API 只接受摘要。
 
 | 操作 | 请求 | 成功响应 |
 | --- | --- | --- |
@@ -78,10 +80,10 @@ Counter Service 在现有 HTTP 服务上新增 `/token-quotas` 路由族。既�
 
 **写入规则。** PUT 请求体只包含 `periods`，长度为 1–1440。每项的 `max_tokens` 为 0 到 9223372036854775807 的 JSON 整数；一般时段同时提供两个严格的 `HH:mm` 字符串，起止不能相等。全天只允许一项且同时省略 start、end。拆开跨夜区间后校验重叠，相邻边界允许相接。服务端按开始分钟排序。缺字段、未知字段、重复 JSON 键、越界及类型错误均返回 400。客户端处理大整数时应使用无损整数类型。
 
-例如，首次创建请求如下。
+以下示例用测试密钥 `key001`。运行 `printf '%s' key001 | sha256sum` 可得到示例中的摘要。
 
 ```http
-PUT /token-quotas/provider-1/service-1/key-1 HTTP/1.1
+PUT /token-quotas/default/service-1/e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a HTTP/1.1
 Content-Type: application/json
 If-None-Match: *
 
@@ -92,9 +94,8 @@ If-None-Match: *
 
 ```json
 {
-  "provider_id": "provider-1",
-  "service_id": "service-1",
-  "api_key_id": "key-1",
+  "service": "default/service-1",
+  "api_key_hash": "e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a",
   "revision": 1,
   "enabled": true,
   "effective_at_ms": 1796864400000,
@@ -125,7 +126,7 @@ If-None-Match: *
 
 ## 内部准入 API
 
-限流插件调用 `POST /token-quotas/check`。内部请求示例为 `{"api_key_id":"key-1","user_id":"alice","request_host":"chat.example","request_started_at_ms":1796875200000}`。缺头时省略 user_id；无可信 Key ID 时可直接跳过 token 检查。user_id 按头值区分大小写，不查用户目录。传输或字段读取错误不得伪装成缺头。Host、流开始时间属于已有请求上下文，集群与环境由服务本地配置。插件只接受受信 Counter Service 的合法 200 JSON 决策。
+限流插件调用 `POST /token-quotas/check`。内部请求示例为 `{"api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a","user_id":"alice","upstream_cluster":"outbound|8000||service-1.default.svc.cluster.local","request_started_at_ms":1796875200000}`。缺少用户头时省略 `user_id`。Bearer 缺失或格式无效时跳过 token 检查。内部请求中的 `api_key_hash` 必填且必须匹配 `^[0-9a-f]{64}$`。user_id 按头值区分大小写，不查用户目录。传输或字段读取错误不得伪装成缺头。`upstream_cluster` 取自 Envoy，长度上限为 1024 字节。Counter Service 用部署配置的 Kubernetes 集群域解析，无法识别的合法字符串返回 `allow`。超过长度或类型错误属于无效内部请求。插件只接受受信 Counter Service 的合法 200 JSON 决策。
 
 | 200 响应示例 | 网关行为 |
 | --- | --- |
@@ -142,7 +143,7 @@ If-None-Match: *
 | 字段 | 冻结和使用时点 |
 | --- | --- |
 | `observation_id`、`request_started_at_ms` | 复用事件级值，重启或重放时沿用。 |
-| `provider_id`、`service_id`、`api_key_id`、`user_id` | 保存 Observer 确定的业务归属与配额身份，使用配额专属的 Key 和用户值。缺少业务 Service 或用户归属则跳过并计数。 |
+| `service`、`api_key_hash`、`user_id` | 保存从请求头阶段 Envoy cluster 解析得到的 `namespace/name`、Wasm 从 Bearer 密钥计算的摘要和用户头原值。无法确定路由 Service 或缺少合法摘要、用户时跳过。 |
 | `input_tokens`、`output_tokens` | 保留非负原值，二者之和须在有符号 64 位整数范围内。 |
 | `resolution`、`rule_revision`、`window_start_ms`、`window_end_ms`、`charge_digest` | 已匹配为 `resolved`，后三类信息齐全。规则存储暂不可用时记 `pending_rule`，保留身份与用量，版本、窗口和摘要留空。已确认没有匹配规则则不生成任务。 |
 

@@ -141,9 +141,11 @@ acquire的Redis连接等待、执行和重试共用500ms预算。Wasm对非200�
 
 | 操作 | 现有并发限制 | 拟新增的用户 token 配额 |
 | --- | --- | --- |
-| 创建、查询、删除 | `PUT/GET/DELETE /config` 按 Service、端口和可选原始 API Key 操作；PUT 无需版本头 | `PUT/GET/DELETE /token-quotas/{provider_id}/{service_id}/{api_key_id}`。创建用 `If-None-Match: *`，更新、停用用 `If-Match` |
+| 创建、查询、删除 | `PUT/GET/DELETE /config` 按 Service、端口和可选原始 API Key 操作；PUT 无需版本头 | `PUT/GET/DELETE /token-quotas/{namespace}/{name}/{api_key_hash}`。创建用 `If-None-Match: *`，更新、停用用 `If-Match` |
 | 列表 | `GET /configs` 返回 `configs` 和 `cursor`，游标为字符串 `"0"` 时结束 | `GET /token-quotas` 返回 `items` 和 `next_cursor`，游标为 `null` 时结束 |
-| 执行限制 | `/acquire` 申请在途槽位，`/renew`、`/release` 操作已发租约 | `POST /token-quotas/check` 检查用户窗口余额；Observer 在响应中取得实际用量后扣减 |
+| 执行限制 | `/acquire` 申请在途槽位，`/renew`、`/release` 操作已发租约 | `POST /token-quotas/check` 以 Envoy 选出的上游 Service 检查用户窗口余额；Observer 按同一 Service 扣减响应实际用量 |
+
+创建或查询使用 `/token-quotas/default/service-1/<api_key_hash>`，可直接复制并发查询为该 Key 返回的 `api_key_hash`。两个 Wasm 对 Bearer 密钥计算相同的 SHA-256 摘要，分别用于 token 检查和结算。轮换产生新摘要，新密钥使用独立规则和余额。同一 Service 的各端口和 subset 共用 token 额度。若请求重试改投其他 Service，仍按首次准入选择的 Service 入账。
 
 例如，同一把 Key 被甲、乙使用时，两人各有自己的 token 额度；同时进行的请求仍竞争该 Key 在目标 Service 端口的并发槽，独立槽用满后可尝试共享槽。两项都启用时先查 token，明确缺头或耗尽时直接返回 400 或 429，此次请求不占并发槽。token 检查放行或发生故障后，继续执行原有并发检查；槽位用满仍可按现有 `error_response` 拒绝。
 

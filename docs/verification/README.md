@@ -17,4 +17,4 @@
 - [单网关 200 QPS](gateway-capacity-200qps-verification.md)、[1M 混合上下文与 1000 QPS](gateway-capacity-1m-1000qps-verification.md)
 - [QPS 和 RSS 诊断](gateway-performance-diagnosis-and-optimization.md)、[优化后的复测](gateway-performance-optimization-verification.md)
 
-复现入口见[容量测试说明](../collection-capacity-test.md)及[Kubernetes 测试说明](../kubernetes-collection-test.md)。
+复现入口见[采集测试手册](../collection-testing.md)。

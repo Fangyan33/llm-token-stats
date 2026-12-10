@@ -28,7 +28,7 @@ flowchart LR
 
 ## 本地开发与测试
 
-仓库使用 Go 1.25.0、TinyGo 0.40.1 和 Python 3.10+。联调需要 Docker，隔离 E2E 环境见[Kubernetes 测试手册](docs/kubernetes-collection-test.md)。
+仓库使用 Go 1.25.0、TinyGo 0.40.1 和 Python 3.10+。联调需要 Docker，隔离 E2E 环境见[采集测试手册](docs/collection-testing.md)。
 
 ```sh
 make build wasm
@@ -37,7 +37,7 @@ make local-up
 python3 scripts/local_collection.py stop
 ```
 
-网关改动执行 `make wasm`，并以 `kind-kind` 选择相关 E2E。用 `python3 scripts/k8s_collection.py test --list-tests` 查看可执行用例和专项组。汇总变更另执行需要 Doris 的 `make summary-test`。 [测试用例清单](docs/e2e-test-catalog.md)
+网关改动执行 `make wasm`，并以 `kind-kind` 选择相关 E2E。用 `python3 scripts/k8s_collection.py test --list-tests` 查看可执行用例和专项组。汇总变更另执行需要 Doris 的 `make summary-test`。 [测试用例清单](docs/collection-testing.md#go-集成用例)
 
 ## 构建与部署
 
@@ -50,4 +50,4 @@ python3 scripts/local_collection.py stop
 - [功能规格](docs/spec/README.md)与[实现计划](docs/spec/plan/README.md)
 - [组件运行、配置和排障](docs/collection-components.md)及[Doris 汇总调度与恢复](docs/doris-summary-coordination.md)
 - [Kafka 应用接入](docs/kafka-event-integration-guide.md)、[Doris 表与字段](docs/doris-database-schema.md)及[Doris 部署](deploy/doris/README.md)
-- [并发限流组件](components/rate-limiter/README.md)、[容量测试](docs/collection-capacity-test.md)、[验证记录](docs/verification/README.md)与[历史设计](docs/archive/README.md)
+- [并发限流组件](components/rate-limiter/README.md)、[验证记录](docs/verification/README.md)与[历史设计](docs/archive/README.md)

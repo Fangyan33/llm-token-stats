@@ -32,4 +32,4 @@ Auth 数据面实现 Envoy v3 Authorization.Check，与 Observer 独立进程、
 
 网关到 Auth、Wasm 到 Observer 使用实际验证的 mTLS/TLS；限制访问来源，Auth 不接收业务正文。故障指标采用固定原因，不使用密钥或任意客户 ID 为标签。日志/trace 不包含整份 CheckRequest、请求头或动态元数据。
 
-当前可执行的采集部署、占位状态及密钥保护测试见[运行说明](../collection-components.md)、[本地 Kubernetes 用例](../kubernetes-collection-test.md)。真实 Auth 的多实例、状态/访问范围、密钥生命周期、管理幂等、缓存一致性、故障响应及性能仍待实现与验收；fixture 通过不等于这些能力已交付。
+当前可执行的采集部署、占位状态及密钥保护测试见[运行说明](../collection-components.md)、[本地 Kubernetes 用例](../collection-testing.md#kubernetes-端到端测试)。真实 Auth 的多实例、状态/访问范围、密钥生命周期、管理幂等、缓存一致性、故障响应及性能仍待实现与验收；fixture 通过不等于这些能力已交付。

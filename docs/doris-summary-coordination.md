@@ -16,7 +16,19 @@ runs/state 的 record_json 保存结构化恢复字段。PENDING/RUNNING/UNCERTA
 
 日任务将输入集合、个数和摘要持久化后才提交 SQL。捕获中断时放弃未提交任务，通知继续待处理。刷新完成后先保存成功覆盖，再将 run 置为 SUCCEEDED；中断由下轮根据 Doris 任务恢复。月任务比较完整日版本集合，不依赖一条可能丢失的“月 dirty 更新”。
 
-## 运行命令
+## 从 CronJob 手动执行
+
+已部署 `llm-token-stats-usage-worker` CronJob 时，可以手动创建 Job 执行一轮汇总。以下以 `metering` 命名空间为例，`$CONTEXT` 为目标集群上下文。
+
+```sh
+kubectl --context "$CONTEXT" -n metering create job \
+  --from=cronjob/llm-token-stats-usage-worker \
+  "llm-token-stats-usage-worker-manual-$(date -u +%Y%m%d%H%M%S)"
+```
+
+CronJob 在控制面为 UTC 时每天北京时间 01:00 触发。完整部署步骤见[离线包部署手册](offline-deployment.md)。
+
+## 本地运行
 
 usage-worker 从同一份 `DORIS_DSN` 读取连接和读写超时。`timeout`、`readTimeout`、`writeTimeout` 的缺省值分别为 5 秒、30 秒、30 秒；显式值优先，显式 `0s` 关闭对应超时。北京时间会话设置及参数插值由 Worker 统一设置。
 
@@ -31,13 +43,11 @@ dist/usage-worker --config configs/usage-worker.local.json --once \
 
 先将 collection_start_date 设为该库实际采集开始日期；本地示例值不代表所有库的采集起点。默认刷新等待 1800 秒、任务轮询 2 秒、整轮预算 21600 秒。首次回填及停机恢复自动处理尚未成功的已结束日期；缺口不能当作零。
 
-生产入口为 Kubernetes CronJob，每天北京时间 01:00（UTC 控制面 cron 为 `0 17 * * *`）、Forbid、单任务、失败重试。现有 Kubernetes 版本未使用 spec.timeZone，部署时必须核对控制面为 UTC。离线包渲染 `k8s/50-usage-worker.yaml`，可直接 apply；已有环境使用打包参数 --collection-start-date 固定真实起点。
-
-`collection_start_date` 和回填参数均表示北京时间日期。每天先刷新昨日，再更新该日期所属月份；每月 1 日北京时间 01:00 会完成上月最后一天和上月汇总。仅设置 Worker 容器的 `TZ` 不能改变 Kubernetes 控制面的 CronJob 触发时刻。
+`collection_start_date` 和回填参数均使用北京时间日期。
 
 ## 并发与接管
 
-所有 K8s 任务入口共用一个预建 Lease。holder 包含 Pod 名、Pod UID 和本次进程 UUID。每 20 秒续约，续约失败立即停止新操作；超过 45 秒无续约确认也停止。Lease 不是 Doris 强制 fencing：过期接管前必须确认旧 Pod 已终止或消失，且 Doris 没有在途刷新及该库在途 SQL（单 FE 检查 PROCESSLIST；多 FE 无法证明全部 SQL 结束时停止自动接管，须人工核验后清理旧 Lease）；无法确认则退出告警。手工补算使用相同配置与 ServiceAccount 创建 Job。
+所有 K8s 任务入口共用一个预建 Lease。holder 包含 Pod 名、Pod UID 和本次进程 UUID。每 20 秒续约，续约失败立即停止新操作；超过 45 秒无续约确认也停止。Lease 不是 Doris 强制 fencing：过期接管前必须确认旧 Pod 已终止或消失，且 Doris 没有在途刷新及该库在途 SQL（单 FE 检查 PROCESSLIST；多 FE 无法证明全部 SQL 结束时停止自动接管，须人工核验后清理旧 Lease）；无法确认则退出告警。
 
 本地模式使用所有入口共用的文件锁，只适合单机/隔离库，不能与 K8s 同库混用。Forbid 仅约束同一 CronJob，不能独立代替 Lease。
 

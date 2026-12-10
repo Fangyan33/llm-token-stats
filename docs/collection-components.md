@@ -12,7 +12,7 @@ Wasm 旁路发送有界片段，Observer 解析并把事件提交到本地 SQLit
 
 需要 Go 1.25.0、TinyGo 0.40.1、Python 3.10+、Docker、kind、kubectl、istioctl。插件使用独立模块及仓库内 SDK v0.24.0 扩展副本，依赖由 go.mod/go.sum 锁定。
 
-日常开发执行完整 `make test`，再选择与改动相关的 E2E，无需每次运行全量。已安装 Kubernetes 1.22.17 / Istio 1.13.5 的 kind 环境执行 `make k8s-test`：所选场景需要的 Kafka、Doris、Observer、Consumer、fixture、测试网关及集成测试 Job 在隔离命名空间内运行。下载故障、正文透传 fail-open、批量/rebalance、写入确认丢失、请求 ID、归属和名称缓存场景均由该入口提供。前置条件和断言见[本地 Kubernetes 测试用例](kubernetes-collection-test.md)。
+日常开发执行完整 `make test`，再选择与改动相关的 E2E，无需每次运行全量。已安装 Kubernetes 1.22.17 / Istio 1.13.5 的 kind 环境执行 `make k8s-test`：所选场景需要的 Kafka、Doris、Observer、Consumer、fixture、测试网关及集成测试 Job 在隔离命名空间内运行。下载故障、正文透传 fail-open、批量/rebalance、写入确认丢失、请求 ID、归属和名称缓存场景均由该入口提供。前置条件和断言见[本地 Kubernetes 测试用例](collection-testing.md#kubernetes-端到端测试)。
 
 ```sh
 make test
@@ -281,7 +281,7 @@ Consumer 按 Kafka 分区跨多次拉取攒批：达到 `max_batch_rows`（默�
 
 ## 验证记录与未完成门槛
 
-本地使用公开 `istio/proxyv2:1.13.5` 中的 Envoy，静态配置运行并通过 Observer 下载 Wasm，过滤器顺序为 ext_authz → Wasm → router；Kafka 3.9.2、Doris 4.1.3。这验证固定 Envoy hostcall 和数据链路。2026-10-15 另已在本地 kind Kubernetes 1.22.17 / Istio 1.13.5 控制面完成独立命名空间部署、XDS 匹配、强制 mTLS 下载及 gRPC 采集入库验证，见[验证记录](verification/gateway-collection-verification.md)和[Kubernetes 测试说明](kubernetes-collection-test.md)；私有镜像、真实 Auth、生产容量和完整 G0–G5 仍未验收。
+本地使用公开 `istio/proxyv2:1.13.5` 中的 Envoy，静态配置运行并通过 Observer 下载 Wasm，过滤器顺序为 ext_authz → Wasm → router；Kafka 3.9.2、Doris 4.1.3。这验证固定 Envoy hostcall 和数据链路。2026-10-15 另已在本地 kind Kubernetes 1.22.17 / Istio 1.13.5 控制面完成独立命名空间部署、XDS 匹配、强制 mTLS 下载及 gRPC 采集入库验证，见[验证记录](verification/gateway-collection-verification.md)和[Kubernetes 测试说明](collection-testing.md#kubernetes-端到端测试)；私有镜像、真实 Auth、生产容量和完整 G0–G5 仍未验收。
 
 2026-10-14 已将所有本地发布端口切换到 `0.0.0.0`，通过服务器 IPv4 地址验证全部 11 个 TCP 端口、健康检查、Doris SQL 和 Kafka 元数据连接。切换前的 108 条原始事件、129 条消费凭据及 24 个 Kafka 分区的消费位置、日志末尾位置均保持一致；数据备份保留在 `.tmp/local-storage-*`。重新执行 `make test build wasm` 与禁用缓存的 `make local-test` 均通过，集成测试实际写入和查询 Doris；再次调用存储迁移检查不会重建已有挂载卷的容器。
 

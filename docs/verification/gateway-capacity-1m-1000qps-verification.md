@@ -1,6 +1,6 @@
 # 1M 混合上下文与 1000 QPS 本地验收记录
 
-本文件保留旧目标的历史结果。用户随后将当前验收标准调整为单实例 200 QPS，输入为 20% 1M、50% 200K、20% 500K、10% 100K；当前标准见[容量测试说明](../collection-capacity-test.md)，不据新标准重判本文件的旧负载。
+本文件保留旧目标的历史结果。用户随后将当前验收标准调整为单实例 200 QPS，输入为 20% 1M、50% 200K、20% 500K、10% 100K；当前标准见[容量测试说明](../collection-testing.md#本地-docker-回归与容量测试)，不据新标准重判本文件的旧负载。
 
 日期：2026-11-11。结论：**本轮容量验收未通过，尚不能确认“1M 上下文＋单 Pod 1000 QPS＋额外 RSS ≤2048 MiB”同时成立。** 无插件组本身已无法维持目标接收速率；启用组还有旁路超时及 Producer 丢弃。中止前的 RSS 差值不能替代完整容量验收。
 
@@ -78,6 +78,6 @@ python3 scripts/collection_capacity.py --mode context --workers 8 --connections 
 - 首次补跑的失败记录（`.tmp/capacity-recheck/full/2d1d5fcab4ee/failure.json`）：取消后被强制结束，旧工具没有最终 load.json。现已每秒原子写检查点，缺少最终汇总仍保存失败结果并继续另一组。
 - 强制结束与取消验证（`.tmp/capacity-recheck/checkpoints/result.json`）：SIGKILL 保留可解析的未完成检查点，SIGTERM 保存取消及业务错误，均不会判为容量通过。
 
-本轮仅修改测试工具、验收判定及文档，未改动网关或 Observer 的生产采集实现。工具新增断言覆盖未完成检查点、取消、降低目标、实际接收速率不足及活跃流不足，禁止这些情况通过容量验收。测试入口及分词核验方法见[容量测试说明](../collection-capacity-test.md)。
+本轮仅修改测试工具、验收判定及文档，未改动网关或 Observer 的生产采集实现。工具新增断言覆盖未完成检查点、取消、降低目标、实际接收速率不足及活跃流不足，禁止这些情况通过容量验收。测试入口及分词核验方法见[容量测试说明](../collection-testing.md#本地-docker-回归与容量测试)。
 
 `make capacity-build`、检查点中断实测、Python 编译检查和 `make test` 通过。后者包含 110 个 Python 测试以及主模块、独立插件模块 Go 竞态测试。没有将此前的 Wasm 构建或 Kubernetes E2E 历史结果当作本轮重新执行的容量验收。所有本轮 Docker 容器与子进程已结束，仅保留诊断文件；既有 kind 和 buildkit 容器保留。未提交或推送代码。

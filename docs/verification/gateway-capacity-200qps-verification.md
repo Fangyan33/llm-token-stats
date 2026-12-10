@@ -105,7 +105,7 @@ Consumer/Doris 在业务阶段结束后启动并排空，默认等待上限改�
 - 无插件 RSS（`.tmp/capacity-200qps-proc/9b6019d8313a/baseline/rss.jsonl`）、启用插件 RSS（`.tmp/capacity-200qps-proc/9b6019d8313a/enabled/rss.jsonl`）、Kafka offset（`.tmp/capacity-200qps-proc/9b6019d8313a/enabled/kafka-offsets.txt`）、逐 ID 核验（`.tmp/capacity-200qps-proc/9b6019d8313a/enabled/verification.json`）。
 - Wasm 指标（`.tmp/capacity-200qps-proc/9b6019d8313a/enabled/wasm-stats.txt`）、Observer 指标（`.tmp/capacity-200qps-proc/9b6019d8313a/enabled/observer-metrics.txt`）、实际网关内存分布（`.tmp/capacity-200qps-proc/9b6019d8313a/enabled/gateway-memory-mappings.json`）、诊断 PID 更正说明（`.tmp/capacity-200qps-proc/9b6019d8313a/enabled/gateway-pid-correction.json`）。
 - 采样器实测（`.tmp/capacity-recheck/sampler-verification.json`）：宿主机与容器内 RSS 读数相等，PID 复用校验生效。
-- [当前容量工具及复现说明](../collection-capacity-test.md)。
+- [当前容量工具及复现说明](../collection-testing.md#本地-docker-回归与容量测试)。
 - 本轮 `make test` 通过：115 个 Python 测试、主模块和独立插件模块 Go 竞态测试；新增 Go 测试核对负载生成器的四档分布与正文总长度。RSS 测试覆盖总量超过 2 GiB 但增量达标、增量恰好 2 GiB，以及按时间对齐后超额的情况，另验证辅助进程不会覆盖采样对象 PID。
 
 本轮仅更新测试工具、验收标准和文档，未修改生产采集实现；所有本轮 Docker 容器、负载、fixture、Observer 和 Consumer 已结束，原有 kind、buildkit 容器保留。未提交或推送代码。

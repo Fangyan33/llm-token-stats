@@ -9,7 +9,7 @@
 - 使用 Go 1.25.0、TinyGo 0.40.1、Python 3.10+。Go 用 `gofmt`、小写包名及标准 `testing`。Python 新文件用四空格，测试用 `unittest`。配置采用 `snake_case`，迁移命名为 `NNN_description.sql`。
 - 修改 `.proto` 后执行 `make generate`。协议变更同步更新 Schema、配置、迁移、合成样例和文档。SDK 修改记入 [PATCHES.md](third_party/proxy-wasm-go-sdk/PATCHES.md)，保留许可证。
 - 开发执行完整 `make test`，按影响选 E2E，覆盖相应边界、故障或重放。网关改动需执行 `make wasm` 的 ABI 检查，`make k8s-test` 已包含。加载、传输或 fail-open 改动需验证故障下的真实转发。汇总逻辑改动另执行 `make summary-test`。
-- E2E 使用 Docker、`kind-kind`、Kubernetes 1.22.17 和 Istio 1.13.5，采集网关及临时 Envoy 固定为 `istio/proxyv2:1.13.5`。用 `python3 scripts/k8s_collection.py test --list-tests` 列出用例，再用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestXxx'` 或 `--group` 筛选。双插件用 `coexistence`，并发限流用 `make k8s-test-rate-limiter`。详见 [E2E 手册](docs/kubernetes-collection-test.md)。
+- E2E 使用 Docker、`kind-kind`、Kubernetes 1.22.17 和 Istio 1.13.5，采集网关及临时 Envoy 固定为 `istio/proxyv2:1.13.5`。用 `python3 scripts/k8s_collection.py test --list-tests` 列出用例，再用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestXxx'` 或 `--group` 筛选。双插件用 `coexistence`，并发限流用 `make k8s-test-rate-limiter`。详见 [E2E 手册](docs/collection-testing.md#kubernetes-端到端测试)。
 - 报告实际运行的组和用例，所选用例须全部通过。区分定向、全量、本地及生产 G0–G5 验收。每次 E2E 后执行 `kubectl --context <本次测试的 context> delete namespaces <本次创建的命名空间>`，保留本地诊断。
 
 ## 命名

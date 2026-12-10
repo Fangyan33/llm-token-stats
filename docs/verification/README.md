@@ -1,0 +1,20 @@
+# 验证记录
+
+本目录按功能和场景记录已执行的检查。日期对应当时的实现及环境。仓库不包含 `.tmp/` 本地日志，记录中的路径用于在原执行环境查找证据。
+
+## 网关、事件与发布
+
+- [采集链路历次验证](gateway-collection-verification.md)、[大上下文响应采集](gateway-response-collection-verification.md)、[观察时长](observation-duration-verification.md)
+- [ECDS 故障与恢复](envoyfilter-ecds-verification.md)、[请求标识](request-id-verification.md)、[请求头](request-header-verification.md)、[请求模型](request-model-verification.md)
+- [请求输入估算正式事件](request-body-token-event-verification.md)、[请求输入估算原型](request-body-token-prototype-verification.md)、[TTFT 和 TPOT](request-performance-verification.md)
+
+## 数据库与汇总
+
+- [Consumer 大批次](consumer-batch-limits-verification.md)、[数据库迁移精简](database-schema-cleanup-verification.md)、[北京时间日历](beijing-calendar-verification.md)、[T+1 日/月汇总](async-usage-summary-verification.md)
+
+## 容量与性能
+
+- [单网关 200 QPS](gateway-capacity-200qps-verification.md)、[1M 混合上下文与 1000 QPS](gateway-capacity-1m-1000qps-verification.md)
+- [QPS 和 RSS 诊断](gateway-performance-diagnosis-and-optimization.md)、[优化后的复测](gateway-performance-optimization-verification.md)
+
+复现入口见[容量测试说明](../collection-capacity-test.md)及[Kubernetes 测试说明](../kubernetes-collection-test.md)。

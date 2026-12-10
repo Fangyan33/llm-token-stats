@@ -372,10 +372,10 @@ def validate_repository():
         data = path.read_bytes()
         event = strict_json(data.decode("utf-8"))
         validate_event(event, event["observation_id"].encode("utf-8"), input_size=len(data))
-    doc = (ROOT / "docs/gateway-request-collection-implementation.md").read_text(encoding="utf-8")
+    doc = (ROOT / "docs/spec/gateway-collection.md").read_text(encoding="utf-8")
     fence = chr(96) * 3
     proto = (ROOT / "api/observation/v1/observation.proto").read_text(encoding="utf-8")
-    require(re.search(fence + r"proto\n(.*?)\n" + fence, doc, re.S).group(1).strip() == proto.strip(), "proto_document_drift")
+    require("](../../api/observation/v1/observation.proto)" in doc, "missing_proto_document_link")
     for message in re.findall(r"message\s+\w+\s*\{(.*?)^\}", proto, re.S | re.M):
         numbers = re.findall(r"^\s*(?:optional\s+)?\w+\s+\w+\s*=\s*(\d+)", message, re.M)
         require(len(numbers) == len(set(numbers)), "duplicate_proto_field_number")
@@ -403,7 +403,7 @@ def validate_repository():
     require(identity_sql in store and migration.count("COUNT(DISTINCT " + identity_sql + ")") == 2,
             "identity_comparison_field_drift")
     require("COUNT(DISTINCT identity_hash)" not in migration, "legacy_identity_hash_comparison")
-    print(f"PASS: protocol/document parity, config/table parity, Doris fields, {len(fixtures)} event fixtures.")
+    print(f"PASS: protocol constraints, config/table parity, Doris fields, {len(fixtures)} event fixtures.")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

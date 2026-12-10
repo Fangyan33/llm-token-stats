@@ -1,6 +1,6 @@
 # 并发限流
 
-限流 Wasm 根据网关实际选择的 Kubernetes Service 和端口向 Counter Service 申请租约。Redis 持有规则和租约，长请求在进行中续约，结束后释放。安装、升级和回滚使用[主仓库离线包](../../README.md#按需部署并发限流)。
+限流 Wasm 根据网关实际选择的 Kubernetes Service 和端口向 Counter Service 申请租约。Redis 持有规则和租约，长请求在进行中续约，结束后释放。现行规则与窗口定义见[Service 端口并发限流规格](docs/spec/service-concurrency-pools.md)。安装、升级和回滚使用[主仓库离线包](../../docs/offline-deployment.md#按需部署并发限流)。
 
 在此目录运行 `make build` 构建独立限流 Wasm 和 Counter Service，`make image` 组装镜像，`make manifests` 渲染独立部署清单。主仓库 `make test` 同时覆盖限流和共享 Go 模块。真实 Istio 验收用例见[测试清单](docs/k8s-e2e-cases.md)。
 

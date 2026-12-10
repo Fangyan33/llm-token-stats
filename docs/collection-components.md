@@ -2,11 +2,11 @@
 
 Wasm 旁路发送有界片段，Observer 解析并把事件提交到本地 SQLite。离线包默认由 Observer 从本地队列直接批量写入 Doris。选择 Kafka 模式时，Consumer 写入 Doris 并确认可见后提交 offset。业务请求直接经过网关到模型服务。采集产生 `request_started` 和 `usage_observed`，未知值保留 null/unknown。
 
-本轮命令、故障处理及资源归零证据见[本地验证记录](spec/plan/gateway-collection-verification.md)，实际镜像 digest 见[镜像记录](../deploy/local/images.lock.json)。
+本轮命令、故障处理及资源归零证据见[本地验证记录](verification/gateway-collection-verification.md)，实际镜像 digest 见[镜像记录](../deploy/local/images.lock.json)。
 
-当前已删除 application_id。Wasm 只从 Authorization: Bearer 提取临时 api_key，并发送入口 authority；Observer 使用配置的 cluster_name/deployment_environment，分别通过服务和客户查询接口取得归属。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Kafka 写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。 [归属接口实现计划](spec/plan/host-service-provider-implementation.md)定义 HTTP 对接和名称保存边界。
+当前已删除 application_id。Wasm 只从 Authorization: Bearer 提取临时 api_key，并发送入口 authority；Observer 使用配置的 cluster_name/deployment_environment，分别通过服务和客户查询接口取得归属。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Doris 直写或 Kafka 链路写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。 [归属接口规格](spec/identity-lookup.md)定义 HTTP 对接和名称保存边界。
 
-当前请求标识分为：Observer 生成的内部 `observation_id`、Wasm 从 `logical_request_id_headers` 有序列表提取的可空客户端 `logical_request_id`，以及网关可见的 `x_request_id`。候选列表缺省或为空时不采集客户端 ID；最多 8 个头，取首个非空且匹配 `[A-Za-z0-9._:-]{1,128}` 的单值，跳过缺失、非法或重复头，不截断、不补值。配置示例按 `x-client-request-id`、`request_id` 排序。客户端 ID 可重复，内部关联和计数统一使用 `observation_id`；采集插件不再注入 `X-Metering-Request-Id`。Kafka 事件保持唯一的 `schema_version=1` 契约，当前模型直接采用上述字段语义。详情见[采集标识契约](gateway-request-collection-implementation.md#22-请求标识及时间)。
+当前请求标识分为：Observer 生成的内部 `observation_id`、Wasm 从 `logical_request_id_headers` 有序列表提取的可空客户端 `logical_request_id`，以及网关可见的 `x_request_id`。候选列表缺省或为空时不采集客户端 ID；最多 8 个头，取首个非空且匹配 `[A-Za-z0-9._:-]{1,128}` 的单值，跳过缺失、非法或重复头，不截断、不补值。配置示例按 `x-client-request-id`、`request_id` 排序。客户端 ID 可重复，内部关联和计数统一使用 `observation_id`；采集插件不再注入 `X-Metering-Request-Id`。Kafka 事件保持唯一的 `schema_version=1` 契约，当前模型直接采用上述字段语义。详情见[采集标识契约](spec/gateway-collection.md#22-请求标识及时间)。
 
 ## 构建与本地运行
 
@@ -32,7 +32,7 @@ CI 中的 TinyGo 容器使用 Runner 的 UID/GID，并将容器内的 HOME 设�
 
 镜像版本使用 `python3 scripts/image_tag.py` 解析：当前 HEAD 有 Git tag 时取该 tag，无 tag 时取至少 12 位 commit 短 hash；多个 tag 按 Git 版本排序取最高项，历史 tag 不沿用，不兼容 Docker tag 的名称会报错。README 的服务镜像构建与 `make k8s-test` 使用同一规则；Kubernetes 测试的 topic / 消费组仍通过随机 run-id 隔离。
 
-`make package` 另构建 Observer / Consumer / usage-worker 镜像，并默认将这三个镜像保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包默认提供单节点 Doris、数据库初始化 Job、采集服务及其 ConfigMap / Secret，Kafka 相关清单位于 `options/kafka/`。包根目录生成一份启用采集的 `envoyfilter.yaml`，并保留 `gateway-observer.json` 供重新渲染。目标网关与 Observer 就绪后应用该清单，停用采集时删除对应的 EnvoyFilter。`manifest.json` 记录镜像引用、归档镜像、需外部准备的镜像和网关工作负载选择器。省略 `--accepted-request-host` 时，网关配置默认匹配全部合法 DNS Host。显式传参会覆盖默认名单。打包不访问集群，也不绑定 Pod。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](../README.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
+`make package` 构建 Observer、Consumer、usage-worker 和 Counter Service 镜像，并默认保存到 `dist/package/images/images.tar`。指定 `--include-dependency-images` 后才额外归档 Redis、Kafka、Doris、Istio proxyv2；默认部署前需保证目标节点能拉取或已导入依赖镜像。分发包默认提供单节点 Doris、数据库初始化 Job、采集服务及其 ConfigMap / Secret，Kafka 相关清单位于 `options/kafka/`。包根目录生成一份启用采集的 `envoyfilter.yaml`，并保留 `gateway-observer.json` 供重新渲染。目标网关与 Observer 就绪后按[离线包部署手册](offline-deployment.md)应用、重推 ECDS 和核对实际采集。`manifest.json` 记录镜像引用、归档镜像、需外部准备的镜像和网关工作负载选择器。省略 `--accepted-request-host` 时，网关配置默认匹配全部合法 DNS Host。显式传参会覆盖默认名单。打包不访问集群，也不绑定 Pod。指定输出目录使用 `PACKAGE_DIR`，完整命令、镜像导入和部署顺序见 [README 分发说明](deployment.md#分发镜像与完整-kubernetes-清单)。该包采用开发环境的单节点、明文 Kafka 与 Doris root 空密码，生产仍使用下文的独立基础设施和认证配置。
 
 本地栈的已发布端口统一绑定 `0.0.0.0`，可使用服务器 IP 从远端访问：
 
@@ -68,13 +68,51 @@ curl http://127.0.0.1:19092/readyz
 
 fixture 只模拟 ext_authz 访问允许与模型 usage，不实现真实密钥鉴权或模型调用。集成测试写入合成事件及隔离的未知版本测试 topic/group；这些诊断事实保留在本地库，测试不会清理已有业务数据。all-in-one Doris 的 BE 注册地址是回环地址，因此本地 Consumer 直连 `doris:8040`；生产 FE→BE 重定向返回的全部目标需从 Consumer 所在网络可达。
 
+### 本地请求及入库检查
+
+手动发送合成请求、检查服务并查询入库结果：
+
+```sh
+curl -N -H 'Host: model.example.invalid' -H 'Authorization: Bearer synthetic-test-key' -H 'Content-Type: application/json' \
+  --data '{"model":"fixture","stream":true,"messages":[{"role":"user","content":"synthetic fixture"}]}' \
+  http://127.0.0.1:18080/v1/chat/completions
+curl --fail http://127.0.0.1:19091/readyz
+curl --fail http://127.0.0.1:19092/readyz
+curl --fail http://127.0.0.1:19091/metrics
+curl --fail http://127.0.0.1:19092/metrics
+
+# Consumer 默认最多等待 15 秒攒批，查询时允许相应写入延迟。
+docker compose -f deploy/local/compose.yaml exec -T doris \
+  mysql -uroot -h127.0.0.1 -P9030 -e \
+  'SELECT event_type, usage_status, input_tokens, output_tokens FROM metering_development.events_raw ORDER BY ingested_at DESC LIMIT 10;'
+```
+
+DBeaver 使用 MySQL 驱动连接 `服务器IP:19030`，数据库 `metering_development`、用户 `root`、密码为空。明文 Kafka、空密码和单副本只适用于此隔离联调环境。
+
+```sh
+# 查看状态和日志
+docker compose -f deploy/local/compose.yaml ps
+docker compose -f deploy/local/compose.yaml logs --tail=100 observer consumer gateway
+
+# 修改代码后重新构建；local-up 重算下载摘要并重启相关进程
+make build wasm local-up
+make test
+# 按当前改动选择相关 E2E，此处以普通 JSON / SSE 采集为例
+make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd'
+
+# 停止全部联调组件，保留数据
+python3 scripts/local_collection.py stop
+```
+
+Kafka、Doris 数据保存在命名卷中；不要用 `down -v` 清理需要保留的数据。启动脚本会在迁移旧容器数据时先备份到 `.tmp/local-storage-*`。服务配置修改后需要重启进程。
+
 ## 归属 API 配置与名称查询
 
 Observer 环境仅接受 `prd`、`stg`、`dev`。分别设置 `observer.service_lookup.uri` 和 `observer.customer_lookup.uri` 为完整 HTTP/HTTPS 端点；每项通过 `credential_env` 指定提供 `x-remote-data` 值的环境变量，默认示例分别为 `METERING_SERVICE_LOOKUP_TOKEN`、`METERING_CUSTOMER_LOOKUP_TOKEN`。URI 为空时不要求凭据并继续占位；非空但凭据缺失时启动报固定配置错误。HTTPS 私有 CA 可通过各项 `ca_file` 指定挂载文件，证书验证始终启用。Kubernetes 模板可从可选 Secret `llm-token-stats-observer-lookups` 注入同名环境变量，Compose 从启动环境传入，均不提交真实凭据。
 
-`credential_env` 只能填写环境变量名，不能直接填写密钥。服务查询应设置 `"credential_env": "METERING_SERVICE_LOOKUP_TOKEN"`，将真实密钥放入 `llm-token-stats-observer-lookups` Secret 的 `METERING_SERVICE_LOOKUP_TOKEN` 键；Deployment 已通过 `envFrom` 注入该 Secret。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，其 URI 为空时无需提供该密钥。变量名为空或格式非法会触发 `config_lookup`；变量名合法但对应凭据缺失或不适合请求头时会触发 `lookup_credential`。更新 ConfigMap 和 Secret 后重启 Observer；离线包的操作命令见包内 README。
+`credential_env` 只能填写环境变量名，不能直接填写密钥。服务查询应设置 `"credential_env": "METERING_SERVICE_LOOKUP_TOKEN"`，将真实密钥放入 `llm-token-stats-observer-lookups` Secret 的 `METERING_SERVICE_LOOKUP_TOKEN` 键；Observer StatefulSet 已通过 `envFrom` 注入该 Secret。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，其 URI 为空时无需提供该密钥。变量名为空或格式非法会触发 `config_lookup`；变量名合法但对应凭据缺失或不适合请求头时会触发 `lookup_credential`。更新 ConfigMap 和 Secret 后重启 Observer；离线包的操作命令见包内 README。
 
-两个接口的 HTTP 200 响应使用 `responseCode`、`responseMsg`、`success`、`data` 包装。成功要求 `responseCode="000000"`、`success=true`，原有 ID 与名称位于 `data`。未查询到数据或查询出多条数据使用 HTTP 200、`responseCode="650013"`，统一映射为 `lookup_invalid_response`，不能推断为未登记；第三方入参检查不合法使用 HTTP 200、`responseCode="100001"`，映射为 `lookup_unavailable`。两者 `success=false`，`data` 为 null 或缺省。认证失败使用 HTTP 401、`responseCode="401"`、`success=false`、`responseMsg="Unauthorized"`，映射为 `lookup_unavailable`，合法认证响应的消息同样记录脱敏日志。HTTP 400、429、5xx 保持原故障处理，不兼容旧英文业务码。不接受旧扁平成功响应，详细映射见[归属接口契约](spec/plan/host-service-provider-implementation.md#48-错误契约与-observer-映射)。
+两个接口的 HTTP 200 响应使用 `responseCode`、`responseMsg`、`success`、`data` 包装。成功要求 `responseCode="000000"`、`success=true`，原有 ID 与名称位于 `data`。未查询到数据或查询出多条数据使用 HTTP 200、`responseCode="650013"`，统一映射为 `lookup_invalid_response`，不能推断为未登记；第三方入参检查不合法使用 HTTP 200、`responseCode="100001"`，映射为 `lookup_unavailable`。两者 `success=false`，`data` 为 null 或缺省。认证失败使用 HTTP 401、`responseCode="401"`、`success=false`、`responseMsg="Unauthorized"`，映射为 `lookup_unavailable`，合法认证响应的消息同样记录脱敏日志。HTTP 400、429、5xx 保持原故障处理，不兼容旧英文业务码。不接受旧扁平成功响应，详细映射见[归属接口契约](spec/identity-lookup.md#48-错误契约与-observer-映射)。
 
 每次实际 HTTP 查询完成后，Observer 按统一文本格式记录 `event=identity_lookup_response`，包含查询类型、耗时、HTTP 状态、业务码、成功标志、脱敏后的 `responseMsg` 和本地状态；成功为 INFO，失败为 ERROR，并遵循 `LOG_LEVEL` 和同类故障汇总规则。消息不参与判断，可省略或为空；先替换当前凭据及客户 token，再按 UTF-8 边界限制为 1024 字节，转义换行和控制字符。不打印 URL、请求体、认证头、data 或非法响应的原始正文。响应包装不进入 Kafka/Doris。日志使用进程共享的 256 条有界队列和单个输出协程；只有已脱敏文本入队，阻塞不影响归属返回、token 清理和额度释放。队列满时丢弃新日志，保留 `metering_lookup_logs_dropped_total`，并提供进程级 `metering_logs_dropped_total`；退出排空最多等待 200ms。
 
@@ -82,7 +120,7 @@ Observer 环境仅接受 `prd`、`stg`、`dev`。分别设置 `observer.service_
 
 每项 `service_lookup.cache` / `customer_lookup.cache` 默认启用实例内 LRU 成功缓存：`max_entries=10000`、`ttl_seconds=1800`、`stale_if_error_seconds=900`、`stale_retry_interval_seconds=5`。两个接口独立配置；省略字段用默认值，`enabled=false` 关闭该接口缓存及查询合并，宽限期设为 0 关闭旧值回退。容量范围 1–100000，TTL 1–86400 秒，宽限期 0–86400 秒，重查间隔 1–300 秒。部署、离线打包配置沿用相同默认值；修改配置后重启 Observer，实例重启会清空缓存。
 
-服务键包含规范 Host、固定集群和环境；客户键是使用进程随机密钥生成的 API Key HMAC-SHA256，不保存原始 token。相同键的并发未命中共享一次查询，加入者立即清理自身 token。TTL 到期等待刷新；仅网络故障、超时、HTTP 5xx、契约有效的 429 或本地额度不足，可在额外 15 分钟内沿用旧值并保持 `mapped`。失败后同条目 5 秒内不重查，到期由下一次观察触发刷新；没有定时后台刷新。HTTP 401/403、100001、650013、非法响应及其他明确错误立即清除旧值。命中或失败不延长寿命，默认最多沿用至成功查询后的 45 分钟；名称与归属变化因此可能延迟反映，历史数据保持原快照。详细规则见[归属结果缓存](spec/plan/host-service-provider-implementation.md#410-归属结果缓存)。
+服务键包含规范 Host、固定集群和环境；客户键是使用进程随机密钥生成的 API Key HMAC-SHA256，不保存原始 token。相同键的并发未命中共享一次查询，加入者立即清理自身 token。TTL 到期等待刷新；仅网络故障、超时、HTTP 5xx、契约有效的 429 或本地额度不足，可在额外 15 分钟内沿用旧值并保持 `mapped`。失败后同条目 5 秒内不重查，到期由下一次观察触发刷新；没有定时后台刷新。HTTP 401/403、100001、650013、非法响应及其他明确错误立即清除旧值。命中或失败不延长寿命，默认最多沿用至成功查询后的 45 分钟；名称与归属变化因此可能延迟反映，历史数据保持原快照。详细规则见[归属结果缓存](spec/identity-lookup.md#410-归属结果缓存)。
 
 缓存命中不重复记录 responseMsg；实际刷新失败仍记录实际调用结果。缓存指标以 `metering_lookup_cache_service_` / `metering_lookup_cache_customer_` 为前缀，提供 `hits_total`、`misses_total`、`shared_waits_total`、`stale_used_total`、`refresh_failures_total`、`evictions_total` 和 `entries`，不含 Host 或密钥摘要。
 
@@ -90,7 +128,7 @@ HTTP 401/403 在响应头确认后立即登记不可回退的 `lookup_unavailabl
 
 HTTP 客户端总超时为 2 秒，拨号（含 DNS 解析）和 TLS 握手各有独立的 2 秒超时。查询截止后，尚在建立的连接仍受阶段超时约束，故障连接最终关闭并释放每主机连接额度；阶段超时归类为 `lookup_timeout`。
 
-HTTP 不读取 `ca_file`，传输保护由部署链路提供；HTTPS 使用镜像自带的系统根证书及可选附加 CA，持续校验证书和主机名，不自动降级为 HTTP。观察取消、超时或 ACK 失败时，已接纳查询继续到完成或原截止时间，保留成功侧的 ID 和名称，未返回侧按缓存规则复核旧值，无法回退时标为 `lookup_timeout`。事件仅定稿一次，保留已校验的 End；迟到结果不改写快照。查询额度直到底层任务真正退出才释放，客户查询返回后清理 token。该行为不改变业务转发和 Kafka 投递边界，也不保证进程退出时查询完成。
+HTTP 不读取 `ca_file`，传输保护由部署链路提供；HTTPS 使用镜像自带的系统根证书及可选附加 CA，持续校验证书和主机名，不自动降级为 HTTP。观察取消、超时或 ACK 失败时，已接纳查询继续到完成或原截止时间，保留成功侧的 ID 和名称，未返回侧按缓存规则复核旧值，无法回退时标为 `lookup_timeout`。事件仅定稿一次，保留已校验的 End；迟到结果不改写快照。查询额度直到底层任务真正退出才释放，客户查询返回后清理 token。该行为不改变业务转发和事件投递边界，也不保证进程退出时查询完成。
 
 名称从接口返回值保存到 Kafka 必填键及 Doris `service_name`、`provider_name`、`customer_name` 可空列，单项非空 UTF-8、最多 512 字节。`requests`、`request_statistics`、`event_details` 和 `usage_effective` 可直接查询名称；同一请求名称不一致按冲突隔离。同一 ID 的名称不可修改，名称不参与稳定身份摘要或日/月汇总分组；`usage_daily_mv` 和 `usage_monthly_mv` 按 `MAX` 带出三个名称，未知保持 NULL。明细保留期内可按请求 ID 查询：
 
@@ -132,7 +170,7 @@ Host 无效或不匹配时，在提取凭据、建立观察流、处理响应之
 
 每个 Worker 默认 4 条长期 gRPC 流复用独立观察；批次最多 32 KiB、128 帧或等待 10 ms，采用累计批次 ACK。单个观察的关闭不关闭共享传输；ACK 超过 2 秒、传输故障或 Pod 级额度不足时放弃受影响观察并放行业务。观察时长默认 30 分钟、最大 1 小时；Observer 内部固定 1 小时＋5 秒兜底。
 
-SharedData CAS 分块额度覆盖 Pod 中同 vm_id 的所有 Worker：默认 131072 个观察、256 MiB 待发及未确认载荷、524288 条记录。vm_id 必须稳定且该 Pod 只能安装一个采集实例；不能按 Worker 或发布代数重复配置额度。额度配置不同会停用新实例采集，调整额度须重启 Pod。详细协议、配置和 RSS 验收边界见[实现方案](gateway-request-collection-implementation.md)。
+SharedData CAS 分块额度覆盖 Pod 中同 vm_id 的所有 Worker：默认 131072 个观察、256 MiB 待发及未确认载荷、524288 条记录。vm_id 必须稳定且该 Pod 只能安装一个采集实例；不能按 Worker 或发布代数重复配置额度。额度配置不同会停用新实例采集，调整额度须重启 Pod。详细协议、配置和 RSS 验收边界见[实现方案](spec/gateway-collection.md)。
 
 本次直接替换 Wasm–Observer 内部协议，不兼容旧逐请求传输端点；两端必须配套更新。请求事件可包含输入 estimated；响应事件格式及统计口径不变，升级期间仍须验证业务透传。Observer 默认允许 1048576 个观察，parser_budget_bytes 为 10 GiB（实际保留内存按需计账），可配置至 64 GiB；生产应按实际响应并发配置资源和实例数。
 
@@ -191,7 +229,7 @@ sha256sum dist/gateway-observer-v1.wasm dist/gateway-observer.download.wasm
 
 网关通过 ECDS 使用原生 `code.remote` 加载，下载超时 5 秒、额外重试 0 次，设置 `fail_open: true` 和 `nack_on_code_cache_miss: true`。HTTP 过滤器配置 Lua 透传默认值及 `apply_default_config_without_warming: true`，首次下载不会阻塞监听器；后续 ECDS 更新被拒绝则保留上一份有效配置。关闭态直接安装 Lua，不依赖 Wasm。
 
-当前隔离验收网关固定为 `istio/proxyv2:1.13.5`（Envoy 1.21.3-dev）。1.13.x 已复现宿主崩溃，关闭态 Lua 适用于旧代理。独立渲染的启用补丁默认以 `proxyVersion` 排除 1.13.x。应用分发包中的启用清单前，须确认所有匹配网关均使用兼容 ECDS 的代理版本。本地控制面仍为 1.13.5，仅用于隔离兼容性评估。生产应选择受支持的完整 Istio 版本组合并完成 G0–G5。
+当前隔离验收网关固定为 `istio/proxyv2:1.13.5`（Envoy 1.21.3-dev）。1.13.x 已复现宿主崩溃，关闭态 Lua 适用于旧代理。独立渲染的启用补丁默认以 `proxyVersion` 排除 1.13.x。包内启用清单省略版本和代理命名空间匹配。应用前须确认所有匹配工作负载的网关均使用兼容 ECDS 的代理版本，应用后按[离线部署说明](offline-deployment.md)重推并验证采集。本地控制面仍为 1.13.5，仅用于隔离兼容性评估。生产应选择受支持的完整 Istio 版本组合并完成 G0–G5。
 
 目标网关需设置 `ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false` 并完成滚动，否则 Istio 1.13.5 默认由 Agent 下载并重写为本地文件，不能据 YAML 中的 outbound 集群推断实际下载路径。开关影响同一网关上的所有 ECDS 远程 Wasm，须核对其他插件。为使重推命令能确认加载，在 Pod 的 `proxy.istio.io/config` 中将 `.*extension_config_discovery.*` 合并到 `proxyStatsMatcher.inclusionRegexps`，保留既有设置并完成滚动；旧版默认统计匹配规则不导出这些指标。下载集群默认是 `outbound|9093||llm-token-stats-observer.metering.svc.cluster.local`，保留网格 mTLS；采集 gRPC 仍使用 9090 的 HTTP/2 集群。下载端口默认 ClusterIP，Observer 本身不终止 TLS、不提供下载鉴权。
 
@@ -231,7 +269,7 @@ Consumer 按 Kafka 分区跨多次拉取攒批：达到 `max_batch_rows`（默�
 
 600000 ms 是最大攒批等待预算，不是每隔 10 分钟才允许写库：条数/字节达到上限会提前写入；实际可见延迟还包括冻结、排队、数据库处理和重试。攒批时尚未发起 Doris 导入，不自动放宽 Doris HTTP/事务超时。提高上限不会自动修改默认参数或部署资源；启用大批次前需按实际分区数验收内存及处理耗时。
 
-20000 条、16 MiB 和历史十分钟到期写入的隔离 Kubernetes 验收结果见[大批次验收记录](spec/plan/consumer-batch-limits-verification.md)。当前空闲到期集成用例使用真实 1 分钟等待，持续检查不得提前写入，并验证到期后的数据可见性与 offset 提交；600000 ms 上限仍由配置与调度单元测试覆盖。
+20000 条、16 MiB 和历史十分钟到期写入的隔离 Kubernetes 验收结果见[大批次验收记录](verification/consumer-batch-limits-verification.md)。当前空闲到期集成用例使用真实 1 分钟等待，持续检查不得提前写入，并验证到期后的数据可见性与 offset 提交；600000 ms 上限仍由配置与调度单元测试覆盖。
 
 [消费协调初始化](../migrations/doris/metering/002_consumer_coordination.sql)保存消费起点和保留期缺口；这些表及凭据/通知本轮不自动清理。新组持久登记 Kafka earliest；已有组缺少起点时通过 `initial_offsets` 明确接管。多份不兼容起点阻塞分区。已保存的恢复位置落后于 earliest 时登记缺口并暂停；经人工处置后，`gap_resume_offsets` 必须填写该分区当时的 earliest，不能填 latest。恢复新流量不会抹掉缺口或把历史覆盖改为可信。
 
@@ -243,13 +281,13 @@ Consumer 按 Kafka 分区跨多次拉取攒批：达到 `max_batch_rows`（默�
 
 ## 验证记录与未完成门槛
 
-本地使用公开 `istio/proxyv2:1.13.5` 中的 Envoy，静态配置运行并通过 Observer 下载 Wasm，过滤器顺序为 ext_authz → Wasm → router；Kafka 3.9.2、Doris 4.1.3。这验证固定 Envoy hostcall 和数据链路。2026-10-15 另已在本地 kind Kubernetes 1.22.17 / Istio 1.13.5 控制面完成独立命名空间部署、XDS 匹配、强制 mTLS 下载及 gRPC 采集入库验证，见[验证记录](spec/plan/gateway-collection-verification.md)和 README 的本地 Kubernetes 操作说明；私有镜像、真实 Auth、生产容量和完整 G0–G5 仍未验收。
+本地使用公开 `istio/proxyv2:1.13.5` 中的 Envoy，静态配置运行并通过 Observer 下载 Wasm，过滤器顺序为 ext_authz → Wasm → router；Kafka 3.9.2、Doris 4.1.3。这验证固定 Envoy hostcall 和数据链路。2026-10-15 另已在本地 kind Kubernetes 1.22.17 / Istio 1.13.5 控制面完成独立命名空间部署、XDS 匹配、强制 mTLS 下载及 gRPC 采集入库验证，见[验证记录](verification/gateway-collection-verification.md)和[Kubernetes 测试说明](kubernetes-collection-test.md)；私有镜像、真实 Auth、生产容量和完整 G0–G5 仍未验收。
 
 2026-10-14 已将所有本地发布端口切换到 `0.0.0.0`，通过服务器 IPv4 地址验证全部 11 个 TCP 端口、健康检查、Doris SQL 和 Kafka 元数据连接。切换前的 108 条原始事件、129 条消费凭据及 24 个 Kafka 分区的消费位置、日志末尾位置均保持一致；数据备份保留在 `.tmp/local-storage-*`。重新执行 `make test build wasm` 与禁用缓存的 `make local-test` 均通过，集成测试实际写入和查询 Doris；再次调用存储迁移检查不会重建已有挂载卷的容器。
 
-已通过契约/文档/表字段一致性检查、25 项 Python 测试（含本地地址配置、迁移覆盖保护和备份失败恢复）、Go 单元和竞态测试、SDK internal/proxytest 测试、TinyGo 编译与 ABI 检查。事件规范编码与摘要同六份 Python golden 对照；标准/手工 Protobuf 互操作、非法帧、逐字节 JSON/SSE 分片、usage 候选冲突、提交屏障故障及撤销 owner 由自动测试覆盖。
+已通过契约/文档/表字段一致性检查、Python 测试（含本地地址配置、迁移覆盖保护和备份失败恢复）、Go 单元和竞态测试、SDK internal/proxytest 测试、TinyGo 编译与 ABI 检查。事件规范编码与摘要同仓库 golden 对照；标准/手工 Protobuf 互操作、非法帧、逐字节 JSON/SSE 分片、usage 候选冲突、提交屏障故障及撤销 owner 由自动测试覆盖。
 
-真实本地集成覆盖普通 JSON、SSE/响应 trailers、Start ACK 关联、unknown 保留 NULL、非白名单请求、相同事件重放去重、不同变体冲突隔离、日期通知/凭据、未知版本暂停；HTTP1 chunked 中途停顿超过 500 ms、256 KiB 边界/边界加一/1 MiB 请求的上游正文摘要保持原样，超时观察降为 partial/unknown，正常延迟响应中的计量 ID 与事件一致；真实 BE 写入后断开 HTTP 确认，仍确认原 label 与行键；独立 TCP Kafka 黑洞验证发送不阻塞及有界超时/watchdog。上述场景现已迁入 Kubernetes Job，由 `make k8s-test` 重现，结果保存在 `.tmp/k8s-collection/`。
+真实本地集成覆盖普通 JSON、SSE/响应 trailers、Start ACK 关联、unknown 保留 NULL、非白名单请求、相同事件重放去重、不同变体冲突隔离、日期通知/凭据、未知版本暂停；HTTP1 chunked 中途停顿超过 500 ms、256 KiB 边界/边界加一/1 MiB 请求的上游正文摘要保持原样，超时观察降为 partial/unknown，正常延迟响应可通过请求标识与事件关联；真实 BE 写入后断开 HTTP 确认，仍确认原 label 与行键；独立 TCP Kafka 黑洞验证发送不阻塞及有界超时/watchdog。上述场景现已迁入 Kubernetes Job，由 `make k8s-test` 重现，结果保存在 `.tmp/k8s-collection/`。
 
 G0–G5 仍须独立完成：私有镜像/真实 Auth、HTTP2 慢上传与断开/热更新故障交叉、真实 Pod 崩溃及 rebalance 压测、Kafka 保留期丢失后运维恢复、峰值两倍/24 小时/10 分钟 SSE、首包/明细/查询延迟、灰度回退与旧代释放。已有本地证据不等于这些门槛全部通过。
 
@@ -263,7 +301,7 @@ Consumer 的 doris.database、DSN、Stream Load 和证据/巡检 SQL 使用同�
 
 ## 用户与扩展请求头
 
-事件新增 `user_id`、`user_agent`、`request_headers` 三个必填键：前两项可为 `null`，扩展头为字符串 Map，无有效项为 `{}`。Wasm 的 `user_id_header` 为有序候选列表；默认读取 `user-id`。两个事件保存相同快照；用户 ID 纳入日/月汇总维度。配置、预算与查询示例见[请求头采集说明](request-header-collection.md)。
+见[请求头采集配置、预算与查询](spec/request-collection.md#请求头与用户用量查询)。
 
 ## 组件日志与 LOG_LEVEL
 
@@ -330,11 +368,11 @@ Wasm 构建现在同时执行 SDK 的真实 TinyGo/Wasm 缓冲所有权回归，
 
 ## 可选请求体输入计数
 
-新增 request_body_max_bytes、request_tokenizer_workers、request_tokenizer_queue_requests 和 request_tokenizer_queue_bytes 配置，均只作用于 Observer。分词不进入响应解析路径，只写正式请求事件的 usage.input_tokens（estimated/unknown）；响应仍只使用服务端 usage，估算不进入有效用量汇总。配置、事件顺序和升级步骤见[请求输入 token 估算](request-body-tokens.md)。
+新增 request_body_max_bytes、request_tokenizer_workers、request_tokenizer_queue_requests 和 request_tokenizer_queue_bytes 配置，均只作用于 Observer。分词不进入响应解析路径，只写正式请求事件的 usage.input_tokens（estimated/unknown）；响应仍只使用服务端 usage，估算不进入有效用量汇总。配置、事件顺序和升级步骤见[请求输入 token 估算](spec/request-collection.md)。
 
 ### Observer 直写 Doris
 
-手写配置省略 `observer.output_mode` 时，程序取值为 `kafka`。`make package` 生成的默认清单显式设置为 `doris`。设置为 `doris` 后，新事件在同一 SQLite 事务队列提交，再由后台通过 Stream Load 写入 Doris。每副本按 `observer.doris_batch` 独立攒批。三个参数分别是 `max_batch_rows`（默认 10000）、`max_batch_bytes`（默认 4 MiB，按编码后的 key 与 value 计）和 `flush_interval_ms`（默认 60000，从最老事件刷盘开始计时）。先触发的阈值决定何时写出，每个副本同时处理一个 Doris 批次。连接地址、库名和凭据通过当前 Observer 配置文件的 `doris` 配置指定，配置样例见 [Observer 直写配置](../configs/observer.doris.production.example.json)。
+手写配置省略 `observer.output_mode` 时，程序取值为 `kafka`。`make package` 生成的默认清单显式设置为 `doris`。设置为 `doris` 后，新事件在同一 SQLite 事务队列提交，再由后台通过 Stream Load 写入 Doris。每副本按 `observer.doris_batch` 独立攒批。三个参数分别是 `max_batch_rows`（默认 10000）、`max_batch_bytes`（默认 4 MiB，按编码后的 key 与 value 计）和 `flush_interval_ms`（程序默认 60000 ms，离线包配置 300000 ms，从最老事件刷盘开始计时）。先触发的阈值决定何时写出，每个副本同时处理一个 Doris 批次。连接地址、库名和凭据通过当前 Observer 配置文件的 `doris` 配置指定，配置样例见 [Observer 直写配置](../configs/observer.doris.production.example.json)。
 
 `observer.spool_dir`、`spool_max_bytes`、`queue_max_records`、`queue_max_bytes` 分别控制落盘目录、待发数据容量和落盘前的内存队列条数及字节。旧 Kafka 下的 spool 与 Producer 限额字段仍可读。新旧字段并存时值须一致。两个投递目标共享此容量。直写会为冻结批次和 SQLite WAL 预留额外文件系统空间。满盘后保留已提交的积压，新增事件丢弃并计数，业务请求仍继续转发。
 

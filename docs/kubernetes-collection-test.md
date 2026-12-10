@@ -1,6 +1,6 @@
 # Kubernetes 采集端到端测试
 
-统一入口为 `make k8s-test`，环境固定为 Kubernetes 1.22.17 + Istio 1.13.5 控制面，测试数据面固定为 `istio/proxyv2:1.13.5`。入口支持选择 Go 顶层用例、部署与扩容专项和 ECDS 故障专项；不传筛选参数时按原顺序运行全量。日常开发执行完整 `make test`，再执行与改动相关的 E2E，无需每次全量执行；`make local-test` 已移除。测试全部使用合成流量，不代表生产 G0–G5 验收。
+统一入口为 `make k8s-test`，环境固定为 Kubernetes 1.22.17 + Istio 1.13.5 控制面，测试数据面固定为 `istio/proxyv2:1.13.5`。入口支持选择 Go 顶层用例及部署、ECDS、集成和双插件共存专项。不传筛选参数时运行采集全量。日常开发执行完整 `make test`，再执行与改动相关的 E2E，无需每次全量执行；`make local-test` 已移除。测试全部使用合成流量，不代表生产 G0–G5 验收。
 
 ## 环境与拓扑
 
@@ -56,11 +56,11 @@ make k8s-test K8S_TEST_ARGS='--context kind-dev --kind-cluster dev --namespace m
 
 列举用例时直接调用上述 Python 命令；通过 `make k8s-test` 传入 `--list-tests` 仍会先执行 Makefile 的构建依赖。
 
-`--proxy-version` 同时约束隔离 Istio 网关、集成网关和 Go 测试创建的所有临时 Envoy。测试器仅在其拥有的隔离 EnvoyFilter 中覆盖版本匹配，使 1.13.5 实际运行 ECDS；生产模板的版本限制保持原值。结果记录指定镜像，并检查实际 Pod 镜像、加载指标、SSE 改写及事件入库，避免把插件未加载时的业务 200 判为验收通过。
+`--proxy-version` 同时约束隔离 Istio 网关、集成网关和 Go 测试创建的所有临时 Envoy。测试器仅在其拥有的隔离 EnvoyFilter 中覆盖版本匹配，使 1.13.5 实际运行 ECDS；生产模板的版本限制保持原值。结果记录指定镜像，并检查实际 Pod 镜像、加载指标、SSE 透传及事件入库，避免把插件未加载时的业务 200 判为验收通过。
 
 命名空间必须以 `metering-wasm-` 开头。重复执行只清理带有本测试归属标签的同名环境；没有归属标签时拒绝删除。原 `istio-system` 网关不参与发布，测试前后核对其 Pod UID、名称和重启次数。
 
-Job 的 ServiceAccount 只有本命名空间内 Pod、ConfigMap 的创建、读取、列举、删除及 Pod 日志读取权限。临时 Envoy 配置由 ConfigMap 提供；改写故障测试通过 initContainer 将本次 Wasm 复制到 emptyDir，下载故障测试使用远程 Wasm。Job 不编译代码、不调用 Docker，不带宿主机 kubeconfig。
+Job 的 ServiceAccount 只有本命名空间内 Pod、ConfigMap 的创建、读取、列举、删除及 Pod 日志读取权限。临时 Envoy 配置由 ConfigMap 提供；请求正文透传测试通过 initContainer 将本次 Wasm 复制到 emptyDir，下载故障测试使用远程 Wasm。Job 不编译代码、不调用 Docker，不带宿主机 kubeconfig。
 
 ## 覆盖范围
 
@@ -68,10 +68,10 @@ Job 的 ServiceAccount 只有本命名空间内 Pod、ConfigMap 的创建、读�
 | --- | --- |
 | Istio 部署与下载 | 两个 Observer，远程下载摘要与构建一致；STRICT mTLS 下旁路及入库；结合激活监听器中的 ECDS 订阅、加载指标及实际事件验证激活 |
 | EnvoyFilter 与扩容 | 错误 selector / NAMESPACE 不安装插件且健康请求正常；工作负载隔离；1→2 副本共享原过滤器，显式重推后 18 条事件入库、消费追平；原网关不变 |
-| 正常采集 | JSON、SSE、缺失 usage；改写、事件来源、实际路由名、独立 topic、Doris 可见回执及 offset 正确 |
+| 正常采集 | JSON、SSE、缺失 usage；正文透传、事件来源、实际路由名、独立 topic、Doris 可见回执及 offset 正确 |
 | 下载故障及恢复 | 不可用、404、超时、摘要不符时业务 200、正文摘要不变且无采集；修复配置、重建测试 Envoy Pod 后恢复采集 |
-| ECDS 透传与原地恢复 | 下载延迟、404、超时、摘要错误、不可用、损坏模块和非法 Struct 字段类型；业务正文不变且无事件；显式重推后同一 Pod 恢复 SSE 改写和入库；热更新拒绝保留旧配置，关闭态不依赖下载 |
-| 改写 fail-open | HTTP/1、HTTP/2 下正常改写、非法 JSON、超限、trailers、正文停顿；原始正文和 trailer 保留，尾部未发送时上游已收到原始前缀 |
+| ECDS 透传与原地恢复 | 下载延迟、404、超时、摘要错误、不可用、损坏模块和非法 Struct 字段类型；业务正文不变且无事件；显式重推后同一 Pod 恢复 SSE 用量采集和入库；热更新拒绝保留旧配置，关闭态不依赖下载 |
+| 正文透传与 fail-open | HTTP/1、HTTP/2 下的合法和非法 JSON、大正文、trailers 及正文停顿；原始正文和 trailer 保留，尾部未发送时上游已收到原始前缀 |
 | 正文边界与超时 | 256 KiB、边界加一、1 MiB、慢正文、延迟响应；业务正文摘要不变，未知用量为 NULL |
 | Kafka / Doris 故障 | Producer 黑洞下 Emit 有界；未知 schema 不推进 offset；真实 BE 已写入但确认丢失时按可见 label 恢复 |
 | 批量消费与恢复 | 5000 行、字节上限、空闲分区刷批、双实例 rebalance、退出后部分批次重放；无漏行或重复行，offset 正确 |

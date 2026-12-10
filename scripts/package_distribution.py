@@ -509,7 +509,7 @@ def package(args):
                     'gateway_selector': labels, 'gateway_filter_name': args.envoyfilter_name,
                     'gateway_identity_source': 'node.metadata.NAMESPACE/NAME'}
         (output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
-        shutil.copyfile(ROOT / 'README.md', output / 'README.md')
+        shutil.copyfile(ROOT / 'docs/offline-deployment.md', output / 'README.md')
         files = sorted(path for path in output.rglob('*') if path.is_file())
         (output / 'SHA256SUMS').write_text(''.join(
             file_sha256(path) + '  ' + str(path.relative_to(output)) + '\n' for path in files))

@@ -111,9 +111,9 @@ def archive_package(tag, package_dir, output, max_bytes=ASSET_BYTES):
     if manifest.get('external_images'):
         external = '、'.join(labels.get(name, name) for name in manifest['external_images'])
         image_note += f'\n部署前请准备以下外部镜像。{external}。'
-    gateway_note = ('Observer 就绪后应用 package/envoyfilter.yaml 启用采集，部署步骤见 package/README.md。'
+    gateway_note = ('按 package/README.md 应用 package/envoyfilter.yaml、重推 ECDS 并验证实际采集。'
                     if (package_dir / 'envoyfilter.yaml').is_file() else
-                    '可使用 package/gateway-observer.json 独立渲染 EnvoyFilter，步骤见 package/README.md。')
+                    '可在对应版本的源码仓库中使用 package/gateway-observer.json 独立渲染 EnvoyFilter。')
     restore = ''
     if len(parts) > 1:
         restore = f'cat {archive.name}.part* > {archive.name}\n'

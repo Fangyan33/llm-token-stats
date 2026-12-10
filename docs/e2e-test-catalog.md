@@ -4,7 +4,7 @@
 
 统一入口为 `make k8s-test`，使用隔离的 kind/Istio 环境。可通过 `python3 scripts/k8s_collection.py test --list-tests` 列出 Go 顶层用例和 4 个专项组。用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd'` 运行单个 Go 顶层用例及其全部子用例。通过 `K8S_TEST_ARGS` 传入 `--group integration` 可运行全部 Go 用例，传入 `--group deployment` 或 `--group ecds` 可运行对应专项。不传筛选参数时执行采集全量测试。显式指定 `--group coexistence` 可执行双插件共存，验证两个网关副本的过滤器顺序、本地 429 采集、依赖停机与恢复。追加 `--rate-limiter-upgrade-image` 验证旧镜像和 Redis PVC 的原地升级。并发限流的独立用例通过 `make k8s-test-rate-limiter` 运行，详见[并发限流用例清单](../components/rate-limiter/docs/k8s-e2e-cases.md)。环境要求和结果位置见 [Kubernetes 测试说明](../docs/kubernetes-collection-test.md)。
 
-### Go 集成用例（36 项）
+### Go 集成用例
 
 表中的名称与 `--test` 参数一致。通过 `t.Run` 注册的子用例名称列在对应顶层用例的描述里。测试由 Kubernetes Job 执行，Job 编排和日志校验见 [scripts/k8s_integration.py](../scripts/k8s_integration.py)。
 
@@ -22,6 +22,7 @@
 | `TestClientRequestIDsRemainSeparateObservations` | 核对客户端请求 ID 的优先级、回退规则与持久化。同一客户端 ID 的重试仍各自生成独立的 `observation_id`。子用例为 `priority`、`retry_fallback`、`empty_fallback`、`invalid_fallback`、`long_fallback`、`duplicate_fallback`、`missing`、`invalid`。 | [tests/integration/request_ids_test.go](../tests/integration/request_ids_test.go#L18) |
 | `TestRequestHeadersThroughGatewayToDoris` | 验证用户 ID 请求头的优先级、变更和关闭，以及额外头、重复头和原始 `Content-Length` 的快照，核对事件 JSON、Doris 列和查询视图。 | [tests/integration/request_headers_test.go](../tests/integration/request_headers_test.go#L24) |
 | `TestRequestInputTokensThroughGatewayToDoris` | 核对开启和关闭请求体采集时的业务正文、请求模型、输入估算、响应上报用量和有效用量视图。`capture_true`、`capture_false` 分别覆盖 `text`、`empty_text`、`one_million`、`invalid_messages`、`missing_body`、`missing_usage`、`invalid_model`、`missing_model`。 | [tests/integration/request_tokens_test.go](../tests/integration/request_tokens_test.go#L21) |
+| `TestRequestBodyDirectToDoris` | 在 Doris 直写模式验证请求正文透传、选择字段的 Map 写入，以及值的 UTF-8 截断和输入估算失败时独立提取字段。 | [tests/integration/request_body_direct_test.go](../tests/integration/request_body_direct_test.go#L24) |
 | `TestHTTPNamesThroughKafkaToDoris` | 使用合成服务和客户归属接口查询名称，将旧名称和更新后的快照写入 Kafka、Doris 并核对类型列和视图。子用例为 `http`、`https`。 | [tests/integration/name_snapshots_test.go](../tests/integration/name_snapshots_test.go#L38) |
 | `TestCachedHTTPNamesThroughKafkaToDoris` | 验证名称缓存命中、过期刷新、短时故障沿用旧值及客户接口 401 后的归属失效，核对 Kafka 和 Doris 快照一致。子用例为 `http`、`https`。 | [tests/integration/name_snapshots_test.go](../tests/integration/name_snapshots_test.go#L44) |
 | `TestDiagnosticRouteIdentityAndSnapshotConflicts` | 验证 route_name 的诊断用途，以及不可变快照冲突的持久标记、重放和有效用量排除。子用例为 `diagnostic_route`、`user_id_conflict`、`tenant_conflict`、`provider_conflict`、`environment_conflict`、`name_conflict`、`client_id_conflict`。 | [tests/integration/route_identity_test.go](../tests/integration/route_identity_test.go#L20) |

@@ -309,7 +309,7 @@ def document(relations, live):
                 'python3 scripts/doris_schema.py document --database metering_schema_test > docs/doris-database-schema.md',
                 'make test', '```', '',
                 '文档生成只读取元数据，要求目标库与初始化 SQL 的对象清单、列顺序和注释一致，并校验实体表字段的类型与可空性。字段字典保留 SQL COMMENT 原文，对象职责、查询口径和保留策略在生成器中维护。', '',
-                '相关说明：[数据库初始化](../deploy/doris/README.md)、[Kafka 事件字段](kafka-event-integration-guide.md)、[日/月汇总口径](daily-monthly-summary-design.md)、[协调与恢复协议](doris-summary-coordination.md)。', ''])
+                '相关说明：[数据库初始化](../deploy/doris/README.md)、[Kafka 事件字段](kafka-event-integration-guide.md)、[日/月汇总口径](spec/daily-monthly-summary-design.md)、[协调与恢复协议](doris-summary-coordination.md)。', ''])
     return '\n'.join(out)
 
 

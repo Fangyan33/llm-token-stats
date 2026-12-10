@@ -2,9 +2,7 @@
 
 ## 1. 配额规则
 
-每条规则属于一个 `(provider_id, service_id, api_key_id)`。规则定义每天各时段的额度，每个 `user-id` 单独享有全额。计数账户为 `(provider_id, service_id, api_key_id, user_id, window_start_ms)`。同一用户换 Key、换 Service 或进入下一窗口，各自重新计数。Provider 用来区分所属的业务 Service；配置配额不会授予 Key 调用 Service 的权限。
-
-例如 Key K 在 Service A 的白天额度为 100000，夜间为 200000。白天用户甲已用 99000，又有一个请求实际使用 3000，入账后记录 102000。甲在同一窗口的下一次请求返回 429；同用 K 的用户乙仍可用自己的 100000。余额检查不预占，并发请求及 Redis 入账前到达的请求都可能放行。已开始的流一直转发到结束。
+按[功能规格](../user-token-quota.md)实现，状态为拟实现。
 
 建议给 Counter Service 增加独立的 token 规则管理接口。例如在 `/token-quotas/{provider_id}/{service_id}/{api_key_id}` 上用 GET 查询、PUT 整条更新、DELETE 停用并保留历史。更新使用版本条件，防止并发编辑互相覆盖。下面的规则为白天和夜间分别设置额度。
 
@@ -21,25 +19,17 @@ periods:
     max_tokens: 200000
 ```
 
-- 固定 UTC+08:00，精确到分钟，按左闭右开区间匹配。跨夜窗口的起点取实际开始日期的 18:00。凌晨或延迟补扣均沿用该起点。
-- 支持全天规则和时段空档，拒绝重叠时段、歧义时段及负数额度。全天可用单条省略起止时间的规则表达。额度 0 是有效规则。
-- 单改额度立即生效，当前累计值保留。改时段且当前有活动窗口时，旧窗口结束再切换。若切换点落在新时段中间，第一个新窗口从切换点开始；处于空档时可即时启用。规则管理端保存生效时间和历史版本。Observer 按请求开始时间选窗口，晚到事件不套用今天的时间表。配置版本不进入计数账户，调额不会清零。
+配置校验和规则版本管理遵循[配额和时间窗](../user-token-quota.md#配额和时间窗)。
 
 ## 2. 网关准入
 
-业务流经前置鉴权、限流插件、模型服务。建议在已有 `rate-limiter-wasm` 的限流插件和 Counter Service 扩展准入，让原有并发策略与 token 策略都能生效。采集插件继续有界旁路观察。
+业务流经前置鉴权、限流插件、模型服务。建议在仓库内的并发限流插件和 Counter Service 扩展准入，让原有并发策略与 token 策略都能生效。采集插件继续有界旁路观察。
 
 1. 从前置鉴权的可信结果读取稳定的 `api_key_id`；`user-id` 取同名请求头，信任调用方提供的值。上线前核实鉴权元数据的实际字段路径。配额身份只传这两项，客户端提交的同名 Key ID 头不能覆盖鉴权结果。
 2. Counter Service 使用现有路由上下文中的规范 Host、本地配置的集群和部署环境调用 `service_lookup`，取得业务 `provider_id`、`service_id`。网关观测消息继续使用已有的 authority 和请求时间。准入和观察必须使用同一个网关请求开始时间，例如从 Envoy 的流开始时间读取并统一换算毫秒，避免两个过滤器分别取当前时间时跨过 18:00。
-3. 按下表决策。准入调用有到期时间，所有超时、连接失败及异常回包均有界恢复转发。鉴权组件已作出的访问控制决定继续生效。
+3. 准入调用有到期时间。超时、连接失败及异常回包均有界恢复转发，鉴权组件的访问控制决定继续生效。
 
-| 条件 | token 准入结果 |
-| --- | --- |
-| 无 API Key，或没有匹配到 Key、业务 Service、当前时段的规则 | 放行，包括缺少 `user-id` 的请求 |
-| 明确命中规则，`user-id` 缺失或为空 | 返回 400，即使额度为 0 |
-| 命中规则且有用户，额度为 0 或 Redis 已用量达到上限 | 返回 429；可在响应中给出距窗口结束的 `Retry-After` 秒数 |
-| 命中规则且有用户，已用量小于上限 | 放行，不预扣 |
-| 缺少可信 Key ID、归属或规则查询失败，或无法确定已用量 | 放行并记录具体故障；已明确可判定的 400 或零额度 429 无须查询用量 |
+准入判定及故障边界按[准入规则](../user-token-quota.md#准入规则)执行。
 
 建议给插件提供内部 `POST /token-quotas/check`，返回 `allow`、`missing_user_id` 或 `quota_exhausted`。后两项分别映射 400 和 429，未知响应按故障放行。规则匹配、读取有效额度和比较用户已用量要取得一致的 Redis 状态，避免调额后继续使用进程缓存中的旧上限。网关超时后忽略迟到的拒绝回包。合法性与用户目录均不参与检查；如果已携带的身份因内部传输限制无法读取，按依赖故障处理，不能误报为缺头。
 
@@ -49,12 +39,7 @@ Counter Service 与 Observer 分别使用 `service_lookup`。网关不传 Provid
 
 在观察协议的 `Start` 用新字段号增加可选的配额身份子消息，只包含鉴权返回的 `api_key_id` 和原始 `user-id`。这样可以与原有可配置候选头、`customer_lookup` 的统计口径共存。勿复用 Protobuf 已保留的字段号或名称。Observer 复用本次观察的 Service 归属查询，并按请求开始时间查规则历史。实际用量不依赖请求体采集、tokenizer 或客户名称查询成功。
 
-| 响应情形 | 最早结算时点 |
-| --- | --- |
-| 普通 JSON | 完整响应体解析成功，服务端上报的输入和输出 token 都已确定 |
-| SSE | 收到 `[DONE]`，此前已收到完整且无冲突的 usage；直接提交，不等待网关 End |
-| SSE 提前断开或缺少 `[DONE]` | 观测收尾时已有完整、无冲突的 usage 就提交 |
-| 缺输入或输出、数值无效、usage 冲突 | 不扣，记录原因。合法的 0 保留 |
+定稿时点及 SSE 候选选择遵循[结算与恢复](../user-token-quota.md#结算与恢复)。
 
 用量为上报的输入加输出，检查非负和整数溢出，不额外叠加缓存、推理等明细，不使用请求输入估算。Observer 在本次观测内冻结唯一结算明细，包括 `observation_id`、两个身份 ID、Provider、Service、窗口起止、请求起始毫秒、输入和输出。用途为实时扣减与 Doris 补扣。usage 已定稿、身份稍后才就绪时，在两者齐备的时刻立即提交。若规则服务暂不可用，已取得的身份与用量随事件保存为待解析状态，补扣时用历史规则解析；无法确定 Service 身份则记为未知，不猜测账户。
 
@@ -84,14 +69,14 @@ Counter Service 与 Observer 分别使用 `service_lookup`。网关不传 Provid
 | --- | --- |
 | 规则、身份与计数 | 在 Counter Service 实现规则管理、历史窗口解析、Redis 脚本和准入接口。验证共享 Key 的两个用户、同用户不同 Key/Service/Provider、时段空档、额度 0、跨夜、立即调额及延后改时段。 |
 | 观察与入库 | 升级 Doris 表和事件读端，再升级 Observer、两种 Doris 写入端与网关插件。更新 Protobuf、Schema、规范样例及配置模板。验证旧插件/旧事件可读；新配额身份独立于旧统计身份。 |
-| 实时与补扣 | 模拟 JSON、SSE 在 `[DONE]` 后保持连接、断流有/无完整 usage、重复与冲突。冻结 Doris 刷盘，验证仅靠 Observer 直写 Redis，后续请求即可 429。停 Kafka，在 Doris 直写模式强制实时扣减失败，再验证入库后自动补扣。两种输出模式均验证扣减只发生一次。 |
+| 实时与补扣 | 模拟 JSON、SSE 在 `[DONE]` 后保持连接、断流有/无完整 usage、重复与冲突。验证多帧 usage 值不同取最后一帧，以及最后一帧内部冲突时不扣减。冻结 Doris 刷盘，验证仅靠 Observer 直写 Redis，后续请求即可 429。停 Kafka，在 Doris 直写模式强制实时扣减失败，再验证入库后自动补扣。两种输出模式均验证扣减只发生一次。 |
 | 故障与并发 | 注入 Redis 已执行但回包丢失、批次回执前后崩溃、补扣执行器重启和双副本竞争。验证跨窗补扣、并发在途超额、明确策略的 400/429、依赖故障以及远程 Wasm 加载失败时实际转发。 |
 | 上线 | 先启用结算与观测，再选一个 Key + Service 在明确的新窗口开始执行限额。监控准入结果、故障放行、用量定稿到 Redis 成功的延迟、实时队列丢弃、待补条数和最老年龄、重复与冲突。关闭准入应立即恢复转发，已入库待扣继续处理。 |
 
-开发时两个仓库分别执行相应单测；本仓库执行完整 `make test`，网关改动包含 Wasm ABI 和相关 Kubernetes 故障 E2E。测试结束清理本次创建的命名空间。验收报告区分源码验证、隔离集群实测及生产容量测试。
+开发时在根目录执行完整 `make test`，网关改动包含 Wasm ABI 和相关 Kubernetes 故障 E2E。测试结束清理本次创建的命名空间。验收报告区分源码验证、隔离集群实测及生产容量测试。
 
 ### 现有代码落点
 
 - [观察协议](../../../api/observation/v1/observation.proto)、[身份解析](../../../internal/observation/lookup.go)、[响应观察](../../../internal/observation/server.go)、[JSON/SSE 解析](../../../internal/adapters/chatcompletions/parser.go)
 - [Doris 共用批处理](../../../internal/consumer/processor.go)、[Observer 直写恢复](../../../internal/producer/direct.go)、[Consumer 提交进度](../../../internal/ingestworker/batching.go)
-- 相邻仓库 `rate-limiter-wasm` 的 `rate-limiter/internal/plugin/` 和 `rate-limiter/internal/counter-service/` 分别负责准入过滤器和规则服务；现有 Kubernetes Service 并发规则与业务 Service 的 token 规则可独立配置。
+- [并发限流过滤器](../../../components/rate-limiter/rate-limiter/internal/plugin/)和 [Counter Service](../../../components/rate-limiter/rate-limiter/internal/counter-service/) 分别负责准入过滤器和规则服务；现有 Kubernetes Service 并发规则与业务 Service 的 token 规则可独立配置。

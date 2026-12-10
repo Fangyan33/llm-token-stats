@@ -326,7 +326,7 @@ class DistributionTests(unittest.TestCase):
             parts = release.archive_package('v1.0.0', args.output, root / 'release')
             self.assertIn('应用 package/envoyfilter.yaml', (root / 'release/DOWNLOAD.md').read_text())
             with tarfile.open(parts[0], 'r:gz') as archive:
-                self.assertEqual(archive.extractfile('package/README.md').read(), (ROOT / 'README.md').read_bytes())
+                self.assertEqual(archive.extractfile('package/README.md').read(), (ROOT / 'docs/offline-deployment.md').read_bytes())
                 self.assertEqual(archive.extractfile('package/gateway-observer.json').read().decode(), gateway_config)
                 for name, sql in expected_sql.items():
                     self.assertEqual(archive.extractfile('package/migrations/' + name).read().decode('utf-8'), sql)
@@ -374,7 +374,7 @@ class DistributionTests(unittest.TestCase):
                 manifest = json.loads((args.output / 'manifest.json').read_text())
                 self.assertEqual(manifest['accepted_request_hosts'], ['model.example.invalid', '*.example.invalid'])
                 readme = args.output / 'README.md'
-                self.assertEqual(readme.read_bytes(), (ROOT / 'README.md').read_bytes())
+                self.assertEqual(readme.read_bytes(), (ROOT / 'docs/offline-deployment.md').read_bytes())
                 expected = set(bundle.PROJECT_COMPONENTS) | (set(bundle.RUNTIME_IMAGES) if include_dependencies else set())
                 self.assertEqual(set(manifest['archived_images']), expected)
                 self.assertEqual(set(prepare.call_args.args[1]), expected)

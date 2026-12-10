@@ -1,12 +1,12 @@
 # Doris 日/月统计调度与恢复
 
-采集使用 Kafka 与 Doris；T+1 汇总由 `usage-worker` 调度 Doris 异步物化视图，不新增 PostgreSQL。Consumer 的入库屏障顺序保持为：原始/拒收可见 → 冲突标记可见 → 日期通知可见 → 批次凭据可见 → Kafka offset 提交。Consumer 不等待汇总。
+采集支持 Observer 直写 Doris 或经 Kafka 和 Consumer 入库。T+1 汇总由 `usage-worker` 调度 Doris 异步物化视图，不新增 PostgreSQL。Consumer 的入库屏障顺序保持为：原始/拒收可见 → 冲突标记可见 → 日期通知可见 → 批次凭据可见 → Kafka offset 提交。Consumer 不等待汇总。
 
 ## 状态与责任
 
 | 对象 | 写入者及作用 |
 | --- | --- |
-| summary_dirty_notifications | Consumer 记录日期变更；INGEST、CONFLICT 通知幂等 |
+| summary_dirty_notifications | Doris 直写和 Kafka 消费链路都记录日期变更。INGEST、CONFLICT 通知幂等 |
 | consumer_batch_receipts / consumer_partition_* | Consumer 的处理凭据、起点和缺口；不等于汇总版本 |
 | summary_mv_refresh_runs | Worker 的刷新 UUID、目标分区、任务 ID、输入摘要和恢复状态 |
 | summary_mv_refresh_inputs | Worker 捕获的精确日期通知集合，仅关联 SUCCEEDED 日任务的输入才被确认 |
@@ -53,7 +53,7 @@ Worker 提交前记录既有任务 ID 基线，只匹配新出现且目标完全
 
 当前模型按 001_init.sql、002_consumer_coordination.sql、003_usage_summaries.sql 初始化。001 定义原始事实及明细诊断，002 定义通知、消费凭据和恢复事实，003 定义请求诊断投影、基于 usage_effective 的日汇总、累加日结果的月汇总及刷新状态。全部采用最终定义，不再创建旧汇总表，也不执行历史补丁。
 
-已有北京时间库升级日/月视图的顺序见[数据库部署说明](../deploy/doris/README.md)。其他旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Consumer、Observer，最后开启汇总任务及历史回填。
+已有北京时间库升级日/月视图的顺序见[数据库部署说明](../deploy/doris/README.md)。其他旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Observer，Kafka 模式同时部署 Consumer，最后开启汇总任务及历史回填。
 
 本次日期口径切换同样要求空库：已有 UTC 分区不能通过 `CREATE TABLE IF NOT EXISTS` 转成北京时间。初始化工具会拒绝动态分区时区不为 `Asia/Shanghai` 的旧表，禁止混写两个日期口径。标准 Unix 毫秒和 Lease RFC3339 时间保持原定义，日志时间戳仍可使用 UTC；数据库审计时间与业务日期固定使用北京时间。
 

@@ -409,11 +409,9 @@ def render_rate_limiter(args, labels, images, output):
             command.append('--legacy-source-names')
         subprocess.run(command, cwd=ROOT, check=True)
         for name in ('rate-limiter-redis.yaml', 'rate-limiter-counter-service-deployment.yaml',
-                     'rate-limiter-plugin-envoyfilter.yaml', 'rate-limiter-plugin-config.yaml'):
+                     'rate-limiter-plugin-envoyfilter.yaml'):
             shutil.copyfile(Path(staging) / 'deploy/istio' / name, destination / name)
     shutil.copy2(ROOT / 'scripts/import-service-configs.sh', destination)
-    for script in ('reload_gateway_filter.py', 'gateway_workload.py'):
-        shutil.copyfile(ROOT / 'scripts' / script, destination / script)
     wasm_dir = output / 'wasm'
     wasm_dir.mkdir()
     shutil.copyfile(WASM_FILE, wasm_dir / 'gateway-observer-v1.wasm')

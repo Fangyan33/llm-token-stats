@@ -36,24 +36,31 @@ kubectl --context "$CONTEXT" -n "$GATEWAY_NAMESPACE" set env \
   deployment/"$GATEWAY_DEPLOYMENT" ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false
 kubectl --context "$CONTEXT" -n "$GATEWAY_NAMESPACE" rollout status deployment/"$GATEWAY_DEPLOYMENT"
 kubectl --context "$CONTEXT" apply -f envoyfilter.yaml
-python3 options/rate-limiter/reload_gateway_filter.py --context "$CONTEXT" \
+python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context "$CONTEXT" \
   --gateway-namespace "$GATEWAY_NAMESPACE" --envoyfilter-name "$GATEWAY_FILTER"
 ```
 
-重推命令默认操作采集插件。首次启用、下载恢复、网关重启或扩容后均显式重推。重推完成后，经实际灰度路由发送已授权的 JSON 和 SSE 请求，核对业务响应、Observer 指标和 Doris 对应的开始及结果事件。Kafka 模式同时检查 Consumer 的可见回执和消费位点。业务 HTTP 200 和 ECDS 安装计数只覆盖各自环节。这里的验证需在目标环境执行。
+重推工具不随分发包提供；需要重推时，准备与分发包版本一致的源码，将 `SOURCE_DIR` 设置为源码目录。上面的 Python 命令从该目录调用脚本，默认操作采集插件。首次启用、下载恢复、网关重启或扩容后均显式重推。重推完成后，经实际灰度路由发送已授权的 JSON 和 SSE 请求，核对业务响应、Observer 指标和 Doris 对应的开始及结果事件。Kafka 模式同时检查 Consumer 的可见回执和消费位点。业务 HTTP 200 和 ECDS 安装计数只覆盖各自环节。这里的验证需在目标环境执行。
 
 ## 停用与回退
 
 停用采集时执行 `kubectl --context "$CONTEXT" delete -f envoyfilter.yaml`，等待网关同步，并验证鉴权及业务路由。版本回退按目标版本恢复 Observer 镜像，再恢复匹配的 EnvoyFilter 并验证激活。保留 Observer PVC 以恢复已刷盘的积压。
 
-## 按需部署并发限流
+## 按需部署并发限流和 Token 配额限流
 
-统一包的 `options/rate-limiter/` 包含限流所需的 Redis、Counter Service 和独立 EnvoyFilter。已有采集可以先按上节部署。只有在需要并发限流时才应用以下清单。
+统一包的 `options/rate-limiter/` 包含限流所需的 Redis、Counter Service 和独立 EnvoyFilter。已有采集可以先按上节部署。需要并发限流或 Token 配额限流时应用以下清单。包内限流 Wasm 和 Counter Service 同时包含两种实现，插件配置直接内嵌在 EnvoyFilter 中，不再分发 `rate-limiter-plugin-config.yaml`。
 
 1. 检查 `manifest.json` 中的 `rate_limiter_namespace`、`gateway_namespace` 和 `gateway_selector`。网关侧请求顺序为鉴权、采集、限流、router。核对匹配工作负载和活动监听器中的顺序。
 2. 使用新 Redis 时，在限流服务命名空间创建 `rate-limiter-redis-secret`，用键 `redis-password` 提供实际密码。已有部署复用同一 Secret 和 PVC。按顺序应用 `rate-limiter-redis.yaml` 和 `rate-limiter-counter-service-deployment.yaml`。
 3. 等待 Counter Service 就绪。从管理网络通过 `/config` 或包内 `options/rate-limiter/import-service-configs.sh` 写入 Service 端口规则。共享规则先于具体 Key 的独立规则写入。确认 `/wasm/rate-limiter-plugin.wasm` 的 SHA-256 与 `manifest.json` 相符，再应用 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。
-4. 关闭了 Agent Wasm 下载转换的网关，可使用包内 `options/rate-limiter/reload_gateway_filter.py` 重推限流 ECDS。运行 `python3 options/rate-limiter/reload_gateway_filter.py --context <目标上下文> --gateway-namespace <网关命名空间> --rate-limiter`。旧源码部署需增加 `--envoyfilter-name rate-limiter`。网关需启用 `.*extension_config_discovery.*` 指标。使用真实路由验证放行及超限 429。单独停用限流可删除限流 EnvoyFilter。回滚限流时同时恢复对应版本的 Counter Service 镜像和 EnvoyFilter，保持 Redis 原卷及配置。Observer 有独立的升级和回滚入口。
+4. 关闭了 Agent Wasm 下载转换的网关，可使用同版本源码中的 `scripts/reload_gateway_filter.py` 重推限流 ECDS（`SOURCE_DIR` 为源码目录，工具不随分发包提供）。运行 `python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context <目标上下文> --gateway-namespace <网关命名空间> --rate-limiter`。旧源码部署需增加 `--envoyfilter-name rate-limiter`。网关需启用 `.*extension_config_discovery.*` 指标。使用真实路由验证放行及超限 429。单独停用限流可删除限流 EnvoyFilter。回滚限流时同时恢复对应版本的 Counter Service 镜像和 EnvoyFilter，保持 Redis 原卷及配置。Observer 有独立的升级和回滚入口。
+
+Token 配额限流还需要完成以下配置：
+
+- 包内 EnvoyFilter 已启用 `token_quota`；使用 `/token-quotas/{namespace}/{name}/{api_key_hash}` 管理配额规则。没有匹配规则的请求直接放行。
+- 给 Observer 设置 `TOKEN_QUOTA_REDIS_ADDR=<Redis Service>.<限流命名空间>.svc.cluster.local:6379`，通过同命名空间 Secret 注入 `REDIS_PASSWORD`。Kafka 模式的 Consumer 也设置相同配置。Redis 名称默认是 `rate-limiter-redis`，旧源码名称模式是 `redis-service`；跨命名空间部署需要在采集命名空间配置密码 Secret。`REDIS_KEY_PREFIX` 必须与 Counter Service 一致，默认 `rl:`。
+- 仅在新账本初始化完成后，将 `rl:tq:v1:{tq}:state` 设为 `ready`。已有账本需保留原有计数，禁止通过清空 Redis 重置。未完成账本初始化或依赖故障时按故障放行。
+- 验证真实用量扣减和超限响应：并发超限默认返回 `Concurrent request limit exceeded`，Token 配额耗尽返回 `Token quota exceeded`，状态码均为 429。
 
 升级时将限流 EnvoyFilter 中的 `domains` 迁移到 `accepted_request_hosts`。省略或空名单会跳过限流，所有合法 DNS 域名参与限流需写入 `["*"]`。采集使用自己的名单。
 

@@ -281,6 +281,16 @@ class DistributionTests(unittest.TestCase):
             limiter = decode_yaml(limiter_path.read_text())
             self.assertEqual(limiter['metadata']['namespace'], 'offline-gateway')
             self.assertEqual(limiter['metadata']['name'], 'rate-limiter-plugin')
+            self.assertFalse(list(args.output.rglob('rate-limiter-plugin-config.yaml')))
+            self.assertFalse(list(args.output.rglob('reload_gateway_filter.py')))
+            self.assertFalse(list(args.output.rglob('gateway_workload.py')))
+            limiter_config = next(patch['patch']['value']['typed_config']['config']['configuration']['value']
+                                  for patch in limiter['spec']['configPatches']
+                                  if patch['applyTo'] == 'EXTENSION_CONFIG')
+            limiter_settings = decode_yaml(limiter_config)
+            self.assertTrue(limiter_settings['token_quota']['enabled'])
+            self.assertTrue(limiter_settings['distributed_limit']['enabled'])
+            self.assertEqual(limiter_settings['token_quota']['cluster'], 'rate-limiter-counter-service')
             self.assertEqual(limiter['spec']['priority'], 10)
             self.assertEqual(limiter['spec']['workloadSelector']['labels'], manifest['gateway_selector'])
             self.assertEqual(set(manifest['wasm_artifacts']),

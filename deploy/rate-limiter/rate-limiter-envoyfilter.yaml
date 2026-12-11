@@ -58,6 +58,10 @@ spec:
                 value: |
                   # 省略或 [] 跳过限流；可填写 api.example.com、"*.example.org"。
                   accepted_request_hosts: ["*"]
+                  token_quota:
+                    enabled: true
+                    cluster: counter-service
+                    timeout_ms: 5000
                   distributed_limit:
                     enabled: true
                     backend: counter_service

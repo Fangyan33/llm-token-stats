@@ -135,8 +135,9 @@ VM / Envoy 自身崩溃、节点故障、生产第三方归属服务、生产容
 | `TestWasmDownloadArtifact` | 请求 Observer 的 Wasm 下载端点，逐字节核对下载产物与本次构建一致。 | [tests/integration/wasm_download_test.go](../tests/integration/wasm_download_test.go#L33) |
 | `TestRemoteWasmFailureAndRecovery` | 独立 Envoy 下载 Wasm 失败时业务返回 200、原始正文不变且无采集事件，重试次数有界；修正配置并重建测试 Pod 后恢复已知用量采集。子用例为 `unavailable`、`not_found`、`timeout`、`checksum_mismatch`。 | [tests/integration/wasm_download_test.go](../tests/integration/wasm_download_test.go#L51) |
 | `TestWasmLogLevelsAndFailOpen` | 在真实 WASI 环境配置日志级别，注入 Observer 连接失败，检查业务仍成功、错误可诊断、非法级别告警回退，以及日志中的凭据和请求正文脱敏。子用例为 `info`、`debug`、`warn`、`error`、`invalid`。 | [tests/integration/logging_test.go](../tests/integration/logging_test.go#L18) |
-| `TestWasmConfigurationDiagnosticsAndFailOpen` | 分别以 `json` 和 `struct` 注入 `multiple_fields`、`field_type` 两类坏配置，检查字段级诊断、正文原样转发及配置和请求敏感内容的保密。 | [tests/integration/logging_test.go](../tests/integration/logging_test.go#L84) |
+| `TestWasmConfigurationDiagnosticsAndFailOpen` | 分别以 `json` 和 `struct` 注入 `multiple_fields`、`field_type`、`api_key_headers` 三类坏配置，检查字段级诊断、正文原样转发及配置和请求敏感内容的保密。 | [tests/integration/logging_test.go](../tests/integration/logging_test.go#L84) |
 | `TestWasmHostAllowlist` | 验证 Host 大小写、尾点、端口和多级子域的匹配，以及根域、相似域、IP、非法 Host 的跳过采集行为。伪造转发头不影响匹配，业务正文保持原样。 | [tests/integration/identity_lookup_test.go](../tests/integration/identity_lookup_test.go#L127) |
+| `TestAPIKeyHeadersThroughGateway` | 真实 Envoy → 合成 gRPC 接收端核对 Start 中的原始密钥及配额摘要；覆盖有序候选、Bearer、重复头、非法值、字段缺失、null 和空数组，逐请求确认业务 200。 | [tests/integration/api_key_headers_test.go](../tests/integration/api_key_headers_test.go) |
 | `TestBearerPrivacyAndInvalidInputs` | 验证合法、重复、逗号拼接、缺失和非 Bearer 凭据的归属与业务转发，核对 Doris 事件、Kafka 消息及组件日志均未泄漏原始凭据。 | [tests/integration/identity_lookup_test.go](../tests/integration/identity_lookup_test.go#L21) |
 | `TestClientRequestIDsRemainSeparateObservations` | 核对客户端请求 ID 的优先级、回退规则与持久化。同一客户端 ID 的重试仍各自生成独立的 `observation_id`。子用例为 `priority`、`retry_fallback`、`empty_fallback`、`invalid_fallback`、`long_fallback`、`duplicate_fallback`、`missing`、`invalid`。 | [tests/integration/request_ids_test.go](../tests/integration/request_ids_test.go#L18) |
 | `TestRequestHeadersThroughGatewayToDoris` | 验证用户 ID 请求头的优先级、变更和关闭，以及额外头、重复头和原始 `Content-Length` 的快照，核对事件 JSON、Doris 列和查询视图。 | [tests/integration/request_headers_test.go](../tests/integration/request_headers_test.go#L24) |
@@ -466,3 +467,21 @@ python3 scripts/collection_memory_soak.py --workers 8 --connections 64 --waves 3
 | `Test_vm_plugin_configuration` | 检查 VM 配置和插件配置都能由示例读取。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L356) |
 | `Test_json_validation` | 检查缺少示例 JSON 正文时返回 403，有效 JSON 正文通过并返回 200。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L366) |
 | `Test_multiple_dispatches` | 检查插件发出的 10 次旁路调用全部完成后恢复原响应。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L400) |
+
+### API key 请求头来源专项
+
+采集侧在 Kubernetes Job 内使用固定 `istio/proxyv2:1.13.5`，观察接收端为合成 gRPC 服务，直接核对实际 Wasm Start 帧；该项不证明持久化成功。原有 Bearer 隐私用例另核对 Kafka、Doris 和组件日志。
+
+```bash
+make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-api-key-headers --test TestAPIKeyHeadersThroughGateway --test TestBearerPrivacyAndInvalidInputs --test TestWasmConfigurationDiagnosticsAndFailOpen'
+kubectl --context kind-kind delete namespaces metering-wasm-api-key-headers
+```
+
+限流侧可仅运行头配置专项，使用真实 Istio 双副本网关、Counter Service 及 Redis：
+
+```bash
+make k8s-test-rate-limiter RATE_LIMITER_E2E_ARGS='--headers-only --namespace llm-token-stats-api-key-e2e --output dist/e2e/api-key-headers'
+kubectl --context kind-kind delete namespaces llm-token-stats-api-key-e2e llm-token-stats-api-key-e2e-peer
+```
+
+专项覆盖 `GW-APIKey有序候选`、`GW-APIKey空配置`、`GW-APIKeyAuthorization`、`GW-APIKey策略与故障放行`：候选顺序、大小写、Bearer 前缀、重复/超长/空白/逗号回退、缺失/null/空数组、策略 429、依赖 503 下真实业务 200，以及非法配置禁用功能。脚本默认清理本次主命名空间和 peer 命名空间，保留输出目录中的报告及网关诊断；显式删除命令用于核实或补充清理。以上均为本地隔离验证，不代表生产 G0–G5 验收。

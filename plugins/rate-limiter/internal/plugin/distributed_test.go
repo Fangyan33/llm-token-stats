@@ -11,7 +11,8 @@ import (
 )
 
 func TestPluginPausesRequestWhileCounterServiceAcquireIsPending(t *testing.T) {
-	host, reset := newHTTPHostWithConfig(t, []byte(`accepted_request_hosts: ["*"]
+	host, reset := newHTTPHostWithConfig(t, []byte(`api_key_header: [Authorization]
+accepted_request_hosts: ["*"]
 distributed_limit:
   enabled: true
   backend: counter_service
@@ -41,7 +42,8 @@ error_response:
 }
 
 func TestPluginResumesRequestWhenCounterServiceAcquireSucceeds(t *testing.T) {
-	host, reset := newHTTPHostWithConfig(t, []byte(`accepted_request_hosts: ["*"]
+	host, reset := newHTTPHostWithConfig(t, []byte(`api_key_header: [Authorization]
+accepted_request_hosts: ["*"]
 distributed_limit:
   enabled: true
   backend: counter_service
@@ -84,7 +86,8 @@ error_response:
 }
 
 func TestPluginDispatchesCounterServiceReleaseOnStreamDone(t *testing.T) {
-	host, reset := newHTTPHostWithConfig(t, []byte(`accepted_request_hosts: ["*"]
+	host, reset := newHTTPHostWithConfig(t, []byte(`api_key_header: [Authorization]
+accepted_request_hosts: ["*"]
 distributed_limit:
   enabled: true
   backend: counter_service
@@ -151,7 +154,8 @@ error_response:
 }
 
 func TestPluginResumesRequestWhenAsyncAcquireReturnsNon200(t *testing.T) {
-	host, reset := newHTTPHostWithConfig(t, []byte(`accepted_request_hosts: ["*"]
+	host, reset := newHTTPHostWithConfig(t, []byte(`api_key_header: [Authorization]
+accepted_request_hosts: ["*"]
 distributed_limit:
   enabled: true
   backend: counter_service
@@ -214,7 +218,8 @@ error_response:
 }
 
 func TestPluginResumesRequestWhenAsyncAcquireResponseIsInvalidJSON(t *testing.T) {
-	host, reset := newHTTPHostWithConfig(t, []byte(`accepted_request_hosts: ["*"]
+	host, reset := newHTTPHostWithConfig(t, []byte(`api_key_header: [Authorization]
+accepted_request_hosts: ["*"]
 distributed_limit:
   enabled: true
   backend: counter_service
@@ -254,7 +259,8 @@ error_response:
 }
 
 func TestPluginDoesNotDispatchReleaseWhenAcquireFailedOpen(t *testing.T) {
-	host, reset := newHTTPHostWithConfig(t, []byte(`accepted_request_hosts: ["*"]
+	host, reset := newHTTPHostWithConfig(t, []byte(`api_key_header: [Authorization]
+accepted_request_hosts: ["*"]
 distributed_limit:
   enabled: true
   backend: counter_service
@@ -293,7 +299,8 @@ error_response:
 }
 
 func TestPluginRejectsRequestWhenCounterServiceAcquireDenies(t *testing.T) {
-	host, reset := newHTTPHostWithConfig(t, []byte(`accepted_request_hosts: ["*"]
+	host, reset := newHTTPHostWithConfig(t, []byte(`api_key_header: [Authorization]
+accepted_request_hosts: ["*"]
 distributed_limit:
   enabled: true
   backend: counter_service

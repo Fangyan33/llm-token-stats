@@ -152,10 +152,11 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (ac
 
 	// The service-port default rule also applies to missing or malformed credentials.
 
-	var apiKey string
-	if authorization, err := proxywasm.GetProperty([]string{"request", "headers", "authorization"}); err == nil {
-		apiKey = string(credentials.Bearer(authorization))
-	}
+	key := credentials.FromHeaders(h.root.cfg.APIKeyHeader, func(name string) ([]byte, error) {
+		return proxywasm.GetProperty([]string{"request", "headers", name})
+	})
+	apiKey := string(key)
+	clear(key)
 
 	h.distributedAPIKey = apiKey
 	if h.root.cfg.TokenQuota.Enabled && apiKey != "" && h.dispatchToken(string(cluster), apiKey) {

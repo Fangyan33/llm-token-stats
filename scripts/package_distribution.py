@@ -299,7 +299,8 @@ def gateway_configuration(args):
     config['accepted_request_hosts'] = [normalize_request_host_pattern(host)
                                         for host in hosts]
     config['observer_cluster'] = 'outbound|9090||llm-token-stats-observer.' + args.namespace + '.svc.cluster.local'
-    config.update(extra_request_headers=['Content-Length'],
+    config.update(api_key_header=['x-sfe-api-key', 'Authorization'],
+                  extra_request_headers=['Content-Length'],
                   logical_request_id_headers=['x-sfe-request-id'],
                   user_id_header=['x-sfe-user-id'])
     validate_config(config)

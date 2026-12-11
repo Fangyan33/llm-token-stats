@@ -345,6 +345,8 @@ def validate_config(config, release=False):
     for field in ('user_id_header', 'extra_request_headers'):
         names = [name.lower() for name in config.get(field, [])]
         require(len(names) == len(set(names)) and all(allowed_header(n) for n in names), 'request_header_config')
+    api_headers = [name.lower() for name in (config.get('api_key_header') or [])]
+    require(len(api_headers) == len(set(api_headers)), 'duplicate_api_key_header')
     patterns = [normalize_request_host_pattern(p) for p in config.get('accepted_request_hosts', [])]
     require(len(patterns) == len(set(patterns)), 'duplicate_request_host_pattern')
     names = []

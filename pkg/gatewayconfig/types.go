@@ -9,6 +9,7 @@ type Route struct {
 	AdapterID string   `json:"adapter_id"`
 }
 type Config struct {
+	APIKeyHeader              []string `json:"api_key_header"`
 	PodMaxObservations        int64    `json:"pod_max_observations"`
 	PodInflightBytes          int64    `json:"pod_inflight_bytes"`
 	PodInflightMessages       int64    `json:"pod_inflight_messages"`

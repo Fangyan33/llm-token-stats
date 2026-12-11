@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"github.com/Fangyan33/llm-token-stats/pkg/requesthost"
+	"github.com/Fangyan33/llm-token-stats/pkg/requestid"
 	"io"
 	"strings"
 
@@ -20,6 +21,7 @@ const (
 )
 
 type Config struct {
+	APIKeyHeader         APIKeyHeaders          `yaml:"api_key_header"`
 	TokenQuota           TokenQuotaConfig       `yaml:"token_quota"`
 	AcceptedRequestHosts HostPatterns           `yaml:"accepted_request_hosts"`
 	DistributedLimit     DistributedLimitConfig `yaml:"distributed_limit"`
@@ -161,6 +163,11 @@ func (c *Config) applyDefaults() {
 }
 
 func (c *Config) Validate() error {
+	headers, err := requestid.NormalizeHeaders(c.APIKeyHeader)
+	if err != nil {
+		return fmt.Errorf("api_key_header: %w", err)
+	}
+	c.APIKeyHeader = headers
 	patterns, err := requesthost.NormalizePatterns(c.AcceptedRequestHosts)
 	if err != nil {
 		return fmt.Errorf("accepted_request_hosts: %w", err)

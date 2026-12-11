@@ -14,10 +14,11 @@ func TestRouteTargetPassedUnmodifiedAcrossAuthorities(t *testing.T) {
 	for _, auth := range []string{"", "malformed", "Bearer known"} {
 		t.Run(auth, func(t *testing.T) {
 			_, host, _ := newRenewalHost(t, nil)
-			if auth != "" {
-				require.NoError(t, host.SetProperty([]string{"request", "headers", "authorization"}, []byte(auth)))
-			}
 			for _, authority := range []string{"first.example.com", "second.example.com"} {
+				// The upstream SDK emulator retains property buffers across requests.
+				if auth != "" {
+					require.NoError(t, host.SetProperty([]string{"request", "headers", "authorization"}, []byte(auth)))
+				}
 				id := host.InitializeHttpContext()
 				require.Equal(t, types.ActionPause, host.CallOnRequestHeaders(id, [][2]string{{":authority", authority}, {"authorization", auth}}, false))
 				calls := host.GetCalloutAttributesFromContext(id)

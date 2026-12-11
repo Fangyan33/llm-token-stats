@@ -8,6 +8,11 @@
 # 省略或 [] 表示跳过限流；可填写 api.example.com 或 "*.example.org"。
 # 通配符匹配各级子域，不包含根域；未命中直接转发，不调用 Counter Service。
 accepted_request_hosts: ["*"]
+# 按顺序选择首个合法 API key；缺失、null 或 [] 均视为客户端未传。
+# Authorization 去掉 Bearer 前缀，其他头直接取值；与采集插件保持一致。
+api_key_header:
+  - x-sfe-api-key
+  - Authorization
 distributed_limit:
   enabled: true
   backend: counter_service

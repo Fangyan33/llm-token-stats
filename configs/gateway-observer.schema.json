@@ -223,6 +223,21 @@
     "request_body_capture_enabled": {
       "type": "boolean",
       "default": false
+    },
+    "api_key_header": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+      },
+      "description": "Ordered API key header candidates; absent, null or [] disables extraction. Authorization requires Bearer; other headers use raw tokens."
     }
   }
 }

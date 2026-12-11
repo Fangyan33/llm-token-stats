@@ -63,7 +63,7 @@ WriteRule(id, condition, target):
 
 两个插件从同一可信流上下文读取开始时间（统一 Unix 毫秒）。在目标 Envoy 上验证属性的类型、单位和读取时点。任一身份读取超过既有传输边界时记录故障；只有正常读取后的缺头或空值才作为缺少 user-id。两插件在请求头回调读取 Envoy 的 `cluster_name`，冻结原值。限流插件用它调用 token check，同一次流的并发 acquire 复用该值。采集插件把它写入 Start。两个 Wasm 各自读取，因此任一个插件故障时另一个仍能工作。沿用鉴权、采集、限流、router 的顺序，在真实 Istio 的加权路由中验证两次读取命中同一分支。既有请求头 Host 门控继续决定是否处理该流。
 
-两个 Wasm 都从 Envoy 合并后的 `request.headers.authorization` 读取值，并复用[现有 Bearer 解析器](../../../pkg/credentials/bearer.go)。保留解析出的密钥原始字节。头缺失、重复、非法或超长时跳过 token 检查和结算。把[并发限流的 SHA-256 实现](../../../internal/counterservice/models/config_write.go)提取到 `pkg/credentials`，由两个 Wasm 和原 `HashAPIKey` 包装调用。token check 请求只包含摘要，既有并发 acquire 继续使用原序列化格式。
+两个 Wasm 均按 `api_key_header` 有序候选读取 Envoy 合并后的请求头属性，并复用[共享提取函数](../../../pkg/credentials/headers.go)。Authorization 调用 Bearer 解析器去前缀，其他头直接校验原值；缺失或空配置不提取。候选缺失、重复或非法时尝试下一候选。保留解析出的密钥原始字节。所有候选均缺失、重复、非法或超长时跳过 token 检查和结算。把[并发限流的 SHA-256 实现](../../../internal/counterservice/models/config_write.go)提取到 `pkg/credentials`，由两个 Wasm 和原 `HashAPIKey` 包装调用。token check 请求只包含摘要，既有并发 acquire 继续使用原序列化格式。
 
 把[现有 Istio cluster 解析和 Service 名称校验](../../../internal/counterservice/models/service.go)中两端共用的部分提取到根模块 `pkg/`，由 Counter Service 和 Observer 共用。并发入口继续校验并使用端口；token 路径只取 `namespace/name`。部署为二者配置同一个 Kubernetes 集群域，Counter Service 沿用 `KUBERNETES_CLUSTER_DOMAIN`，Observer 增加对应配置，默认同为 `cluster.local`。`service_lookup` 的超时或统计映射结果不参与 token 检查或结算。
 

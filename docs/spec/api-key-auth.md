@@ -10,11 +10,11 @@
 
 客户下属应用模型已删除；不建立应用表、API Key 应用外键、应用状态校验、应用 scope 或管理接口。
 
-## 2. Bearer 输入与过滤器顺序
+## 2. API key 输入与过滤器顺序
 
-1. 原请求使用 `Authorization: Bearer <token>`，不接受 x-api-key 或客户端自报的 ID 作为采集身份。
-2. ext_authz → 采集 Wasm → 可选限流 Wasm → router 的顺序以真实 config_dump 核验。Auth 必须在 Wasm 读取之前保留实际用于请求的原 Authorization，不提前删除或替换。
-3. Wasm 仅对启用且命中 Host、POST 和精确路径的请求提取 token，不改业务 Authorization。它通过 request/headers/authorization 指定属性读取合并后的值，拒绝重复、拼接、非 Bearer、空值和超长 token；不枚举全部请求头。
+1. 两个 Wasm 通过 `api_key_header` 有序数组选择 API key 来源。示例显式使用 `["Authorization"]`，也可配置 `x-api-key` 等头；不接受客户端自报 ID 作为采集身份。缺省及空配置不提取，完整规则见[采集配置](gateway-collection.md#91-插件配置)。
+2. ext_authz → 采集 Wasm → 可选限流 Wasm → router 的顺序以真实 config_dump 核验。Auth 必须在 Wasm 读取之前保留配置的实际 API key 请求头，不提前删除或替换。
+3. Wasm 仅对启用且命中 Host、POST 和精确路径的请求提取 token，不改业务请求头。它通过 request/headers/<配置头名> 属性读取合并值，按序跳过重复、拼接、空值和非法 token；Authorization 只接受 Bearer 并剥离前缀，其他头直接取值；不枚举全部请求头。
 4. 观察消息只临时传输 token，Observer 处理后尽快清理，不写日志、Kafka、Doris、错误或追踪。现有 Auth 的 customer_id/api_key_id 元数据不作采集补值。
 5. 若上游需要独立模型凭据，其替换策略与执行顺序须独立设计和验收，不能假定已经支持；采集本身不改业务认证头。
 

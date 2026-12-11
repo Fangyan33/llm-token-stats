@@ -22,7 +22,8 @@ import (
 )
 
 const renewalTestConfig = "accepted_request_hosts: ['*']\n" + renewalLimitConfig
-const renewalLimitConfig = `distributed_limit:
+const renewalLimitConfig = `api_key_header: [Authorization]
+distributed_limit:
   enabled: true
   backend: counter_service
   counter_service:
@@ -309,6 +310,9 @@ func testLongRequestThroughCounterService(t *testing.T, defaultOnly bool) {
 		calls := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
 		require.Len(t, calls, i+1)
 		respond(calls[i])
+		if !defaultOnly {
+			require.NoError(t, host.SetProperty([]string{"request", "headers", "authorization"}, []byte("Bearer key001")))
+		}
 		second := beginRenewalRequest(t, host)
 		respond(host.GetCalloutAttributesFromContext(second)[0])
 		response := host.GetSentLocalResponse(second)
@@ -318,6 +322,9 @@ func testLongRequestThroughCounterService(t *testing.T, defaultOnly bool) {
 	}
 	host.CompleteHttpContext(first)
 	respond(host.GetCalloutAttributesFromContext(first)[1])
+	if !defaultOnly {
+		require.NoError(t, host.SetProperty([]string{"request", "headers", "authorization"}, []byte("Bearer key001")))
+	}
 	third := beginRenewalRequest(t, host)
 	respond(host.GetCalloutAttributesFromContext(third)[0])
 	require.Nil(t, host.GetSentLocalResponse(third))

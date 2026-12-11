@@ -87,7 +87,7 @@ func TestWasmConfigurationDiagnosticsAndFailOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, format := range []string{"json", "struct"} {
-		for _, failure := range []string{"multiple_fields", "field_type"} {
+		for _, failure := range []string{"multiple_fields", "field_type", "api_key_headers"} {
 			t.Run(format+"/"+failure, func(t *testing.T) {
 				var cfg map[string]any
 				if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -107,6 +107,9 @@ func TestWasmConfigurationDiagnosticsAndFailOpen(t *testing.T) {
 					settings["chunk_bytes"], settings["tick_ms"] = 16385, 11
 					settings["routes"].([]any)[0].(map[string]any)["paths"] = []any{"/private?" + secret}
 					wanted = []string{"config_field=\"chunk_bytes\"", "config_field=\"tick_ms\"", "config_field=\"routes[0].paths[0]\"", "actual=\"16385\""}
+				} else if failure == "api_key_headers" {
+					settings["api_key_header"] = []string{"Authorization", "authorization"}
+					wanted = []string{`config_field="api_key_header[1]"`, `reason="duplicate_header"`}
 				} else {
 					settings["schema_version"] = secret
 				}

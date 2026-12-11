@@ -85,6 +85,7 @@ class Suite:
         self.key2 = jwt("premium_001")
         self.host = "api.e2e.test"
         self.domains = ["*"]
+        self.api_key_headers = ["Authorization"]
         self.service = self.ns + "/llm-token-stats-rate-limiter-e2e-fixture"
         self.peer_ns = self.ns + "-peer"
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -204,6 +205,8 @@ class Suite:
         plugin_name = "llm-token-stats-rate-limiter-e2e-plugin"
         digest = hashlib.sha256((Path(self.args.artifacts) / wasm).read_bytes()).hexdigest()
         config = ""
+        if self.api_key_headers != "__missing__":
+            config += "api_key_header: " + json.dumps(self.api_key_headers) + "\n"
         if self.domains is not None:
             config += "accepted_request_hosts: " + json.dumps(self.domains) + "\n"
         config += ("distributed_limit:\n  enabled: true\n  backend: counter_service\n"
@@ -676,6 +679,109 @@ class Suite:
                 check(result["status"] == 200 and result["body"].get("reason") == "lease_not_found", result)
             return "短 TTL 续约保留已延长的租约，10 轮续约与释放并发均清除租约"
         self.run_case("CS-重复续约与释放竞态", renew_release)
+
+    def api_key_header_cases(self):
+        def send(headers, pod=0):
+            conn = http.client.HTTPConnection("127.0.0.1", self.gw[pod][0], timeout=10)
+            body = json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode()
+            try:
+                conn.putrequest("POST", "/v1/chat/completions", skip_host=True)
+                conn.putheader("Host", self.host)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(len(body)))
+                for name, value in headers:
+                    conn.putheader(name, value)
+                conn.endheaders(body)
+                response = conn.getresponse()
+                content = response.read().decode()
+                return {"status": response.status, "raw": content}
+            finally:
+                conn.close()
+
+        def apply(headers):
+            self.api_key_headers = headers
+            self.apply_domains(["*"])
+
+        def selected(headers, expected, pod=0):
+            self.control(clear=True)
+            response = send(headers, pod)
+            events = self.events("acquire")
+            return (response["status"] == 200 and len(events) == 1
+                    and events[0]["request"].get("api_key") == expected)
+
+        auth = [("Authorization", "bEaReR   " + self.key2)]
+        ordered = ["X-API-Key", "Authorization"]
+        try:
+            def ordered_case():
+                apply(ordered)
+                for pod in range(2):
+                    eventually(lambda: selected([("x-api-key", self.key)] + auth, self.key, pod), 30)
+                    for headers, expected in (
+                        (auth, self.key2),
+                        ([("x-api-key", "Bearer " + self.key)] + auth, self.key2),
+                        ([("x-api-key", "one,two")] + auth, self.key2),
+                        ([("x-api-key", "a" * 4097)] + auth, self.key2),
+                        ([("x-api-key", self.key), ("x-api-key", self.key2)] + auth, self.key2),
+                        ([("x-api-key", "one,two"), ("Authorization", "Basic invalid")], ""),
+                    ):
+                        check(selected(headers, expected, pod), "候选回退或重复头处理不符")
+                return "双副本实测自定义头优先、Bearer去前缀、缺失/重复/空白/逗号/超长回退和全部无效"
+            self.run_case("GW-APIKey有序候选", ordered_case)
+
+            def disabled_case():
+                for setting in ("__missing__", None, []):
+                    apply(setting)
+                    for pod in range(2):
+                        eventually(lambda: selected([("x-api-key", self.key)] + auth, "", pod), 30)
+                return "字段缺失、null和空数组均向acquire传空Key，原业务200"
+            self.run_case("GW-APIKey空配置", disabled_case)
+
+            def authorization_case():
+                apply(["Authorization"])
+                for pod in range(2):
+                    eventually(lambda: selected([("x-api-key", self.key)] + auth, self.key2, pod), 30)
+                    check(selected(auth + [("Authorization", "Bearer " + self.key)], "", pod), "重复Authorization被错误接收")
+                return "仅指定Authorization时忽略自定义头，Bearer大小写及多空格有效，重复头无效"
+            self.run_case("GW-APIKeyAuthorization", authorization_case)
+
+            def policy_and_failure():
+                apply(ordered)
+                self.config(self.service, self.key, 1)
+                self.config(self.service, self.key2, 1)
+                self.config(self.service, enabled=False)
+                for pod in range(2):
+                    eventually(lambda: selected([("x-api-key", self.key)] + auth, self.key, pod), 30)
+                    self.idle(key=self.key)
+                lease = self.acquire(self.service, self.key, ttl=120000)["body"]["lease_id"]
+                headers = [("x-api-key", self.key)] + auth
+                try:
+                    for pod in range(2):
+                        check(send(headers, pod)["status"] == 429, "自定义头Key应命中已满策略")
+                        check(send(auth, pod)["status"] == 200, "其他Key应独立放行")
+                    self.control(acquire="503", clear=True)
+                    try:
+                        for pod in range(2):
+                            check(send(headers, pod)["status"] == 200, "自定义头acquire故障未放行")
+                        check(len(self.events("acquire", api_key=self.key)) == 2, "故障探针没有到达依赖")
+                    finally:
+                        self.control(acquire="normal")
+                    apply(["Authorization", "authorization"])
+                    def disabled():
+                        self.control(clear=True)
+                        return all(send(headers, pod)["status"] == 200 for pod in range(2)) and not self.events("acquire")
+                    eventually(disabled, 30)
+                finally:
+                    self.release(lease)
+                return "真实自定义Key策略429、其他Key200、依赖503故障放行、非法配置禁用且不发送acquire"
+            self.run_case("GW-APIKey策略与故障放行", policy_and_failure)
+        finally:
+            apply(["Authorization"])
+            self.config(self.service, self.key, 1)
+            self.config(self.service, self.key2, 1)
+            self.config(self.service, enabled=False)
+            for pod in range(2):
+                eventually(lambda: selected(auth, self.key2, pod), 30)
+            self.save("api-key-header-events.json", request(self.fixture, "/control")["body"])
 
     def gateway_cases(self):
         self.config(self.service, self.key)
@@ -1498,6 +1604,7 @@ def main():
     parser.add_argument("--output", default="dist/e2e/" + time.strftime("%Y%m%d-%H%M%S"))
     parser.add_argument("--keep", action="store_true", help="保留隔离测试资源供调试")
     parser.add_argument("--fault-wasm", help="可选：故意初始化失败或 trap 的测试 WASM，仅用于隔离测试")
+    parser.add_argument("--headers-only", action="store_true", help="仅验证API key头配置、策略拒绝及故障放行")
     parser.add_argument("--loading-only", action="store_true", help="仅运行插件加载故障与冷启动测试")
     args = parser.parse_args()
     if args.context != "kind-kind":
@@ -1507,12 +1614,16 @@ def main():
     suite = Suite(args)
     try:
         suite.setup()
-        if not args.loading_only:
+        if args.headers_only:
+            suite.api_key_header_cases()
+        elif not args.loading_only:
             suite.counter_cases()
             suite.gateway_cases()
+            suite.api_key_header_cases()
             suite.domain_filter_cases()
             suite.failure_cases()
-        suite.loading_failure_cases()
+        if not args.headers_only:
+            suite.loading_failure_cases()
         suite.evidence()
     except Exception as exc:
         suite.run_case("ENV-执行异常", lambda: (_ for _ in ()).throw(exc))

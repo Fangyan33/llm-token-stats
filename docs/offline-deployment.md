@@ -84,3 +84,15 @@ kubectl --context "$CONTEXT" -n "$METERING_NAMESPACE" rollout status statefulset
 ```
 
 切换配置会保留 Doris 连接，原卷上的 Doris 积压可以继续补发。切回直写时，先在当前 Observer 配置中将 `observer.output_mode` 改为 `doris` 并重启，同时保留 Kafka 连接。待各 Observer 的 Kafka 积压归零且 Consumer 消费完毕后，再恢复默认 ConfigMap 并下线 Kafka 相关组件。
+
+### API key 请求头默认值
+
+`make package` 为采集和限流两个插件生成相同的候选顺序：
+
+```yaml
+api_key_header:
+  - x-sfe-api-key
+  - Authorization
+```
+
+优先直接读取 `x-sfe-api-key`；缺失或非法时尝试 `Authorization`，去掉 Bearer 前缀后取值。采集配置位于 `gateway-observer.json` 和 `envoyfilter.yaml`，限流配置位于 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。调整时须保持两个插件的候选顺序一致。

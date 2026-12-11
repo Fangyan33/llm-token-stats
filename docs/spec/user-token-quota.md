@@ -16,11 +16,11 @@
 
 ## 准入规则
 
-限流 Wasm 和采集 Wasm 使用现有并发限流的 Bearer 解析规则从 Envoy 的 `Authorization` 取出密钥原始字节。两者调用同一个 SHA-256 函数得到 `api_key_hash`，即 64 个小写十六进制字符。摘要只覆盖解析出的密钥字节，保留其大小写，计算时不加盐、不附加换行。调用方的摘要请求头和鉴权返回的 Key ID 均不参与 token 规则选择。用户维度使用调用方提供的 `user-id` 请求头，依赖调用方保证该身份真实。网关在请求头阶段固定路由选中的上游 cluster 和请求开始时间，分别用于确定 Service 和配额窗口。
+限流 Wasm 和采集 Wasm 按各自 `api_key_header` 有序候选配置从 Envoy 请求头取出密钥原始字节；两者应保持候选顺序一致。Authorization 使用现有 Bearer 解析，其他头直接取值。未配置或空配置不提取，详见[采集配置](gateway-collection.md#91-插件配置)。两者调用同一个 SHA-256 函数得到 `api_key_hash`，即 64 个小写十六进制字符。摘要只覆盖解析出的密钥字节，保留其大小写，计算时不加盐、不附加换行。调用方的摘要请求头和鉴权返回的 Key ID 均不参与 token 规则选择。用户维度使用调用方提供的 `user-id` 请求头，依赖调用方保证该身份真实。网关在请求头阶段固定路由选中的上游 cluster 和请求开始时间，分别用于确定 Service 和配额窗口。
 
 | 条件 | token 准入结果 |
 | --- | --- |
-| 缺少有效 Bearer 密钥、上游不可识别，或没有匹配到摘要、Service、当前时段的规则 | 放行，包括缺少 `user-id` 的请求 |
+| 缺少有效 API key、上游不可识别，或没有匹配到摘要、Service、当前时段的规则 | 放行，包括缺少 `user-id` 的请求 |
 | 明确命中规则，`user-id` 缺失或为空 | 返回 400，即使额度为 0 |
 | 命中规则且有用户，额度为 0 或 Redis 已用量达到上限 | 返回 429；可在响应中给出距窗口结束的 `Retry-After` 秒数 |
 | 命中规则且有用户，已用量小于上限 | 放行，不预扣 |
@@ -45,7 +45,7 @@ SSE 采用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件�
 
 | 组件 | 输入及职责 |
 | --- | --- |
-| 前置鉴权、限流 Wasm | 前置鉴权负责访问授权。限流 Wasm 从 Bearer 密钥原文计算摘要，读取 `user-id` 与 Envoy 的 `cluster_name`，向 token 检查发送摘要及请求上下文。 |
+| 前置鉴权、限流 Wasm | 前置鉴权负责访问授权。限流 Wasm 从所选 API key 原文计算摘要，读取 `user-id` 与 Envoy 的 `cluster_name`，向 token 检查发送摘要及请求上下文。 |
 | Counter Service | 管理规则。解析 Envoy cluster 得到 `namespace/name`，选择规则并检查 Redis。并发检查使用同一解析规则，并将端口计入并发池。 |
 | 采集 Wasm、Observer | 采集 Wasm 在请求头阶段把计算出的摘要和同一个 Envoy cluster 随观察开始帧发送。Observer 解出 Service，按请求开始时间确定窗口。统计字段 `api_key_id` 继续使用 `customer_lookup` 返回的稳定 ID，`service_lookup` 继续为统计事件提供归属。 |
 | Redis | 提供有效规则版本、用户窗口已用量和全局观察去重。Observer 拿到已定稿的用量及账户后单笔异步直写。 |
@@ -126,7 +126,7 @@ If-None-Match: *
 
 ## 内部准入 API
 
-限流插件调用 `POST /token-quotas/check`。内部请求示例为 `{"api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a","user_id":"alice","upstream_cluster":"outbound|8000||service-1.default.svc.cluster.local","request_started_at_ms":1796875200000}`。缺少用户头时省略 `user_id`。Bearer 缺失或格式无效时跳过 token 检查。内部请求中的 `api_key_hash` 必填且必须匹配 `^[0-9a-f]{64}$`。user_id 按头值区分大小写，不查用户目录。传输或字段读取错误不得伪装成缺头。`upstream_cluster` 取自 Envoy，长度上限为 1024 字节。Counter Service 用部署配置的 Kubernetes 集群域解析，无法识别的合法字符串返回 `allow`。超过长度或类型错误属于无效内部请求。插件只接受受信 Counter Service 的合法 200 JSON 决策。
+限流插件调用 `POST /token-quotas/check`。内部请求示例为 `{"api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a","user_id":"alice","upstream_cluster":"outbound|8000||service-1.default.svc.cluster.local","request_started_at_ms":1796875200000}`。缺少用户头时省略 `user_id`。没有合法 API key 候选时跳过 token 检查。内部请求中的 `api_key_hash` 必填且必须匹配 `^[0-9a-f]{64}$`。user_id 按头值区分大小写，不查用户目录。传输或字段读取错误不得伪装成缺头。`upstream_cluster` 取自 Envoy，长度上限为 1024 字节。Counter Service 用部署配置的 Kubernetes 集群域解析，无法识别的合法字符串返回 `allow`。超过长度或类型错误属于无效内部请求。插件只接受受信 Counter Service 的合法 200 JSON 决策。
 
 | 200 响应示例 | 网关行为 |
 | --- | --- |

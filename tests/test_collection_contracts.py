@@ -30,6 +30,19 @@ class CollectionContractsTest(unittest.TestCase):
     def test_fixtures_and_repository_parity(self):
         contracts.validate_repository()
 
+    def test_api_key_header_configuration(self):
+        config = copy.deepcopy(self.config)
+        config.pop('api_key_header')
+        contracts.validate_config(config)
+        for value in (None, [], ['X-API-Key', 'Authorization']):
+            config['api_key_header'] = value
+            contracts.validate_config(config)
+        for value in ('', 'Authorization', [''], [None], [123],
+                      ['bad header'], ['Authorization', 'authorization'],
+                      list('abcdefghi'), ['x' * 129]):
+            with self.subTest(value=value):
+                self.assert_config_invalid(lambda c: c.update(api_key_header=value))
+
     def test_observation_duration_bounds(self):
         self.assertEqual(self.config['observation_max_ms'], 1800000)
 

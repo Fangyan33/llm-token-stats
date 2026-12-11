@@ -15,14 +15,14 @@
 - Wasm 对非法或超长输入直接透传，不发送空 Host 的 Start，也不截断后尝试匹配。Kafka 只保存合法规范域名或 null，不保存原始非法 authority、完整 URL 或 query。
 - 请求 Host 本身不解释通配符；仅 Wasm 顶层 accepted_request_hosts 使用精确域名、后缀 *.example.com 或全量 * 规则。实施前核对端口处理和 Host 重写，证明捕获的是入口路由所用 Host；若相同 Host/集群/环境仍区分多个服务，先补充映射键。
 
-## 4.3 Authorization: Bearer 与临时密钥
+## 4.3 API key 请求头与临时密钥
 
-api_key 来源已确认，固定为 `Authorization: Bearer <token>` 的 token；不增加其他请求头来源或来源切换配置。
+api_key 来源已确认，由两个 Wasm 各自的 `api_key_header` 有序数组指定来源，详细规则见[采集配置](gateway-collection.md#91-插件配置)。
 
-- 只读取单个 Authorization 值，Bearer 方案名按大小写不敏感识别，剥离方案名及分隔空格，保留 token 本身的大小写和字节内容；不把完整 Authorization 值交给客户查询接口。
-- 缺失、空 token、其他认证方案、重复 Authorization、逗号拼接或多凭证、token 内含空白或超长均为 invalid_api_key，不尝试回退到 x-api-key、URL/query/正文、客户端自报 ID 或 ext_authz 身份元数据。
+- 按配置顺序读取候选请求头的合并值；Authorization 使用 Bearer 解析并剥离前缀，其他头使用原值，保留 token 大小写和字节内容。
+- 候选缺失、重复、为空、含逗号或空白、非可见 ASCII、超长，或 Authorization 使用非 Bearer 方案时，尝试下一配置候选；无合法候选时为 invalid_api_key。未配置的头、URL/query/正文、客户端自报 ID 和 ext_authz 身份元数据均不作为回退来源。
 - api_key 最大长度初始为 4096 字节，协同校验请求头、wire、Start 帧和总内存上限。解析不修改业务原 Authorization；鉴权服务继续决定业务访问，统计归属解析不代替鉴权。
-- 检查现有 ext_authz 与 Wasm 的顺序以及头改写行为，保证 Wasm 能读取实际用于此次请求的 Bearer token；若上游鉴权会删除它，需要调整集成以保留该受保护输入，不能悄悄改用其他来源。
+- 检查现有 ext_authz 与 Wasm 的顺序以及头改写行为，保证 Wasm 能读取配置的实际 API key 请求头；若上游鉴权会删除它，需要调整集成以保留该受保护输入，不能悄悄改用其他来源。
 - Wasm → Observer 的原始 token 只通过验证过的网格 mTLS/TLS 临时传输，不写入 Kafka、Doris、日志、指标、追踪、错误或磁盘，不打印 Start/wire 消息全文。成功、失败及取消均及时释放引用，可控缓冲尽力清零，不承诺运行时全部副本可擦除。
 - 空 URI 时使用占位实现，不发起远端调用。客户查询未实现或失败时，api_key_id/customer_id 为 null，identity_status=invalid，保留原始 usage 和已知服务/供应商。身份未知单独记录，事件用量质量仍按采集结果判定。
 
@@ -141,7 +141,7 @@ HTTP 200 响应：
 
 | 请求字段 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
-| api_key | string | 是 | Authorization: Bearer 中的原始 token，不含方案名前缀；1–4096 字节，仅接受可见 ASCII（0x21–0x7E）且排除逗号，保留大小写及原文内容 |
+| api_key | string | 是 | api_key_header 选出的原始 token；Authorization 不含 Bearer 前缀；1–4096 字节，仅接受可见 ASCII（0x21–0x7E）且排除逗号，保留大小写及原文内容 |
 
 请求示例（使用合成 token，同时携带独立的 `x-remote-data` 请求头）：
 

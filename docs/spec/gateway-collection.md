@@ -28,7 +28,7 @@ flowchart LR
 
 ext_authz → 采集 Wasm → 可选限流 Wasm → router。先匹配 enabled、POST、精确路径和 accepted_request_hosts，再分配观察和读取必要头。route_name 为 * 时忽略路由名；实际路由名仅诊断，不参与身份键。去掉查询串后按原始可见路径精确匹配，不额外解码或规范化。未命中时不读取凭据、不分配观察、不产生占位事件。
 
-Host 从入口 authority 规范化，只接受合法 ASCII DNS 域名，不使用转发头。临时 token 只从单值 Authorization: Bearer 提取，最多 4096 字节。Observer 根据 cluster_name、deployment_environment、Host 查询服务和供应商，根据 token 查询客户及 API Key ID。归属查询独立、有界，结果冻结为两类事件的相同 ID、名称及版本快照，不回写历史事件。归属未知保留 identity_invalid 诊断，不单独否决有效 usage。
+Host 从入口 authority 规范化，只接受合法 ASCII DNS 域名，不使用转发头。临时 token 按 `api_key_header` 有序候选提取，`Authorization` 去掉 Bearer 前缀，其他头使用原值，最多 4096 字节。Observer 根据 cluster_name、deployment_environment、Host 查询服务和供应商，根据 token 查询客户及 API Key ID。归属查询独立、有界，结果冻结为两类事件的相同 ID、名称及版本快照，不回写历史事件。归属未知保留 identity_invalid 诊断，不单独否决有效 usage。
 
 ### 2.2 请求标识及时间
 
@@ -262,9 +262,16 @@ Kafka 模式按分区连续提交 offset。原始或拒收记录、冲突标记�
   "transport_batch_max_bytes": 32768,
   "transport_batch_max_frames": 128,
   "metrics_enabled": false,
-  "request_body_capture_enabled": false
+  "request_body_capture_enabled": false,
+  "api_key_header": [
+    "Authorization"
+  ]
 }
 ```
+
+`api_key_header` 为有序请求头名称数组，最多 8 个，头名按 HTTP token 校验（1–128 字节），不区分大小写且不得重复。缺失、`null` 或 `[]` 均不提取 API key，视为客户端未传；字符串和空头名非法。发行包显式配置 `["x-sfe-api-key", "Authorization"]`，通用采集示例使用 `["Authorization"]`；升级自定义配置时，需显式添加该字段才能保留原有提取行为。
+
+例如配置 `["x-api-key", "Authorization"]` 时，依次选择首个合法候选。缺失、重复或非法值跳过并尝试下一个；`Authorization` 只接受 Bearer（方案名不区分大小写，允许多个分隔空格），剥离前缀后取 token。其他头直接取原值，不 trim、不去 Bearer。所有 token 要求 1–4096 字节、可见 ASCII 且不含逗号或空白；不截断。无合法值时沿用未传 API key 的处理，不新增业务拒绝。两个插件应配置相同候选和顺序，以保证采集、并发及 Token 配额使用同一密钥。配置非法时沿用插件配置故障放行。
 
 当前旧 request/rewrite、callback_max、per-stream/root 预算字段已删除，严格拒绝旧配置。部署 YAML 使用 block YAML，不嵌套整段 JSON 字符串。
 

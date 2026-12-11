@@ -35,6 +35,11 @@ func Decode(b []byte) (Config, error) {
 			r.Check(strings.TrimSpace(string(b[span.Start:span.End])) != "null", named.code, named.name, "null_not_allowed", "non-null configuration value")
 		}
 	}
+	if value, e := requestid.NormalizeHeaders(c.APIKeyHeader); e != nil {
+		r.Merge(configdiag.Prefix(e, "api_key_header"))
+	} else {
+		c.APIKeyHeader = value
+	}
 	if value, e := requestmeta.Normalize(c.UserIDHeader, 8); e != nil {
 		r.Merge(configdiag.Prefix(e, "user_id_header"))
 	} else {

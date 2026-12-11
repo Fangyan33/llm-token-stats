@@ -45,7 +45,7 @@ VirtualService 的 `destination.host` 可以使用短名或FQDN。位于 `ai` �
 
 Counter Service 的 `KUBERNETES_CLUSTER_DOMAIN` 默认 `cluster.local`，可配置其他集群域。仅识别 `outbound|port|subset|service.namespace.svc.<集群域>`；非Kubernetes目标或不能识别的目标正常放行，不访问Redis、不分配租约。
 
-并发按在途 HTTP 请求计数。同一服务端口下，具体 API Key 优先使用自己的独立槽，用满后再申请空 Key 规则定义的共享槽。未携带 Key、Bearer 格式错误、独立规则未配置、已禁用或处于窗口外的请求，直接申请共享槽。
+并发按在途 HTTP 请求计数。同一服务端口下，具体 API Key 优先使用自己的独立槽，用满后再申请空 Key 规则定义的共享槽。未携带 Key、所有 API key 候选无效、独立规则未配置、已禁用或处于窗口外的请求，直接申请共享槽。
 
 至少有一条规则生效且没有可用槽位时，Counter Service 返回策略拒绝。独立规则和共享规则均未生效时，请求直接放行。规则按请求到达 Counter Service 时的东八区时间生效。配置变更和时段切换影响后续申请，已有请求继续在原池续约和释放。
 
@@ -145,7 +145,7 @@ acquire的Redis连接等待、执行和重试共用500ms预算。Wasm对非200�
 | 列表 | `GET /configs` 返回 `configs` 和 `cursor`，游标为字符串 `"0"` 时结束 | `GET /token-quotas` 返回 `items` 和 `next_cursor`，游标为 `null` 时结束 |
 | 执行限制 | `/acquire` 申请在途槽位，`/renew`、`/release` 操作已发租约 | `POST /token-quotas/check` 以 Envoy 选出的上游 Service 检查用户窗口余额；Observer 按同一 Service 扣减响应实际用量 |
 
-创建或查询使用 `/token-quotas/default/service-1/<api_key_hash>`，可直接复制并发查询为该 Key 返回的 `api_key_hash`。两个 Wasm 对 Bearer 密钥计算相同的 SHA-256 摘要，分别用于 token 检查和结算。轮换产生新摘要，新密钥使用独立规则和余额。同一 Service 的各端口和 subset 共用 token 额度。若请求重试改投其他 Service，仍按首次准入选择的 Service 入账。
+创建或查询使用 `/token-quotas/default/service-1/<api_key_hash>`，可直接复制并发查询为该 Key 返回的 `api_key_hash`。两个 Wasm 对所选 API key 计算相同的 SHA-256 摘要，分别用于 token 检查和结算。轮换产生新摘要，新密钥使用独立规则和余额。同一 Service 的各端口和 subset 共用 token 额度。若请求重试改投其他 Service，仍按首次准入选择的 Service 入账。
 
 例如，同一把 Key 被甲、乙使用时，两人各有自己的 token 额度；同时进行的请求仍竞争该 Key 在目标 Service 端口的并发槽，独立槽用满后可尝试共享槽。两项都启用时先查 token，明确缺头或耗尽时直接返回 400 或 429，此次请求不占并发槽。token 检查放行或发生故障后，继续执行原有并发检查；槽位用满仍按 `error_response` 拒绝，默认 429 正文为 `Concurrent request limit exceeded`。token 额度耗尽时的 429 正文为 `Token quota exceeded`，缺少用户头的 400 正文为 `Missing user-id header`。
 
@@ -165,3 +165,17 @@ token_quota:
   cluster: counter-service
   timeout_ms: 1000
 ```
+
+### API key 请求头来源
+
+限流与采集插件均支持 `api_key_header`。发行包显式设置：
+
+```yaml
+api_key_header:
+  - x-sfe-api-key
+  - Authorization
+```
+
+可改为按顺序尝试 `x-api-key`、`Authorization` 等候选；两个插件需分别配置，并保持顺序一致。最多 8 个头名，不区分大小写且不得重复。候选缺失、重复或值非法时尝试下一个。Authorization 仅接受 Bearer 并剥离前缀；其他头直接使用原值，不去空白或前缀。API key 为 1–4096 字节可见 ASCII，不含空白或逗号。
+
+省略字段、`null` 或 `[]` 均视为客户端未传 API key：跳过 Token 配额检查，并发限流继续按现有空 Key 规则处理。字符串、空头名等非法配置沿用配置故障放行。升级自定义配置须显式补充该字段。完整契约见[采集配置](spec/gateway-collection.md#91-插件配置)。

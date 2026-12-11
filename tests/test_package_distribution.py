@@ -310,6 +310,7 @@ class DistributionTests(unittest.TestCase):
                                   for patch in limiter['spec']['configPatches']
                                   if patch['applyTo'] == 'EXTENSION_CONFIG')
             limiter_settings = decode_yaml(limiter_config)
+            self.assertEqual(limiter_settings['api_key_header'], ['x-sfe-api-key', 'Authorization'])
             self.assertTrue(limiter_settings['token_quota']['enabled'])
             self.assertTrue(limiter_settings['distributed_limit']['enabled'])
             self.assertEqual(limiter_settings['token_quota']['cluster'], 'rate-limiter-counter-service')
@@ -327,6 +328,7 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(config['extra_request_headers'], ['Content-Length'])
             self.assertEqual(config['logical_request_id_headers'], ['x-sfe-request-id'])
             self.assertEqual(config['user_id_header'], ['x-sfe-user-id'])
+            self.assertEqual(config['api_key_header'], ['x-sfe-api-key', 'Authorization'])
             dns = 'llm-token-stats-observer.offline-metering.svc.cluster.local'
             self.assertEqual(config['observer_cluster'], f'outbound|9090||{dns}')
             resource = decode_yaml(filter_path.read_text())

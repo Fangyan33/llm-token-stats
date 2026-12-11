@@ -933,10 +933,9 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 	if len(authority) <= 512 && utf8.ValidString(authority) {
 		b = w.String(b, 16, authority)
 	}
-	// Unlike get_header_map_value, this property joins duplicate header values.
-	// A comma is rejected by Bearer; never fall back to the first header value.
-	authorization, _ := proxywasm.GetProperty([]string{"request", "headers", "authorization"})
-	apiKey := credentials.Bearer(authorization)
+	apiKey := credentials.FromHeaders(h.cfg.APIKeyHeader, func(name string) ([]byte, error) {
+		return proxywasm.GetProperty([]string{"request", "headers", name})
+	})
 	if len(apiKey) > 0 {
 		b = w.Bytes(b, 17, apiKey)
 		user, err := proxywasm.GetProperty([]string{"request", "headers", "user-id"})
@@ -947,7 +946,7 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 			b = w.String(b, 24, upstream)
 		}
 	}
-	clear(authorization)
+	clear(apiKey)
 	b = w.String(b, 11, "POST")
 	b = w.String(b, 12, ct)
 	b = w.String(b, 13, enc)

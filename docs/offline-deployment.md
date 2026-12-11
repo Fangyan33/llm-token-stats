@@ -52,14 +52,14 @@ python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context "$CONTEXT" \
 
 1. 检查 `manifest.json` 中的 `rate_limiter_namespace`、`gateway_namespace` 和 `gateway_selector`。网关侧请求顺序为鉴权、采集、限流、router。核对匹配工作负载和活动监听器中的顺序。
 2. 使用新 Redis 时，在限流服务命名空间创建 `rate-limiter-redis-secret`，用键 `redis-password` 提供实际密码。已有部署复用同一 Secret 和 PVC。按顺序应用 `rate-limiter-redis.yaml` 和 `rate-limiter-counter-service-deployment.yaml`。
-3. 等待 Counter Service 就绪。从管理网络通过 `/config` 或包内 `options/rate-limiter/import-service-configs.sh` 写入 Service 端口规则。共享规则先于具体 Key 的独立规则写入。确认 `/wasm/rate-limiter-plugin.wasm` 的 SHA-256 与 `manifest.json` 相符，再应用 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。
+3. 等待 Counter Service 就绪。从管理网络通过 `/conn-quota` 或包内 `options/rate-limiter/import-service-configs.sh` 写入 Service 端口规则。共享规则先于具体 Key 的独立规则写入。确认 `/wasm/rate-limiter-plugin.wasm` 的 SHA-256 与 `manifest.json` 相符，再应用 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。
 4. 关闭了 Agent Wasm 下载转换的网关，可使用同版本源码中的 `scripts/reload_gateway_filter.py` 重推限流 ECDS（`SOURCE_DIR` 为源码目录，工具不随分发包提供）。运行 `python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context <目标上下文> --gateway-namespace <网关命名空间> --rate-limiter`。旧源码部署需增加 `--envoyfilter-name rate-limiter`。网关需启用 `.*extension_config_discovery.*` 指标。使用真实路由验证放行及超限 429。单独停用限流可删除限流 EnvoyFilter。回滚限流时同时恢复对应版本的 Counter Service 镜像和 EnvoyFilter，保持 Redis 原卷及配置。Observer 有独立的升级和回滚入口。
 
 Token 配额限流还需要完成以下配置：
 
-- 包内 EnvoyFilter 已启用 `token_quota`；使用 `/token-quotas/{namespace}/{name}/{api_key_hash}` 管理配额规则。没有匹配规则的请求直接放行。
+- 包内 EnvoyFilter 已启用 `token_quota`；使用 `/token-quota` 管理配额规则，JSON 身份字段为 service、api_key_hash，显式提供 enabled、periods，不传 port。没有匹配规则的请求直接放行。
 - Observer 和 Kafka 模式的 Consumer 清单已包含 `TOKEN_QUOTA_REDIS_ADDR`，自动指向打包参数指定的限流命名空间。`REDIS_PASSWORD` 引用本命名空间 Secret 的 `redis-password` 键。默认 Service 和 Secret 为 `rate-limiter-redis`、`rate-limiter-redis-secret`，旧源码名称模式使用 `redis-service`、`redis-secret`。密码引用设为可选，以便尚未部署限流 Redis 时采集服务仍可启动。启用配额前须创建密码 Secret，跨命名空间时在采集命名空间创建同名、同密码 Secret，创建或更新后重启 Observer 和 Consumer。`REDIS_KEY_PREFIX` 必须与 Counter Service 一致，默认 `rl:`。
-- 仅在新账本初始化完成后，将 `rl:tq:v1:{tq}:state` 设为 `ready`。已有账本需保留原有计数，禁止通过清空 Redis 重置。未完成账本初始化或依赖故障时按故障放行。
+- 仅在新账本初始化完成后，将 `rl:tq:v2:{tq}:state` 设为 `ready`。本次 API 升级不迁移旧规则和累计值，使用新 `conn:v2:`、`tq:v2:{tq}:` 键空间，须重新配置。新布局正常运行后保留其账本；重置用量使用 `POST /token-quota/reset`，不清去重记录。未完成账本初始化或依赖故障时按故障放行。
 - 验证真实用量扣减和超限响应：并发超限默认返回 `Concurrent request limit exceeded`，Token 配额耗尽返回 `Token quota exceeded`，状态码均为 429。
 
 升级时将限流 EnvoyFilter 中的 `domains` 迁移到 `accepted_request_hosts`。省略或空名单会跳过限流，所有合法 DNS 域名参与限流需写入 `["*"]`。采集使用自己的名单。

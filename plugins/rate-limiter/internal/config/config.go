@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/Fangyan33/llm-token-stats/pkg/requesthost"
 	"github.com/Fangyan33/llm-token-stats/pkg/requestid"
+	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	"io"
 	"strings"
 
@@ -22,6 +23,7 @@ const (
 
 type Config struct {
 	APIKeyHeader         APIKeyHeaders          `yaml:"api_key_header"`
+	UserIDHeader         UserIDHeaders          `yaml:"user_id_header"`
 	TokenQuota           TokenQuotaConfig       `yaml:"token_quota"`
 	AcceptedRequestHosts HostPatterns           `yaml:"accepted_request_hosts"`
 	DistributedLimit     DistributedLimitConfig `yaml:"distributed_limit"`
@@ -117,11 +119,14 @@ type ErrorResponse struct {
 }
 
 func Parse(data []byte) (Config, error) {
-	var cfg Config
+	cfg := Config{UserIDHeader: UserIDHeaders{"user-id"}}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("unmarshal config: %w", err)
+	}
+	if cfg.UserIDHeader == nil {
+		return Config{}, fmt.Errorf("user_id_header must be a non-null list of strings")
 	}
 
 	if err := decoder.Decode(new(any)); err != io.EOF {
@@ -168,6 +173,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("api_key_header: %w", err)
 	}
 	c.APIKeyHeader = headers
+	users, err := requestmeta.Normalize(c.UserIDHeader, 8)
+	if err != nil {
+		return fmt.Errorf("user_id_header: %w", err)
+	}
+	c.UserIDHeader = users
 	patterns, err := requesthost.NormalizePatterns(c.AcceptedRequestHosts)
 	if err != nil {
 		return fmt.Errorf("accepted_request_hosts: %w", err)

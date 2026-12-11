@@ -1,67 +1,30 @@
 # 用户 token 配额实施计划
 
-状态为拟实现。规则及 API 示例以[功能规格](../user-token-quota.md)为准。本计划按管理写入、请求准入、实时扣减、Doris 补扣四个入口安排代码。下文的新包、表、方法和伪代码均为设计。
+规则及 API 契约见[功能规格](../user-token-quota.md)，实际执行结果见[验证记录](../../verification/user-token-quota-verification.md)。本文件描述当前实现与尚需扩展的验收矩阵，不把未执行场景计为通过。
 
 ## 1. 代码边界
 
-| 代码位置 | 修改内容 |
+| 位置 | 职责 |
 | --- | --- |
-| [Counter Service 入口](../../../cmd/counter-service/main.go)、[现有 HTTP 处理器](../../../internal/counterservice/handler/) | 注册规则 CRUD、列表、用量查询和内部 check。从 Envoy cluster 解析上游 Service，复用并发限流的识别规则。保留 `/config`、`/configs` 和并发租约接口。 |
-| [限流插件](../../../plugins/rate-limiter/internal/plugin/root.go)、[定时器和租约](../../../plugins/rate-limiter/internal/plugin/renewal.go) | 扩展请求头阶段的有界异步状态机，先检查 token、再按原规则 acquire 并发租约。释放、续租只面向实际取得的并发租约。 |
-| [根模块共享包](../../../pkg/) | 规划的 tokenquota 包在此定义键、摘要、窗口和规则校验。Redis 访问归属服务端。 |
-| [采集 Wasm](../../../plugins/gateway-observer/)、[观察协议](../../../api/observation/v1/observation.proto)、[Observer](../../../internal/observation/server.go) | 计算 Bearer 密钥摘要，读取原始 user-id 和请求头阶段的 Envoy cluster，扩展 Start，Observer 冻结路由 Service 与用量并提交实时任务。请求及响应回调直接 Continue。 |
-| [事件](../../../internal/events/)、[Doris 批处理](../../../internal/consumer/batch.go)、[直写恢复](../../../internal/producer/direct.go)、[消费位点](../../../internal/ingestworker/batching.go) | 投递事件保留补扣上下文，构造 Doris 行前移除。写入端在回执确认后触发共用的内存补扣执行逻辑。 |
-
-### 现有并发限流的改动范围
-
-`/token-quotas/{namespace}/{name}/{api_key_hash}` 是新增管理路由。现有并发查询已经返回 `api_key_hash`，管理端可直接复制具体 Key 的摘要来配置 token 配额。接入时改动现有 HTTP 入口、共用解析函数和限流 Wasm 的调度。并发规则的管理、匹配与租约存储沿用现有契约。
-
-| 位置 | 实施改动 | 兼容验收 |
-| --- | --- | --- |
-| [Counter Service 路由注册](../../../cmd/counter-service/main.go)、[并发管理处理器](../../../internal/counterservice/handler/config.go)、[身份参数解析](../../../internal/counterservice/handler/request.go) | 在同一个 mux 增量注册 `/token-quotas`、规则资源、用量查询和内部 check，使用专用处理器。token 的路径参数、摘要校验、访问控制和 ETag 在新增路由内处理。 | 旧 `/config` 仍用 `service`、`port`、可选原始 `api_key` 操作，并返回原有字段和状态码。旧 `/configs` 沿用原游标，原导入脚本可直接运行。 |
-| [Key 哈希函数](../../../internal/counterservice/models/config_write.go)、[Service 和端口解析](../../../internal/counterservice/models/service.go) | 将 SHA-256 提取到 `pkg/credentials`，旧 `models.HashAPIKey(string)` 委托给共享函数。把 Service 名校验和 Istio cluster 解析提取到根模块共享包，保留原入口供并发代码调用。 | 同一密钥原始字节的摘要逐字相等，空 Key 仍使用原共享槽摘要。并发解析仍返回 `namespace/name` 和有效 Service 端口，token 账户只使用 `namespace/name`。 |
-| [并发运行时](../../../internal/counterservice/handler/acquire.go)、[Redis 并发操作](../../../internal/counterservice/redis/operations.go) | token 规则、计数和去重接入自己的 Redis 键空间。并发处理器及 Redis 规则和租约脚本沿用原实现，已有数据可原地使用。 | Wasm 调用并发 `/acquire` 时仍发送原始 Key、上游 cluster 和 TTL，服务端沿用 500 ms 预算。独立槽用满时可借共享槽。已有租约继续以旧 `lease_id` 续约、释放；token 规则的更新或停用不改变并发池。 |
-| [限流 Wasm 配置](../../../plugins/rate-limiter/internal/config/config.go)、[请求入口](../../../plugins/rate-limiter/internal/plugin/root.go)、[看门狗与续租](../../../plugins/rate-limiter/internal/plugin/renewal.go) | 增加独立的 `token_quota.enabled` 和 token 等待状态。将请求头入口从仅依赖并发已就绪，改为按各自功能是否可用分流。双启用时先查 token，允许或故障后进入原 acquire。配置解析须隔离 token 段的校验失败，token 看门狗可在并发关闭时独立运行。 | 省略 token 段时只发原并发调用。token 关闭、配置错误或超时时，已启用的并发判定仍生效。仅启用 token 时无需申请或续租；已发放的并发租约仍由原逻辑处理。 |
-| [限流 EnvoyFilter](../../../deploy/rate-limiter/rate-limiter-envoyfilter.yaml)、[配置样例](../../../deploy/rate-limiter/rate-limiter-plugin-config.yaml) | 配置样例说明 token 开关，发布按 Counter Service、结算组件、Wasm、显式启用 token 的顺序执行。切回旧 Wasm 前移除新配置段，适配旧解析器的严格字段校验。 | 已有并发部署可使用原配置滚动升级。保留 ECDS 透传兜底和原并发超限响应。 |
+| [Counter Service](../../../cmd/counter-service/main.go)、[并发管理](../../../internal/counterservice/handler/config.go)、[Token 管理](../../../internal/counterservice/handler/tokenquota.go) | 注册 conn-quota、conn-quotas、token-quota、token-quotas、usage、reset；内部 token check 与并发 acquire/renew/release 独立。 |
+| [共享类型](../../../pkg/tokenquota/types.go) | 身份、严格时段解析、自然窗口、长度前缀摘要；没有规则版本。 |
+| [Token 账本](../../../internal/tokenquota/store.go) | 当前规则、按用户和窗口的累计值、全局观察去重、原子重置与删除。 |
+| [Observer](../../../internal/observation/tokenquota.go)、[结算 worker](../../../internal/quotaingest/worker.go) | 冻结身份与服务端定稿用量，异步按最新规则结算；不预查或冻结旧规则。 |
+| [投递事件](../../../internal/events/event.go)、[Doris 统计投影](../../../internal/consumer/batch.go) | spool/Kafka 携带待结算明细，Doris 行移除该对象；回执确认后复用结算逻辑补扣。 |
 
 ## 2. 管理 API 实现
 
-在现有 Counter Service 的同一个 HTTP mux 上增量注册 token 路由。[并发配置处理器](../../../internal/counterservice/handler/config.go)继续使用自己的请求模型、响应编码和参数校验。ETag 中间件、管理鉴权策略和结构化错误处理只挂到新增管理路由。并发列表及启动审计继续扫描 `service:config:*`，token 列表只读自己的 index；现有批量导入脚本仍向 `/config` 写入。仅配置并发的实例应能在缺少 token 账本或 Doris 连接时启动并提供旧接口及 Wasm 下载。
+所有管理操作直接接收 api_key_hash，不再次 hash。并发共享规则必须显式传 SHA256("")；token 拒绝空值及该摘要。两类 PUT 校验整份请求，拒绝原始 api_key、未知字段、重复键、null 和类型错误。token 的 port 也是未知字段。
 
-按[管理 API](../user-token-quota.md#管理-api)分别实现 RuleHandler、ListHandler、UsageHandler。注册更具体的 `POST /token-quotas/check`，资源路径按 `{namespace}/{name}/{api_key_hash}` 注册，校验后拼为 `service=namespace/name`。管理路径、内部 check 及结算事件共用摘要格式校验，严格要求 64 个小写十六进制字符。管理访问控制与网关内部 check 分开配置。限制请求体大小，严格解码 JSON，直接解码 int64，拒绝尾随内容。保留 HTTP 条件头的引号，先判断前置条件，再判断是否相同配置。从路径取得 Service 和摘要，由服务端生成 revision 和生效时间。PUT 请求体只接收 `periods`。
+PUT 为无条件完整替换，200 返回 status=ok；GET 读当前配置；DELETE 清配置和 token 累计值。列表分别 SCAN 自己的规则前缀，返回 configs/cursor，字符串 0 表示结束。无 ETag、内部 revision、时间线或待生效安排。新规则在自然窗口中从零开始；不把窗口起点截断到创建时刻。
 
-规则存储以 head、不可变 revision、timeline 和 index 四类键组成。规则时间线只包含曾实际生效或仍计划生效的版本。窗口选择先用请求开始时间倒查生效版本，再用 UTC+08:00 的本地日期计算区间。存储的 `schedule_start_ms` 是当前时段安排第一次适用的毫秒；仅调数额时从旧版继承，得以保留当前计数账户。
+并发管理使用 service、port、api_key_hash；独立规则依赖共享配置。并发创建独立规则时 WATCH 共享配置和子规则集合，事务写入配置并 SADD 子规则摘要；删除共享配置时 WATCH 同一集合并扫描独立规则，保持引用约束，不通过内部版本号实现竞争检测。
 
-```text
-WriteRule(id, condition, target):
-    规范化 target，校验全天、跨夜、区间重叠与额度
-    从主节点读取 head、最新目标配置和当前服务端时间 now
-    前置条件不满足 → 412；相同目标 → 返回已有对象
-    active = 读取 timeline 中 effective_at <= now 的最新版本
-    window = FindWindow(active, now)
-    停用、首次启用、当前无活动窗口 → effective = now
-    只改额度 → effective = now，继承 active.schedule_start_ms
-    活动窗口内更改边界 → effective = window.end
-    其他新时段安排的 schedule_start_ms = effective
-    next = head.revision + 1，构造不可变 revision JSON
-    调用发布脚本(head 快照, 本次计算有效的起止毫秒, next, 配置):
-        校验 head 仍匹配，Redis 当前时刻仍在该区间，预检所有键类型
-        将尚未生效且已被取代的版本移出 timeline
-        SET revision(next)，ZADD timeline(effective, padded(next))
-        SET head(next)，ZADD index(0, ruleDigest)
-    并发变化或跨过边界则重新读取，并检查客户端原条件
-```
-
-首次创建后若处于所配时段中间，将首窗起点截到配置生效时刻。普通调额沿用原起点。假设旧白天窗在 18:00 结束，新安排是 17:00–次日 09:00，第一个新窗口为当天 18:00–次日 09:00；其后按自然时段运行。全天窗口按东八区零点切日。停用立即写入禁用版本及新的生效点，历史请求仍可按旧版本结算。
-
-- 查版本使用 `ZREVRANGEBYSCORE timeline started_ms -inf LIMIT 0 1`，同毫秒版本依赖定宽 member 排序。Redis 的 score 只存毫秒，输入限制在可精确表示的时间范围内。额度与累计值始终按十进制 int64。
-- 使用 Redis 主节点时间作为管理写入时钟，限制 CAS 重试次数。计算结果的有效区间取当前时段或空档与下一待生效版本的交集，跨界必须重算。对于立即生效的写入，发布脚本以实际发布时刻填入 effective_at_ms；只有开启新时间表时才一起设置 schedule_start_ms。预检受管键类型、版本上限和命令参数，避免在脚本前半段更新索引后因后续命令类型错误而留下不一致的配置。revision 和额度作为无损十进制传递，脚本不得用 Lua 的 JSON 数值编解码重写它们。
-- 列表用 `ZRANGEBYLEX` 从上次 R 的开区间取 `limit+1` 项，游标是最后已返回 R 的不透明编码。用 pipeline 批量读取 head 和 revision。用量查询固定本次服务端时间，复用准入的窗口选择与一致性读取，返回 `max(0, limit-used)`。列表、查询均不创建空账户。
-- 以表驱动用例对应每个 HTTP 方法、条件头和错误码；加入两客户端携带同一 ETag 并发 PUT、同毫秒更新、取消待生效版本以及 DELETE 后查询历史窗口。
+并发 usage 在一个 Redis 脚本中使用 TIME、HGETALL、ZCOUNT 取得配置和未过期租约数。时段使用同一时刻的东八区分钟数。未生效或不存在的规则仍显示槽位数，容量和剩余为 null。独立查询不把落入共享池的请求归回原 Key。
 
 ## 3. 准入、并发策略和网关生命周期
 
-两个插件从同一可信流上下文读取开始时间（统一 Unix 毫秒）。在目标 Envoy 上验证属性的类型、单位和读取时点。任一身份读取超过既有传输边界时记录故障；只有正常读取后的缺头或空值才作为缺少 user-id。两插件在请求头回调读取 Envoy 的 `cluster_name`，冻结原值。限流插件用它调用 token check，同一次流的并发 acquire 复用该值。采集插件把它写入 Start。两个 Wasm 各自读取，因此任一个插件故障时另一个仍能工作。沿用鉴权、采集、限流、router 的顺序，在真实 Istio 的加权路由中验证两次读取命中同一分支。既有请求头 Host 门控继续决定是否处理该流。
+两个插件从同一可信流上下文读取开始时间（统一 Unix 毫秒）。在目标 Envoy 上验证属性的类型、单位和读取时点。API key 和路由身份读取故障按既有边界放行。用户身份通过共享 `requestmeta.UserID` 按顶层 `user_id_header` 顺序选择，限流检查、采集元数据和扣费使用相同规则；重复、空白、超长、非法 UTF-8 或控制字符候选跳过，均无有效值时作为缺少 user-id，宿主读取异常按故障放行。采集插件一次提取后复用，避免元数据与扣费选中不同用户。两插件在请求头回调读取 Envoy 的 `cluster_name`，冻结原值。限流插件用它调用 token check，同一次流的并发 acquire 复用该值。采集插件把它写入 Start。两个 Wasm 各自读取，因此任一个插件故障时另一个仍能工作。沿用鉴权、采集、限流、router 的顺序，在真实 Istio 的加权路由中验证两次读取命中同一分支。既有请求头 Host 门控继续决定是否处理该流。
 
 两个 Wasm 均按 `api_key_header` 有序候选读取 Envoy 合并后的请求头属性，并复用[共享提取函数](../../../pkg/credentials/headers.go)。Authorization 调用 Bearer 解析器去前缀，其他头直接校验原值；缺失或空配置不提取。候选缺失、重复或非法时尝试下一候选。保留解析出的密钥原始字节。所有候选均缺失、重复、非法或超长时跳过 token 检查和结算。把[并发限流的 SHA-256 实现](../../../internal/counterservice/models/config_write.go)提取到 `pkg/credentials`，由两个 Wasm 和原 `HashAPIKey` 包装调用。token check 请求只包含摘要，既有并发 acquire 继续使用原序列化格式。
 
@@ -73,16 +36,16 @@ Check(ctx, request):
     service, _, ok = ParseUpstreamCluster(request.upstream_cluster, clusterDomain)
     若不可识别 → allow，不读取配额规则
     R = RuleDigest(service, request.api_key_hash)
-    读取 head 快照和按 request.started 选出的历史版本；推导窗口
-    在主节点复核 head 未变，再同时检查 Pstate 和该窗口 used
-    如 head 已变 → 在原 deadline 内重新解析一次；仍不一致 → 503
+    读取当前规则原始 JSON，用 request.started 推导自然窗口
+    在主节点复核规则 JSON 未变，再同时检查 state 和该窗口 used
+    如规则 JSON 已变 → 在原 deadline 内重新解析一次；仍不一致 → 503
     账本可用且无活动窗口 → allow
     明确命中且缺用户 → missing_user_id
     明确命中且 limit == 0 → quota_exhausted
     已知 used >= limit → quota_exhausted；否则 allow
 ```
 
-实现分支要短路：明确命中后的缺头、零额度均可在配置确认后判定，无须访问 used；整体账本处于恢复态时走故障放行。读取或解析计数失败返回 503。只有在健康账本读到不存在的计数键时取 0。新规则并发创建时，“规则不存在”的放行也要基于一致的 head 读取。内部请求错误不能映射为业务缺头。
+实现分支要短路：明确命中后的缺头、零额度均可在配置确认后判定，无须访问 used；整体账本处于恢复态时走故障放行。读取或解析计数失败返回 503。只有在健康账本读到不存在的计数键时取 0。新规则并发创建时，“规则不存在”的放行也要基于同一次规则读取。内部请求错误不能映射为业务缺头。
 
 在插件配置中增加可选的顶层 `token_quota`。先分别解析两个功能的启用状态；旧配置省略新段时直接进入原来的并发入口。token 段的配置或初始化失败只禁用 token 检查。单独启用 token 时也要建立独立超时恢复，不能依赖并发模块已启动续租定时器。共同的 `accepted_request_hosts` 范围在两种检查前匹配。
 
@@ -90,86 +53,42 @@ Check(ctx, request):
 
 ## 4. Redis 编码及原子扣减
 
-以下键名和编码由共享包统一实现。配置写、准入读、Observer 和补扣端统一使用同一前缀、hash tag 与编码函数；prefix 配置不得自带花括号，以免改变 Redis Cluster 路由。单主或同槽方案是首版容量验收对象。
+新并发键空间为 REDIS_KEY_PREFIX + `conn:v2:`，新 token 账本为 REDIS_KEY_PREFIX + `tq:v2:{tq}:`。旧键不读取、不迁移；清理旧键属于部署操作，不自动删除外部数据。每套独立部署必须使用独立前缀或 Redis 实例，token 前缀不得自带花括号。
 
-### 键名、类型与测试向量
+D(s1,…,sn) 为逐段“四字节大端字节长度 + UTF-8 原字节”的 SHA-256 小写十六进制。R = D(service,api_key_hash)，U = D(user_id)，P 为 token 前缀。
 
-各组件对同一部署使用相同前缀。示例前缀 `P = rl:tq:v1:{tq}:`，其中 `rl:` 沿用 `REDIS_KEY_PREFIX`，`{tq}` 是首版固定的 Redis Cluster hash tag。每套独立限额环境使用独立前缀或 Redis 实例。运行时键与并发限流租约互不复用。规则标识 R 和账户标识 A 的算法如下。
+| 键 | 类型与内容 |
+| --- | --- |
+| Prule:R | STRING，当前 Rule JSON，只有 service、api_key_hash、enabled、periods。 |
+| Pused:R | HASH，field 为 U:十进制自然窗口起点，value 为非负 int64 十进制累计值。 |
+| Pseen:observation_id | STRING，稳定结算指纹。重置和删除均保留。 |
+| Pstate | STRING，ready 或恢复状态；缺失/非 ready 时业务准入故障放行，管理返回错误。 |
 
-- `D(s1,…,sn)` 为 SHA-256 小写十六进制。对每个字符串依次拼接“四字节大端无符号 UTF-8 字节长度 + UTF-8 原字节”，不使用分隔符或 Unicode 归一化。
-- `R = D(service, api_key_hash)`；`A = D(R, user_id, 十进制 window_start_ms)`。版本号不进入 A。
-- 测试向量：`default/service-1` 与密钥 `key001` 的摘要 `e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a` 两个参数得到 `R=fe7a0a8ea18614c0db53e1c70c3778e285ae80c0828095344a15abb0558357cd`。用户 `alice`、窗口开始毫秒 `1796864400000` 得到 `A=a0bda794b8bfe4a121f0494f3dce11cbf870553733bee7b531b2d065b8497772`。
+指纹为 D("charge-v2",service,api_key_hash,user_id,request_started_at_ms,input_tokens,output_tokens)。不包含规则配置或窗口，确保改时段后同一观察重放仍去重；相同 ID 的不同输入输出或身份为 conflict。
 
-| 完整键模板（P 按上述定义展开） | Redis 类型与内容 | 读写及保留 |
-| --- | --- | --- |
-| `Pindex` | ZSET，score 固定 0，member 为 R | 管理列表按 member 翻页；停用保留。 |
-| `Prule:R:head` | STRING，最新接受的 revision 十进制 | 配置写入的 CAS 条件、查询 ETag。 |
-| `Prule:R:rev:N` | STRING，不可变配置 JSON，含 service、api_key_hash、revision、enabled、periods、effective_at_ms、时间表实际启用点 | 供查询和历史结算读取；撤销未来安排也保留审计内容。 |
-| `Prule:R:timeline` | ZSET，score 为生效毫秒，member 为定宽 19 位十进制版本 | 以请求开始毫秒倒序选首个有效版本；同毫秒取较高版本。撤销待生效版本时移出时间线。 |
-| `Pused:A` | STRING，非负十进制 int64 | 准入读、扣减写。健康账本中首次出现的账户按 0 处理；允许实际值高于上限。 |
-| `Pseen:observation_id` | STRING，冻结结算的摘要 | 跨账户唯一。相同观察和摘要返回已处理，摘要不同隔离为冲突。 |
-| `Pstate` | STRING，`ready` 或 `rebuilding` | 首次经初始化才能置 ready；缺失或重建时普通准入按故障放行，普通扣减等待恢复。 |
-
-例如，上述 alice 的已用量键为 `rl:tq:v1:{tq}:used:a0bda794b8bfe4a121f0494f3dce11cbf870553733bee7b531b2d065b8497772`。若观察 ID 为 `7f6c2a90-4b13-4b68-9d21-67283e0c5f44`，实时扣减与补扣均检查 `rl:tq:v1:{tq}:seen:7f6c2a90-4b13-4b68-9d21-67283e0c5f44`。
-
-`used` 与 `seen` 必须在同一原子写入中可见；精确按有符号 64 位上界检查，失败不得写出半笔。冻结摘要为 `D("charge-v1", A, 十进制 window_end_ms, 十进制 request_started_at_ms, 十进制 input_tokens, 十进制 output_tokens)`，全局观察 ID 作为去重键。相同额度因不同输入输出组合产生时也能发现内容冲突。
-
-```go
-// 伪代码。调用前按字段约束校验长度，字符串保留原始 UTF-8 字节。
-func digest(parts ...string) string {
-    h := sha256.New()
-    for _, part := range parts {
-        var size [4]byte
-        binary.BigEndian.PutUint32(size[:], uint32(len(part)))
-        h.Write(size[:])
-        io.WriteString(h, part)
-    }
-    return hex.EncodeToString(h.Sum(nil))
-}
+```text
+Settle(observation, started, charge):
+    校验身份、整数、开始时间；从 Redis 读取当前规则 JSON
+    规则缺失/禁用/不覆盖 started → no_rule
+    按最新规则和 started 计算东八区自然窗口
+    扣减脚本：
+        state != ready → unavailable
+        seen 已存在 → 相同指纹 already_applied，否则 conflict
+        当前规则 JSON 与读取值不同 → retry（有界重读，无内部版本）
+        HGET used[R][U:window_start]，缺值为 0，错误类型报错
+        用十进制字符串逐位相加，检查 int64 溢出
+        HSET 累计值，SET 全局 seen 指纹
 ```
 
-扣减脚本的 KEYS 依次为 state、used、seen；ARGV 为冻结摘要和已检查的十进制增量。示意如下。固定全局观察去重键能发现同一 ID 被写到两个不同账户的情况。
-
-```lua
--- 伪代码。所有可能失败的校验在最后一次写入之前执行。
-if redis.call("GET", KEYS[1]) ~= "ready" then return "unavailable" end
-local seen = redis.call("GET", KEYS[3])
-if seen then
-    if seen == ARGV[1] then return "already_applied" end
-    return "conflict"
-end
-local used = redis.call("GET", KEYS[2]) or "0"
-local total = add_checked_int64_decimal(used, ARGV[2])
-if not total then return "invalid_or_overflow" end
-redis.call("MSET", KEYS[2], total, KEYS[3], ARGV[1])
-return "applied"
-```
-
-`add_checked_int64_decimal` 校验非负、无前导零（单个 0 除外）、最多 19 位，按字符逐位带进位相加，再与 `9223372036854775807` 比较。用一条 MSET 写两个 STRING，避免先增加计数再写去重标记时出现半笔。准入时同样用无损整数比较。测试覆盖 `2^53+1`、int64 上界、溢出、错误类型、零值、重复请求及同 ID 不同摘要。结果未知的超时允许携原 ID 和原冻结明细重试。
+金额不通过 Lua 浮点或 cjson 数字改写；在任何写入前完成键类型和溢出检查。重置和删除与扣减使用同一个 Redis 原子执行边界。全用户重置 DEL used:R；指定用户重置删除该 Hash 内所有以 U: 开头的 field。清除不修改 seen，迟到且未入账的请求照常计入。清除指定用户需要遍历该规则的字段，管理调用须设置超时并在容量验收时覆盖大规则。
 
 ## 5. Observer 实时路径和事件格式
 
-在 `Start` 增加可选 `QuotaIdentity quota_identity = 23`，子消息只含 `api_key_hash`、`user_id`。另加 `optional string upstream_cluster = 24` 传递可信的请求头阶段路由上下文，最大 1024 字节，复用现有帧上限。原字段 17 的临时 `api_key` 继续用于统计侧 `customer_lookup` 的查询与清理。Observer 收到 Start 后解析路由并冻结 `service` 和 `api_key_hash`。旧帧缺摘要、摘要非法或上游无法识别时继续统计并跳过配额结算。实时扣减和 Doris 补扣都使用所保存的摘要。统计事件的顶层 `api_key_id` 仍取客户查询结果。响应回调及重试继续使用 Start 固定的 Service。协议修改后执行 `make generate`。以新旧消息交叉测试可选字段缺失、最大帧预算和敏感字段过滤。
+Start 的 quota_identity 仅包含 api_key_hash、user_id；upstream_cluster 由两插件各自读取可信 Envoy 上下文。Observer 保存初始路由 Service 和请求开始时间，不提前解析规则。
 
-按[结算事件契约](../user-token-quota.md#结算事件契约)扩展投递事件类型、Schema 和规范编码。消费端将结算用输入、输出与已有上报统计列对照校验。补扣字段用于投递，生成 Doris 统计事件时移除。升级读端后再启用生产端。
+服务端 usage 定稿时生成 quota_charge，字段只有 service、api_key_hash、user_id、input_tokens、output_tokens、resolution=pending_rule。JSON 完整响应、SSE DONE、或收尾时已有完整无冲突用量均可触发有界异步队列，不等待 Doris。观察只提交一次；无有效身份或完整上报用量时不提交。两个 Wasm 的正文回调保持 Continue。
 
-沿用[现有解析器](../../../internal/adapters/chatcompletions/parser.go)的整帧替换语义。不要在看到首条 usage 时提交，也不要因为前一候选和最后候选数值不同而记冲突。将最终候选自身的字段有效性、归一化冲突和输入输出完整性封装为一个纯函数。现有 `usage_eligible` 同时受观察完整性约束，不能直接作为断流扣减条件。
-
-```text
-收到完整 JSON、SSE 首次 Done 或观察收尾:
-    冻结最终候选；缺失、无效或冲突则仅记录原因
-收到历史窗口结果:
-    同一 observation 状态所有者调用 trySubmit()
-trySubmit():
-    若该观察已经提交或 usage、账户尚未确定 → 返回
-    固定结算明细和摘要，标记已尝试
-    尝试放入有界 Redis 队列；满则计数并继续处理观察帧
-finalize():
-    再检查一次提前断流；用同一冻结结果生成 usage_observed
-    正常交给现有 Sink，独立于实时 Redis 写入结果
-```
-
-Redis worker 使用固定数量协程、独立连接池和写超时。使用不可变明细值，不向后台传观察对象、解析器或含正文的缓冲。Observer 收到 `[DONE]` 后若连接保持打开，队列有容量且配额账户已确定，应能在 End 到达前观察到 Redis 累加。统计归属查询的等待不阻塞实时扣减。规则查询晚到时，通过单一所有者串行推进状态。收尾时仍未取得规则且 Service、摘要和用户齐备，则落待解析明细。
+队列任务只含不可变身份和数值，不含正文、解析器或观察对象。每次实时结算及补扣均使用最新规则。没有 resolved 事件、冻结窗口、rule_revision、charge_digest 或开始阶段的规则预取。Doris 表结构、统计字段和批次回执不变；投递事件 Schema 同步移除旧版本、窗口和摘要字段。
 
 ## 6. 批次确认后补扣与失败指标
 
@@ -177,18 +96,15 @@ Redis worker 使用固定数量协程、独立连接池和写超时。使用不�
 
 - Observer 直写在 `Processor.Process` 成功或确认已有匹配回执后，从冻结批次提取结算明细，非阻塞入队，再进入原回收流程。
 - Consumer 在 `Processor.Process` 成功后，从当前批次提取结算明细，非阻塞入队，再沿用原提交 offset 流程。
-- 两种模式使用同一有界内存队列和独立 worker。待解析任务按请求开始时间查历史规则，复用实时扣减的 Redis 脚本及 `observation_id`。`applied`、`already_applied`、`no_rule` 为正常完成。
+- 两种模式使用同一有界内存队列和独立 worker。任务按结算时最新规则和原请求开始时间确定窗口，复用实时扣减的 Redis 脚本及 `observation_id`。`applied`、`already_applied`、`no_rule` 为正常完成。
 - 补扣 Redis 写入失败、超时、冲突、非法账本、队列满或接收端未配置时，按笔增加 `metering_quota_makeup_failures_total`。指标无用户、Key、观察 ID 标签。补扣失败不阻塞批次回收、位点提交或业务转发。
 - 已完成补扣接力后的内存队列随进程退出而丢失。现有批次自然重放可再次触发补扣，Redis 去重保护已入账记录。持久账本恢复依赖 Redis 备份。
 
-## 7. 交付及验收
+## 7. 交付及验证
 
-1. 先实现共享类型、键、历史窗口、配置 CAS 和扣减脚本。跑规则日界、空档、窗口内调额、待切换和同毫秒并发测试。用真实 Redis 验证脚本整数边界、断连、超时重试和原子可见性。
-2. 先部署兼容读端，再启用密钥摘要采集、Observer 实时扣减与两种写入端的内存补扣。最后在新窗口为选定 Key + Service 启用准入。关闭准入时允许业务继续转发，已入队的补扣仍处理。
-3. 开发阶段执行根目录 `make test`、网关 Wasm ABI 检查和 `make k8s-test-rate-limiter`。通过 `--list-tests` 确认新增用例后定向运行；双插件用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --group coexistence'`。保留实测记录并删除本次 E2E 创建的测试命名空间。
-4. 在隔离集群验证同 Key 两个用户、同用户不同 Service、缺头规则优先级、零额度、跨窗 SSE、并发在途超额和配额超限后其余用户仍成功。分别覆盖上游不可识别、Counter Service 与 Redis 超时、统计归属查询中断及远程 Wasm 加载故障，核对真实转发与既有并发租约释放。
-5. 暂停 Doris 刷盘，验证 Observer 直写 Redis 可先触发下一请求的 429。停 Kafka 后在 Doris 直写模式让实时 Redis 提交失败，验证回执可见后自动补一次；Consumer 路径重复同一恢复矩阵。记录 `[DONE]` 到 Redis 生效的延迟、补扣失败数和去重结果、故障放行及队列丢弃。日志和指标标签均避免暴露凭据和用户标识。
-6. 以真实并发量分别测量准入延迟、单主 Redis 脚本吞吐、每观察去重键内存及补扣追赶速度。采集网关按仓库容量目标对照启用前后 Pod RSS。单测、隔离集群实测和生产验收分别报告。
+开发执行完整 make test（含 race），构建 Wasm ABI。隔离 kind-kind 顺序运行并发专项和 coexistence --quota-management-only，后者分别验证 Doris 直写及 Kafka 模式；此选择器不等于完整 coexistence 热更新验收。记录实际运行组、用例和失败点，测试结束删除本次创建的命名空间并保留诊断。用例清单见[测试手册](../../collection-testing.md)。
+
+此版本不兼容旧管理客户端和旧账本，部署须先更新 Counter Service、Observer、Consumer，再配置新规则和启用新账本；网关侧并发租约调用协议继续使用原格式。每次生产升级仍须独立完成真实故障放行及生产容量验收。
 
 ## 8. 端到端测试用例
 
@@ -203,13 +119,13 @@ Redis worker 使用固定数量协程、独立连接池和写超时。使用不�
 
 | 编号 | 场景 | 前置条件及操作 | 通过条件 |
 | --- | --- | --- | --- |
-| TQ-M01 | 创建、查询、分页 | 在同一 Counter Service 建立三条 token 规则和一条并发规则。从并发查询响应复制具体 Key 的摘要，以 `/token-quotas/default/service-1/{api_key_hash}` 新建其中一条。用 `If-None-Match: *` 创建 token 规则，再重复创建。查询单条，按 `limit=1` 翻完列表。 | 首次返回 201、Location 和强 ETag；重复创建返回 412；GET 返回 `service=default/service-1`、相同的 `api_key_hash`、规范化规则和同一 ETag。三条 token 规则各出现一次，末页 `next_cursor=null`；`/configs` 只返回并发规则。 |
-| TQ-M02 | 并发替换和条件校验 | 让两个管理客户端用同一 ETag 同时提交不同额度。用胜出后的 ETag 重复同一配置，再尝试缺失或过期条件头。 | 两个并发写入正好一个 200、一个 412；版本只增一次。相同配置返回原 ETag；缺条件头返回 428，过期条件返回 412。后续网关用胜出额度判定。 |
-| TQ-M03 | 无效写入和受控访问 | 对已生效规则分别提交重叠跨夜时段、缺一端点、负数或溢出额度、带编码斜杠的路由参数、非法 namespace/name、明文 Key 或格式错误的摘要（大写、长度错误、非十六进制）、未知字段、重复 JSON 键；再测试错误媒体类型、未知规则、错误方法和无管理权限访问。 | 各请求返回规格所列 HTTP 状态和错误码，旧规则 ETag、窗口和已用量保持一致。业务网关仍按原额度判定。 |
-| TQ-M04 | 查询当期用量 | 对全天有效规则先查新用户，再经网关产生 120 token 后复查。另查不存在的规则及在时段空档中的规则。 | 新用户的用量为 0，查询未创建计数键；入账后窗口、版本、`used_tokens=120` 和剩余额度正确。不存在返回 404，空档返回 `matched=false`。 |
-| TQ-M05 | 只改额度立即生效 | 白天额度 1000、已用 900。保持时段边界，先降到 800，再升到 1200。每次写入后查用量并发送业务请求。 | 降额后同一账户仍为 900、剩余 0，下一请求返回 429；升额后尚有 300，下一请求命中模型。窗口起点和 Redis 账户键均一致。 |
-| TQ-M06 | 改时段延后切换 | 旧窗口 09:00–18:00。在 12:00 写入新安排 17:00–次日 09:00，分别在 17:59:59.999、18:00:00.000 和次日新窗口验证。 | GET 可读待生效版本及 18:00 生效时刻；18:00 前仍按旧规则。首个新窗口从 18:00 开始，次日按新安排的自然起点 17:00 开始。 |
-| TQ-M07 | 停用、重启用与旧流 | 有活动窗口和待生效安排时，先放行一条长流，再带 ETag 停用。停用后查询/发请求，然后重新启用并释放旧流的 usage。 | 停用版本立即生效，列表保留该项，待生效安排取消；停用期间缺头请求到达模型。重新启用从新生效点创建窗口，旧流仍扣停用前的原窗口。 |
+| TQ-M01 | 无版本 CRUD 和分页 | 使用 service、api_key_hash、enabled、periods 完整写入，GET/DELETE 使用 query，分页读取 token 和并发列表。 | PUT 返回 200 status=ok；无 ETag/revision；列表为 configs/cursor，结束为字符串 0；两类列表隔离。 |
+| TQ-M02 | 并发替换 | 不带条件头并发写入两份合法配置，再读回。 | 两次成功写入均为 200，读回完整的其中一份，不混合字段，不保存配置历史。 |
+| TQ-M03 | 无效写入和旧接口拒绝 | 提交空 Key 摘要、缺失/空摘要、原始 api_key、非法 Service、token port、非法时段、整数越界、null、未知字段及重复键；调用旧路径。 | 非法请求 400，旧管理路径 404，错误对象为 error 字符串；原规则及累计值不变。 |
+| TQ-M04 | 调额保留累计 | 已入账后只修改 max_tokens，包括降为零。 | 立即生效，窗口起点及累计值保留，剩余额度下限为 0。 |
+| TQ-M05 | 改时段立即生效 | 活动流尚未结算时改变时段边界。 | 不等待旧窗口结束，迟到用量按最新时段表及请求开始时间定位窗口。 |
+| TQ-M06 | 自然窗口和空档 | 时段内创建规则、跨午夜、全天和空档分别查询。 | 窗口使用东八区自然起点，空档 matched=false，不截断到配置创建时刻。 |
+| TQ-M07 | 禁用、重新启用、删除重建 | 已入账及旧流并存时依次禁用、重新启用、删除并重建。 | 禁用不扣且保留累计，启用继续使用；删除清规则与累计，重建从零，尚未入账的旧请求可继续扣。 |
 
 ### 准入与实时入账
 
@@ -237,7 +153,7 @@ Redis worker 使用固定数量协程、独立连接池和写超时。使用不�
 | TQ-D02 | 批次自然重放 | 分别在回执可见前后重启写入端，复用原 SQLite 卷或消费组。针对消费进度已提交后内存任务丢失另设子例。 | 尚可重放的批次再次尝试补扣，同一观察只累加一次。进度已提交的内存任务没有数据库恢复入口。 |
 | TQ-D03 | Redis 执行后丢失响应 | 确认 Redis 已执行脚本后丢弃响应，再重放同一冻结批次。 | 首次超时计入失败指标；重放返回已处理，Redis 保持一笔增量。 |
 | TQ-D04 | 同 ID 不同明细与数值边界 | 从真实网关请求取得结算事件，重放同一观察 ID 的不同金额或不同账户明细。另以受控账本初值分别验证超过 2^53 的整数和累加超过 int64 上限。 | 冲突计入失败指标，两个账户合计只保留第一笔增量。大整数精确，溢出保持原 used 且不新增对应 seen，计入失败指标。 |
-| TQ-D05 | 待解析按历史规则补扣 | 在 Observer 解析规则时注入暂时不可用，保留已冻结的上游 Service 和配额身份，写入 `pending_rule`。切换到下一个窗口或新规则版本后恢复查询。 | 补扣按原请求起始时间解析旧窗口，当前账户无该笔增量。无历史匹配时跳过扣减。 |
+| TQ-D05 | 最新规则结算 | 暂停结算，修改时段后恢复实时或补扣。 | 以结算时当前规则、原请求时间定位窗口；规则禁用或不存在则 no_rule，无历史版本查询。 |
 | TQ-D06 | 补扣失败与业务隔离 | 两种写入模式分别断开补扣 worker 到 Redis 的连接或填满内存队列，再让批次确认。 | `metering_quota_makeup_failures_total` 按失败笔数增加，批次回收或 offset 正常推进，业务继续转发。 |
 
 ### 依赖故障与真实业务转发
@@ -251,13 +167,24 @@ Redis worker 使用固定数量协程、独立连接池和写超时。使用不�
 
 ### 并发兼容验收
 
+此处兼容仅指业务侧租约协议和双策略协作；旧管理接口、旧 Redis 规则不兼容。
+
 | 编号 | 场景 | 前置条件及操作 | 通过条件 |
 | --- | --- | --- | --- |
-| TQ-C01 | 旧插件、旧客户端接新 Counter Service | 用旧镜像和原配置写入共享、独立规则并持有活跃流。保留 Redis 数据升级服务，继续运行原 CRUD、分页和导入脚本。 | 字段、状态码和旧游标契约匹配；独立槽用完可借共享槽，两池用完按现有响应拒绝；原 `lease_id` 可续约、释放。 |
+| TQ-C01 | 管理接口不兼容升级 | 调用旧路径及明文 Key 格式；新键空间为空时查询新接口。 | 旧路径拒绝，新管理格式必须传摘要，旧规则及累计值不迁移。 |
 | TQ-C02 | 新插件加载旧配置 | 分别接旧、新 Counter Service。省略 token 段，停用 token 账本和 Observer，再发起可触发并发阈值的流。 | token 检查调用数为 0；并发按原格式执行 acquire、renew、release，原超时及自定义拒绝响应生效。 |
 | TQ-C03 | 新插件双启用、接旧 Counter Service | 模拟滚动升级或回滚，请求命中旧实例的 token 路由 404；分别用空池和已满池发送请求。 | 404 仅跳过 token 检查，原格式 acquire 各发一次；空池转发，满池仍按旧策略拒绝。 |
 | TQ-C04 | 双策略顺序及故障隔离 | 双启用。分别触发缺少 `user-id`、token 已耗尽、token 有余额但并发槽满，以及没有有效 Bearer 且共享并发槽已满。再注入 token 超时及迟到拒绝、并发依赖故障。 | token 明确拒绝的请求没有 acquire 调用。token 429 正文为 `Token quota exceeded`，默认并发 429 正文为 `Concurrent request limit exceeded`，自定义并发消息仍可生效。无有效 Bearer 时跳过 token 检查，仍按共享并发槽判定。token 故障时并发有完整判定机会；并发故障时已通过 token 检查的请求转发，已取得租约正常释放。 |
-| TQ-C05 | 停用、回滚与存储隔离 | 创建 token 待补记录，并占用一个并发租约。关闭 token 开关、恢复旧配置，再回滚插件或服务，让兼容补扣组件处理尚未退出进程里的内存队列。 | 活动租约可继续更新和释放，原并发规则可用。尚在内存队列的 token 补扣继续尝试，操作范围限定在 token 自己的配置与键。 |
-| TQ-C06 | 共用摘要、独立配置 | 用并发 `PUT /config` 写入具体 Key 规则。取旧 `GET /config` 返回的摘要，用同一 Service 在新路径创建、更新、停用 token 规则。随后修改原并发配置，再查询 token 规则及用量。 | 两个接口识别同一摘要。token 写入不改变并发配置、活动租约或 `/configs` 结果；并发写入不改变 token 规则版本、状态或已用量。 |
+| TQ-C05 | 存储隔离 | 更新或删除 token 规则，同时保持一个已签发的新布局并发租约。 | token 操作不更改并发配置或租约；lease_id 可续约、释放。 |
+| TQ-C06 | 共用摘要、独立管理 | 同一摘要写入 conn-quota 和 token-quota，分别修改并列表查询。 | 各自列表及累计值隔离；并发含 port，token 拒绝 port；缺少并发共享规则不影响 token 创建。 |
 
 并发兼容用例复用[并发管理契约测试](../../../internal/counterservice/handler/config_contract_test.go)和[并发依赖故障测试](../../../internal/counterservice/handler/acquire_fail_open_test.go)的断言。加载及故障放行结果需记录已覆盖的故障阶段，并注明 Envoy 宿主故障等未覆盖边界。
+
+### 新增管理验收
+
+| 场景 | 断言 |
+| --- | --- |
+| 指定用户重置 | 该用户所有窗口清零，其他用户不变，规则保留。 |
+| 全用户重置 | 省略 user_id 清全部用户及窗口；显式空字符串/null 返回 400。 |
+| 重置及迟到用量 | 已入账事件的补扣不恢复已清值；尚未入账的旧请求继续扣减，不设置重置截止时间。 |
+| 并发占用查询 | 独立池与共享池单独查；过期 ZSET 残留不计入；禁用、空档、缺规则仍返回真实占用，容量字段为 null。 |

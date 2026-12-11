@@ -26,18 +26,6 @@ func (o *observation) freezeQuotaUsage() {
 	}
 	c := *o.quotaIdentity
 	c.Input, c.Output = input, output
-	select {
-	case r := <-o.quotaResolution:
-		o.quotaResolution = nil
-		if r.Err == nil {
-			if !r.Matched {
-				o.quotaIdentity = nil
-				return
-			}
-			c = c.Resolve(q.Window{Revision: r.Charge.Revision, StartMS: r.Charge.StartMS, EndMS: r.Charge.EndMS}, o.e.RequestStartedAtMs)
-		}
-	default:
-	}
 	o.quotaCharge = &c
 	select {
 	case o.s.QuotaQueue <- quota.Submission{ID: o.e.ObservationID, StartedMS: o.e.RequestStartedAtMs, Charge: c}:

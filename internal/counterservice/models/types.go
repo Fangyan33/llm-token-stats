@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"time"
 )
 
@@ -81,7 +82,7 @@ type RenewResult struct {
 type RateLimitConfig struct {
 	Service        string
 	Port           int
-	APIKey         string // Empty selects the service-port shared rule; never persisted in Redis.
+	APIKeyHash     string // SHA256("") selects the service-port shared rule.
 	MaxConcurrent  int
 	Periods        []Period
 	Enabled        bool
@@ -121,6 +122,9 @@ func (r *ReleaseRequest) Validate() error {
 
 // Validate 验证 RateLimitConfig
 func (c *RateLimitConfig) Validate() error {
+	if !credentials.ValidAPIKeyHash(c.APIKeyHash) {
+		return fmt.Errorf("invalid api_key_hash")
+	}
 	if err := ValidateService(c.Service, c.Port); err != nil {
 		return err
 	}

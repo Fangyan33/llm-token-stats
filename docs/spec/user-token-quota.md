@@ -1,10 +1,10 @@
 # 按上游 Service、API Key 和用户限制 token 用量
 
-状态：拟实现。已有的 Service 端口并发策略独立生效。 [实施计划](plan/user-token-quota.md)
+状态：已实现，验证边界见[验收记录](../verification/user-token-quota-verification.md)。已有的 Service 端口并发策略独立生效。 [实施计划](plan/user-token-quota.md)
 
 ## 配额和时间窗
 
-每条规则属于一个 `(service, api_key_hash)`。规则定义每天各时段的额度，每个 `user-id` 单独享有全额。计数账户为 `(service, api_key_hash, user_id, window_start_ms)`。同一用户换密钥、换 Service 或进入下一窗口时独立计数。轮换前为新摘要单独配置规则，新密钥从自己的余额开始。使用旧密钥已经放行的请求仍按旧摘要和原窗口结算。访问授权由前置鉴权决定。
+每条规则属于一个 `(service, api_key_hash)`。规则定义每天各时段的额度，每个 `user-id` 单独享有全额。计数账户为 `(service, api_key_hash, user_id, window_start_ms)`。同一用户换密钥、换 Service 或进入下一窗口时独立计数。轮换前为新摘要单独配置规则，新密钥从自己的余额开始。使用旧密钥已经放行的请求仍按旧摘要结算，窗口按结算时最新配置及请求开始时间确定。访问授权由前置鉴权决定。
 
 `service` 是 Envoy 请求头阶段选中的实际 Kubernetes 上游，表示为小写 `namespace/name`。例如 `outbound|8000|v1|service-1.default.svc.cluster.local` 解析为 `default/service-1`。同一 Service 的不同端口、subset 和入口域名共用 token 额度。同名 Service 位于不同命名空间时分别计数。
 
@@ -12,11 +12,15 @@
 
 - 固定 UTC+08:00，精确到分钟，按左闭右开区间匹配。跨夜窗口使用实际开始日期的配置起始时刻。例如 18:00–09:00 窗口的凌晨请求和迟到补扣均采用前一日 18:00 作为窗口起点。
 - 支持全天规则和时段空档，拒绝重叠时段、歧义时段及负数额度。全天可用单条省略起止时间的规则表达。额度 0 是有效规则。
-- 单改额度立即生效，当前累计值保留。改时段且当前有活动窗口时，旧窗口结束再切换。若切换点落在新时段中间，第一个新窗口从切换点开始；处于空档时可即时启用。规则管理端保存生效时间和历史版本。Observer 按请求开始时间选窗口，晚到事件不套用今天的时间表。配置版本不进入计数账户，调额不会清零。
+- 所有配置修改立即生效，不保存版本、历史配置或待生效安排。只调额度保留累计值；修改时段后，按新时段的自然窗口起点读取对应累计值。结算按当时最新配置，用请求开始时间定位窗口；因此尚未入账的请求可能因改时段改变窗口归属。禁用保留累计值，重新启用继续使用；删除清除规则及所有用户、所有窗口累计值，重建从零开始。
 
 ## 准入规则
 
-限流 Wasm 和采集 Wasm 按各自 `api_key_header` 有序候选配置从 Envoy 请求头取出密钥原始字节；两者应保持候选顺序一致。Authorization 使用现有 Bearer 解析，其他头直接取值。未配置或空配置不提取，详见[采集配置](gateway-collection.md#91-插件配置)。两者调用同一个 SHA-256 函数得到 `api_key_hash`，即 64 个小写十六进制字符。摘要只覆盖解析出的密钥字节，保留其大小写，计算时不加盐、不附加换行。调用方的摘要请求头和鉴权返回的 Key ID 均不参与 token 规则选择。用户维度使用调用方提供的 `user-id` 请求头，依赖调用方保证该身份真实。网关在请求头阶段固定路由选中的上游 cluster 和请求开始时间，分别用于确定 Service 和配额窗口。
+限流 Wasm 和采集 Wasm 按各自 `api_key_header` 有序候选配置从 Envoy 请求头取出密钥原始字节；两者应保持候选顺序一致。Authorization 使用现有 Bearer 解析，其他头直接取值。未配置或空配置不提取，详见[采集配置](gateway-collection.md#91-插件配置)。两者调用同一个 SHA-256 函数得到 `api_key_hash`，即 64 个小写十六进制字符。摘要只覆盖解析出的密钥字节，保留其大小写，计算时不加盐、不附加换行。调用方的摘要请求头和鉴权返回的 Key ID 均不参与 token 规则选择。
+
+用户维度按两个 Wasm 各自顶层 `user_id_header` 有序候选数组提取，两者必须保持候选及顺序一致。省略默认 `["user-id"]`，显式 `[]` 不提取；无有效候选视为缺少用户身份。头名不区分大小写，候选必须恰好出现一次；值要求非空、非纯空白、合法 UTF-8、最多 512 字节，不含控制字符（允许 Tab），保留原值、不裁剪空白。
+
+首个有效候选同时用于限流检查、采集元数据与配额扣费；采集元数据仍受大小预算约束，超限时省略，不改选其他用户。配置最多 8 个头名，不得重复或使用敏感头，`null`、非数组及非字符串元素非法；配置非法禁用插件功能，宿主读取异常跳过故障功能并放行。依赖调用方保证该身份真实。网关在请求头阶段固定路由选中的上游 cluster 和请求开始时间，分别用于确定 Service 和配额窗口。
 
 | 条件 | token 准入结果 |
 | --- | --- |
@@ -39,90 +43,83 @@
 
 SSE 采用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件。后一个候选整份替换前一个候选，两帧数值有差异无需拒绝扣减。选中帧内部的归一化结果存在矛盾，或输入输出不完整、无效时，记录原因并跳过扣减。
 
-每个观察只结算一次，用量口径为模型服务上报的输入加输出 token。合法零值保留。缓存读写、推理等明细及请求输入估算不加入结算。迟到和补扣沿用原请求窗口。Doris 批次确认成功后，写入端用内存中的结算明细异步尝试补扣。实时扣减和补扣共用 Redis 去重。队列满、Redis 请求失败或结算冲突时增加 `metering_quota_makeup_failures_total`。进程丢失内存任务后可能漏扣。
+每个观察只结算一次，用量口径为模型服务上报的输入加输出 token。合法零值保留。缓存读写、推理等明细及请求输入估算不加入结算。迟到和补扣以结算时最新规则及原请求开始时间定位窗口；规则不存在、禁用或未覆盖请求开始时刻时跳过。Doris 批次确认成功后，写入端用内存中的结算明细异步尝试补扣。实时扣减和补扣共用 Redis 去重。队列满、Redis 请求失败或结算冲突时增加 `metering_quota_makeup_failures_total`。进程丢失内存任务后可能漏扣。
 
 ## 组件和身份边界
 
 | 组件 | 输入及职责 |
 | --- | --- |
-| 前置鉴权、限流 Wasm | 前置鉴权负责访问授权。限流 Wasm 从所选 API key 原文计算摘要，读取 `user-id` 与 Envoy 的 `cluster_name`，向 token 检查发送摘要及请求上下文。 |
+| 前置鉴权、限流 Wasm | 前置鉴权负责访问授权。限流 Wasm 从所选 API key 原文计算摘要，按 `user_id_header` 提取用户身份并读取 Envoy 的 `cluster_name`，向 token 检查发送摘要及请求上下文。 |
 | Counter Service | 管理规则。解析 Envoy cluster 得到 `namespace/name`，选择规则并检查 Redis。并发检查使用同一解析规则，并将端口计入并发池。 |
-| 采集 Wasm、Observer | 采集 Wasm 在请求头阶段把计算出的摘要和同一个 Envoy cluster 随观察开始帧发送。Observer 解出 Service，按请求开始时间确定窗口。统计字段 `api_key_id` 继续使用 `customer_lookup` 返回的稳定 ID，`service_lookup` 继续为统计事件提供归属。 |
-| Redis | 提供有效规则版本、用户窗口已用量和全局观察去重。Observer 拿到已定稿的用量及账户后单笔异步直写。 |
+| 采集 Wasm、Observer | 采集 Wasm 在请求头阶段把计算出的摘要和同一个 Envoy cluster 随观察开始帧发送。Observer 解出 Service，保存身份与请求开始时间，结算时读取最新配置定位窗口。统计字段 `api_key_id` 继续使用 `customer_lookup` 返回的稳定 ID，`service_lookup` 继续为统计事件提供归属。 |
+| Redis | 提供当前规则、用户窗口已用量和全局观察去重。Observer 拿到已定稿用量后单笔异步结算。 |
 | Doris 写入端、补扣执行器 | 两种模式均在已有批次回执可见后异步补扣。Doris 保留原统计结构、统计事件和批次回执。补扣任务与结果只在进程内处理，失败通过 Prometheus 计数。Observer 直写部署无需 Kafka。 |
 
 ## 管理 API
 
-### 与并发限制的兼容契约
+两套管理 API 使用相同的请求与响应风格，但规则身份独立：并发按 `(service, port, api_key_hash)`，token 按 `(service, api_key_hash)`，不按端口区分。管理入口仅向有相应权限的受信调用方开放，使用 UTF-8 JSON。旧 `/config`、`/configs` 及摘要路径形式的 token 管理接口已移除；原始 `api_key` 字段不再被管理 API 接受。
 
-Counter Service 在现有 HTTP 服务上新增 `/token-quotas` 路由族。既有调用方继续使用[组件 README 的配置管理 API](../rate-limiter.md#配置管理-api)。兼容要求覆盖以下边界。
+| 操作 | 并发限制 | Token 限额 | 成功响应 |
+| --- | --- | --- | --- |
+| 创建、完整替换、启停 | `PUT /conn-quota` | `PUT /token-quota` | 200，`{"status":"ok"}` |
+| 查询 | `GET /conn-quota` | `GET /token-quota` | 200，规则对象；不存在返回 404 |
+| 删除 | `DELETE /conn-quota` | `DELETE /token-quota` | 200，`{"status":"deleted"}` |
+| 列表 | `GET /conn-quotas` | `GET /token-quotas` | 200，`{"configs":[],"cursor":"0"}` |
+| 用量查询 | `POST /conn-quota/usage` | `POST /token-quota/usage` | 200，用量对象 |
+| 用量重置 | 无 | `POST /token-quota/reset` | 200，`{"status":"ok"}` |
 
-| 边界 | 要求 |
-| --- | --- |
-| 旧管理客户端与导入脚本 | `PUT /config` 仍接受原始 `api_key`、`max_concurrent` 或其时段配置及 `enabled`，成功返回 200 和 `{"status":"ok"}`。旧接口沿用原字段校验、错误体、删除约束与分页；`GET /configs` 只列并发规则。ETag 及新的错误对象仅用于 token 管理接口。 |
-| 两类规则的依赖 | 端口并发独立规则仍须先有该端口的共享配置。token 规则直接按上游 Service 和 Key 摘要创建，每名用户独立计数；创建、停用或删除任一类配置都不会隐式修改另一类。 |
-| 网关启用条件 | `distributed_limit.enabled` 继续控制并发；新增独立的 `token_quota.enabled`，默认 false。省略新配置时沿用原请求路径，无 token 检查往返，也无需配额账本或 Observer。仅开启 token 时只检查 token，不申请租约。 |
-| 双策略结果 | token 明确拒绝则跳过并发申请；token 允许、未匹配或依赖故障则执行已启用的并发检查。并发 `/acquire` 只把原有 HTTP 200、`allowed=false`、`reason=limit_exceeded` 解释为策略拒绝，仍使用原可配置状态码和消息。token 的 400/429 由其独立响应契约产生。 |
-| Redis 与运行中请求 | 沿用现有前缀下的 `service:config:*`、`service:leases:*` 和 `lease:*`。token 读写使用独立的 `tq:v1:{tq}:` 子前缀。升级后已签发的租约按原 lease_id 续约、释放；重建 token 账本只处理其子前缀。 |
+GET、DELETE 身份参数放 query；PUT、用量查询及重置放 JSON。并发身份必须提供端口；token 不接受 `port`。两套 PUT 不要求条件头，不返回 ETag，不保存内部配置版本。多次写入以最后成功写入为准。
 
-### Token 规则资源
+`service` 必须为小写 `namespace/name`。`api_key_hash` 必填且匹配 `^[0-9a-f]{64}$`。并发共享规则显式使用 `SHA256("")`；token 禁止空值、缺失值和这个空 Key 摘要，返回 `400 {"error":"api_key_hash must identify a non-empty API key"}`。所有管理查询不返回明文 Key。
 
-由 Counter Service 在受控管理入口提供。沿用部署方的管理访问控制，管理写入和用户用量查询仅开放给有相应权限的调用方。HTTP 请求和响应使用 UTF-8 JSON。下文的 `{rule}` 代表路径 `/token-quotas/{namespace}/{name}/{api_key_hash}`，前两段组合成响应中的 `service: "default/service-1"`，两段都须为 1–63 字节的小写 DNS 标签。每段独立 URL 编码并解码一次，段内路径分隔符和空值返回 400。末段必须匹配 `^[0-9a-f]{64}$`，可直接复制并发管理接口 `GET /config` 或 `GET /configs` 为具体 Key 返回的 `api_key_hash`。管理 API 只接受摘要。
-
-| 操作 | 请求 | 成功响应 |
-| --- | --- | --- |
-| 创建 | `PUT {rule}`，带 `If-None-Match: *` 和完整的 `periods` | 201、规则对象、`Location` 及强 ETag。已存在（含停用）返回 412。 |
-| 替换或重新启用 | `PUT {rule}`，带上次读取的 `If-Match: "7"` 和完整的 `periods` | 200、最新规则对象及 ETag；规范化后和最新配置相同则保留版本。 |
-| 查询单条 | `GET {rule}` | 200、最新接受的配置及 ETag；从未创建返回 404。已停用仍可查询。 |
-| 停用 | `DELETE {rule}`，带 `If-Match`，无请求体 | 200、`enabled=false` 的规则对象及 ETag。立即停止限制、撤销待生效安排，保留历史版本和用量；用当前 ETag 再停用返回相同对象。 |
-| 列表 | `GET /token-quotas?limit=50&cursor=…` | 200，`{"items":[],"next_cursor":null}`。条目与 GET 规则对象格式相同，含停用项。按规则摘要字典序分页，默认 50，范围 1–200；末页游标为 null。并发修改期间各页反映各次读取时的配置。 |
-| 查询当期用户用量 | `POST {rule}/usage`，体为 `{"user_id":"alice"}` | 200、当前窗口及该用户截至查询时的已入账用量。无规则返回 404；有规则但当前无窗口，返回 `{"matched":false}`。 |
-
-**写入规则。** PUT 请求体只包含 `periods`，长度为 1–1440。每项的 `max_tokens` 为 0 到 9223372036854775807 的 JSON 整数；一般时段同时提供两个严格的 `HH:mm` 字符串，起止不能相等。全天只允许一项且同时省略 start、end。拆开跨夜区间后校验重叠，相邻边界允许相接。服务端按开始分钟排序。缺字段、未知字段、重复 JSON 键、越界及类型错误均返回 400。客户端处理大整数时应使用无损整数类型。
-
-以下示例用测试密钥 `key001`。运行 `printf '%s' key001 | sha256sum` 可得到示例中的摘要。
+### Token 规则写入与查询
 
 ```http
-PUT /token-quotas/default/service-1/e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a HTTP/1.1
+PUT /token-quota HTTP/1.1
 Content-Type: application/json
-If-None-Match: *
 
-{"periods":[{"start":"09:00","end":"18:00","max_tokens":100000},{"start":"18:00","end":"09:00","max_tokens":200000}]}
+{"service":"default/vllm-mock","api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a","enabled":true,"periods":[{"max_tokens":1000000}]}
 ```
 
-假设服务端在北京时间 2026-12-10 09:00 接受创建，响应为 201，ETag 为 `"1"`。对同一路径执行 GET 也返回如下结构。
+`enabled` 必须显式提供布尔值，`periods` 必填、长度 1–1440。每项必须提供 0 到 9223372036854775807 的整数 `max_tokens`；指定时段须同时提供严格的 `HH:mm` 起止字符串，起止不能相同。全天只允许单条同时省略起止时间。支持跨夜，相邻边界允许相接，拒绝重叠。服务端按开始分钟排序。缺字段、未知字段、重复 JSON 键、null、类型错误和越界返回 400；客户端处理大整数时须使用无损整数类型。
+
+```http
+GET /token-quota?service=default/vllm-mock&api_key_hash=e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a HTTP/1.1
+```
+
+返回 `service`、`api_key_hash`、`enabled`、`periods`，不含 revision 或生效时间。查询包含禁用规则。
+
+列表只接受 `cursor`、`limit`。默认 cursor 为 `0`、limit 为 100；limit 为正整数，是 Redis 扫描提示数量，不保证每页条数。两套接口均返回字符串 cursor；即使本页为空，也必须继续到 `"0"`。列表不是并发修改期间的快照，调用方可按规则身份去重。
+
+### 用户用量与重置
+
+用量查询和重置请求均以 `service`、`api_key_hash` 标识规则。用量查询必填 `user_id`：
 
 ```json
-{
-  "service": "default/service-1",
-  "api_key_hash": "e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a",
-  "revision": 1,
-  "enabled": true,
-  "effective_at_ms": 1796864400000,
-  "periods": [
-    {"start": "09:00", "end": "18:00", "max_tokens": 100000},
-    {"start": "18:00", "end": "09:00", "max_tokens": 200000}
-  ]
-}
+{"service":"default/vllm-mock","api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a","user_id":"alice"}
 ```
 
-**生效与并发。** 时间均为 Unix 毫秒。GET 表示最后一次接受的管理写入，`effective_at_ms` 是该版本的生效点；待切换期间实际准入仍使用旧时间表。修改比较基准是写入当时实际生效的时间表。完整替换会撤销尚未生效的旧安排，完全相同的目标配置除外。只改数额立即使用原窗口 ID；创建、重新启用或新时段开始适用时，第一个窗口从实际生效点和自然窗口起点中的较晚者开始。停用后重新启用会开始新窗口，旧窗口仍接受迟到结算。版本从 1 递增，条件检查先于相同内容判断。写入回包丢失时，调用方 GET 核对目标配置及版本再决定是否重试。
-
-例如对上例使用 `If-Match: "1"`，保留两段边界、将白天上限改为 80000，响应版本为 2。若 alice 已用 90000，则用量查询返回如下内容，她的下一次请求返回 429。
+`POST /token-quota/usage` 返回当前窗口的用量，例如：
 
 ```json
-{"matched":true,"revision":2,"window_start_ms":1796864400000,"window_end_ms":1796896800000,"max_tokens":80000,"used_tokens":90000,"remaining_tokens":0}
+{"matched":true,"window_start_ms":1796832000000,"window_end_ms":1796918400000,"max_tokens":1000000,"used_tokens":90000,"remaining_tokens":910000}
 ```
 
-**错误格式。** 管理接口统一返回 `{"error":{"code":"revision_mismatch","message":"配置版本已变化"}}` 这类对象。`code` 是稳定枚举，`message` 用于人读；不回显密钥、整份头或 Redis 连接信息。
+规则不存在返回 404；规则禁用或当前不在时段内返回 `{"matched":false}`。
 
-| HTTP | code | 调用方处理 |
-| --- | --- | --- |
-| 400 / 415 | `invalid_argument` / `unsupported_media_type` | 修正参数、时段、游标、条件头格式或请求类型。 |
-| 401 / 403 | `unauthenticated` / `forbidden` | 由管理访问层处理身份或权限。 |
-| 404 / 405 | `rule_not_found` / `method_not_allowed` | 检查路径和方法。 |
-| 428 / 412 | `precondition_required` / `revision_mismatch` | 创建用 If-None-Match，修改或停用用单一强 If-Match。版本过期或条件不成立时重新读取。对不存在的资源提交 If-Match 同样返回 412。 |
-| 503 | `quota_unavailable` | 存储或恢复状态不允许确认结果。管理查询、更新应向调用方报错。 |
+`POST /token-quota/reset` 携带 `user_id` 时清除此用户所有窗口累计值；省略时清除此规则全部用户、全部窗口累计值。显式空值、null 或空字符串不是“所有用户”，返回 400。重置保留规则及扣减去重记录，不重置 Doris 统计。已入账事件重放不会恢复已清用量；此前尚未入账的旧请求仍正常扣减。重置与单笔扣减在 Redis 中原子排序，按实际执行先后决定是否被清零。规则不存在返回 404。
+
+DELETE 清除规则和累计值，保留观察去重记录；同身份重建后尚未入账的迟到请求可按新规则扣减，不设请求时间截止线。
+
+### 两项策略和存储隔离
+
+- 并发独立规则仍要求先有该端口共享配置；token 没有共享池，也不要求先创建并发规则。
+- `distributed_limit.enabled` 和 `token_quota.enabled` 分别控制两种策略。双启用先检查 token；明确拒绝不申请并发槽，其余结果继续并发检查。每项依赖故障均按自身边界放行。
+- 本次为不兼容升级：旧规则、历史版本和累计值不迁移。新并发键空间为 `rl:conn:v2:`，新 token 账本为 `rl:tq:v2:{tq}:`。部署须重新创建规则、初始化新账本；旧键不会被新代码读取，也不会自动删除外部 Redis 数据。新版本中后续普通升级须保留当前账本。
+
+### 错误响应
+
+统一为 `{"error":"说明"}`，不回显原始 Key 或连接凭据。无效字段和身份为 400，错误方法为 405，token 不支持的媒体类型为 415。不存在的 token 规则为 404；依赖故障返回 503。并发共享配置仍被独立规则引用时删除返回 409。管理错误与业务准入拒绝分开，不能据此中断业务流。
 
 ## 内部准入 API
 
@@ -140,17 +137,17 @@ If-None-Match: *
 
 ## 结算事件契约
 
-SQLite spool 和 Kafka 投递中的 `usage_observed` 可携带 `quota_charge` 对象，表示一笔已解析或待解析的 token 用量。生成 Doris 行、`event_json` 和统计摘要前移除该对象。输入和输出均来自服务端上报，须与同一事件的上报用量一致。缺少该字段的旧事件、开始事件以及没有可扣用量的结果均不生成补扣任务。
+SQLite spool 和 Kafka 投递中的 `usage_observed` 可携带 `quota_charge` 对象，表示一笔待按最新配置结算的 token 用量。生成 Doris 行、`event_json` 和统计摘要前移除该对象。输入和输出均来自服务端上报，须与同一事件的上报用量一致。缺少该字段的旧事件、开始事件以及没有可扣用量的结果均不生成补扣任务。
 
 | 字段 | 冻结和使用时点 |
 | --- | --- |
 | `observation_id`、`request_started_at_ms` | 复用事件级值，重启或重放时沿用。 |
 | `service`、`api_key_hash`、`user_id` | 保存从请求头阶段 Envoy cluster 解析得到的 `namespace/name`、Wasm 从 Bearer 密钥计算的摘要和用户头原值。无法确定路由 Service 或缺少合法摘要、用户时跳过。 |
 | `input_tokens`、`output_tokens` | 保留非负原值，二者之和须在有符号 64 位整数范围内。 |
-| `resolution`、`rule_revision`、`window_start_ms`、`window_end_ms`、`charge_digest` | 已匹配为 `resolved`，后三类信息齐全。规则存储暂不可用时记 `pending_rule`，保留身份与用量，版本、窗口和摘要留空。已确认没有匹配规则则不生成任务。 |
+| `resolution` | 固定为 `pending_rule`，只持久化身份和定稿用量。结算时查最新配置，不冻结配置版本、窗口或扣减摘要。 |
 
 ## 账本一致性与保留
 
-准入、实时扣减与 Doris 补扣使用同一 Redis 账本。账户以规则、原始用户 ID 和窗口起点区分，规则版本变化不单独更换账户。相同观察与相同冻结明细重试只入账一次，同一观察的不同明细隔离为冲突。已用量与去重记录原子可见，整数溢出时保留原账本。账本未初始化或重建时，准入按故障放行，普通扣减等待恢复。
+准入、实时扣减与 Doris 补扣使用同一 Redis 账本。账户以规则、原始用户 ID 和窗口起点区分，调额不更换账户。相同观察与相同身份、请求开始时间及输入输出明细重试只入账一次，同一观察的不同明细隔离为冲突。已用量与去重记录原子可见，整数溢出时保留原账本。账本未初始化或重建时，准入按故障放行，普通扣减等待恢复。
 
 首版不设独立的计数或去重 TTL。窗口结束只停止新请求使用该账户。封存须覆盖 Observer 积压、两种 Doris 投递路径、待补任务和允许的重放范围；没有已验证的封存边界时继续保留。运维使用持久化、备份与禁止淘汰的 Redis；首版同槽吞吐和去重记录内存按实测验收。账本通过 Redis 持久化与备份恢复。Doris 只存统计事件，无法单独用于重建 token 配额账本。

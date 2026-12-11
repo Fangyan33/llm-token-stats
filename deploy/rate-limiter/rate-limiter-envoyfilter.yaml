@@ -61,6 +61,9 @@ spec:
                   api_key_header:
                     - x-sfe-api-key
                     - Authorization
+                  # 与采集插件保持候选顺序一致；省略默认 [user-id]，[] 不提取。
+                  user_id_header:
+                    - x-sfe-user-id
                   token_quota:
                     enabled: true
                     cluster: counter-service

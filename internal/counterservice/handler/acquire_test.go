@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/redis"
+	"github.com/alicebob/miniredis/v2"
 )
 
 func setupTestHandler(t *testing.T) (*AcquireHandler, *ReleaseHandler, *miniredis.Miniredis) {
@@ -37,7 +37,7 @@ func setupTestHandler(t *testing.T) (*AcquireHandler, *ReleaseHandler, *miniredi
 func setTestConfig(t *testing.T, client *redis.Client, service, apiKey string, limit int, enabled bool) {
 	t.Helper()
 	if apiKey != "" {
-		shared, err := client.GetConfig(context.Background(), service, 8000, "")
+		shared, err := client.GetConfig(context.Background(), service, 8000, models.HashAPIKey(""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +46,7 @@ func setTestConfig(t *testing.T, client *redis.Client, service, apiKey string, l
 		}
 	}
 	if err := client.SetConfig(context.Background(), models.RateLimitConfig{
-		Port: 8000, Service: service, APIKey: apiKey, MaxConcurrent: limit, Enabled: enabled,
+		Port: 8000, Service: service, APIKeyHash: models.HashAPIKey(apiKey), MaxConcurrent: limit, Enabled: enabled,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func setTestConfig(t *testing.T, client *redis.Client, service, apiKey string, l
 
 func testConfigKey(service, apiKey string) string {
 	sum := sha256.Sum256([]byte(apiKey))
-	return "rl:service:config:" + service + ":8000:" + hex.EncodeToString(sum[:])
+	return "rl:conn:v2:service:config:" + service + ":8000:" + hex.EncodeToString(sum[:])
 }
 
 func TestAcquireHandler_Success(t *testing.T) {

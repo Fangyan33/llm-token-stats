@@ -173,7 +173,7 @@ return cjson.encode(result)
 `
 
 	releaseScript = `-- release_with_lease.lua (ZSET model)
--- KEYS[1]: lease_key  (rl:lease:<lease_id>)
+-- KEYS[1]: lease_key  (rl:conn:v2:lease:<lease_id>)
 -- ARGV[1]: lease_id
 
 local leases_key = redis.call('GET', KEYS[1])
@@ -189,7 +189,7 @@ return cjson.encode({released = true, current_count = current})
 `
 
 	renewScript = `-- renew_with_lease.lua (ZSET model)
--- KEYS[1]: lease_key (rl:lease:<lease_id>)
+-- KEYS[1]: lease_key (rl:conn:v2:lease:<lease_id>)
 -- ARGV[1]: lease_id
 -- ARGV[2]: lease_ttl_ms
 
@@ -215,7 +215,7 @@ return cjson.encode({renewed = true})
 `
 
 	listConfigsScript = `-- list_configs.lua
--- KEYS[1]: pattern (rl:service:config:*)
+-- KEYS[1]: pattern (rl:conn:v2:service:config:*)
 -- ARGV[1]: cursor
 -- ARGV[2]: count
 

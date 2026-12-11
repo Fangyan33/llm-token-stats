@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/redis"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCorruptCandidateStopsFallback(t *testing.T) {
@@ -17,13 +17,13 @@ func TestCorruptCandidateStopsFallback(t *testing.T) {
 				t.Run(field+"/"+value+"/"+key, func(t *testing.T) {
 					s, client := setupTestRedis(t)
 					ctx := context.Background()
-					cfg := models.RateLimitConfig{Port: 8000, Service: "ai/inference", APIKey: key, MaxConcurrent: 1, Enabled: true}
+					cfg := models.RateLimitConfig{Port: 8000, Service: "ai/inference", APIKeyHash: models.HashAPIKey(key), MaxConcurrent: 1, Enabled: true}
 					if key != "" {
 						seedDisabledShared(t, client, cfg.Service)
 					}
 					require.NoError(t, client.SetConfig(ctx, cfg))
-					require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 9000, Service: "ai/inference", MaxConcurrent: 100, Enabled: true}))
-					configKey := "rl:service:config:ai/inference:8000:" + sha256Hex(key)
+					require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{APIKeyHash: models.HashAPIKey(""), Port: 9000, Service: "ai/inference", MaxConcurrent: 100, Enabled: true}))
+					configKey := "rl:conn:v2:service:config:ai/inference:8000:" + sha256Hex(key)
 					if value == "<missing>" {
 						s.HDel(configKey, field)
 					} else {
@@ -32,7 +32,7 @@ func TestCorruptCandidateStopsFallback(t *testing.T) {
 					_, err := client.Acquire(ctx, models.ServiceAcquireRequest{Port: 8000, Service: cfg.Service, APIKey: "known", TTLMS: 30000})
 					require.ErrorIs(t, err, redis.ErrInvalidConfig)
 					for _, stored := range s.Keys() {
-						require.NotContains(t, stored, "rl:lease")
+						require.NotContains(t, stored, "rl:conn:v2:lease")
 					}
 				})
 			}
@@ -47,12 +47,12 @@ func TestServiceDefaultLeaseRenewalAndRuleSwitch(t *testing.T) {
 	s.SetTime(now)
 	advance := func(d time.Duration) { now = now.Add(d); s.SetTime(now); s.FastForward(d) }
 	seedDisabledShared(t, client, "ai/inference")
-	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 8000, Service: "ai/inference", APIKey: "known", MaxConcurrent: 1, Enabled: true}))
+	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 8000, Service: "ai/inference", APIKeyHash: models.HashAPIKey("known"), MaxConcurrent: 1, Enabled: true}))
 	req := models.ServiceAcquireRequest{Port: 8000, Service: "ai/inference", APIKey: "known", TTLMS: 3000}
 	specific, err := client.Acquire(ctx, req)
 	require.NoError(t, err)
-	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 8000, Service: "ai/inference", MaxConcurrent: 1, Enabled: true}))
-	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 8000, Service: req.Service, APIKey: req.APIKey, MaxConcurrent: 1, Enabled: false}))
+	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{APIKeyHash: models.HashAPIKey(""), Port: 8000, Service: "ai/inference", MaxConcurrent: 1, Enabled: true}))
+	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 8000, Service: req.Service, APIKeyHash: models.HashAPIKey(req.APIKey), MaxConcurrent: 1, Enabled: false}))
 	defaultLease, err := client.Acquire(ctx, req)
 	require.NoError(t, err)
 	for i := 0; i < 6; i++ {
@@ -71,14 +71,14 @@ func TestServiceDefaultLeaseRenewalAndRuleSwitch(t *testing.T) {
 	advance(4 * time.Second)
 	_, err = client.Acquire(ctx, req)
 	require.NoError(t, err, "expired default lease must restore capacity")
-	require.ErrorIs(t, client.DeleteConfig(ctx, req.Service, req.Port, ""), redis.ErrSharedConfigInUse)
+	require.ErrorIs(t, client.DeleteConfig(ctx, req.Service, req.Port, models.HashAPIKey("")), redis.ErrSharedConfigInUse)
 	seedDisabledShared(t, client, req.Service)
-	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 8000, Service: req.Service, APIKey: req.APIKey, MaxConcurrent: 1, Enabled: true}))
+	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Port: 8000, Service: req.Service, APIKeyHash: models.HashAPIKey(req.APIKey), MaxConcurrent: 1, Enabled: true}))
 	fallback, err := client.Acquire(ctx, req)
 	require.NoError(t, err, "disabling shared preserves an enabled independent rule")
-	pointer, err := s.Get("rl:lease:" + fallback.LeaseID)
+	pointer, err := s.Get("rl:conn:v2:lease:" + fallback.LeaseID)
 	require.NoError(t, err)
-	require.Equal(t, "rl:service:leases:ai/inference:8000:"+sha256Hex("known"), pointer)
+	require.Equal(t, "rl:conn:v2:service:leases:ai/inference:8000:"+sha256Hex("known"), pointer)
 }
 
 func TestServiceRulePriorityDefaultsAndIdentityIsolation(t *testing.T) {
@@ -86,9 +86,9 @@ func TestServiceRulePriorityDefaultsAndIdentityIsolation(t *testing.T) {
 		t.Run(specific, func(t *testing.T) {
 			s, client := setupTestRedis(t)
 			ctx := context.Background()
-			require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Service: "ai/inference", Port: 8000, MaxConcurrent: 2, Enabled: true}))
+			require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{APIKeyHash: models.HashAPIKey(""), Service: "ai/inference", Port: 8000, MaxConcurrent: 2, Enabled: true}))
 			if specific != "absent" {
-				require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Service: "ai/inference", Port: 8000, APIKey: "known", MaxConcurrent: 1, Enabled: specific == "enabled"}))
+				require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{Service: "ai/inference", Port: 8000, APIKeyHash: models.HashAPIKey("known"), MaxConcurrent: 1, Enabled: specific == "enabled"}))
 			}
 			acquire := func(service string, port int, key string) (*redis.AcquireResult, error) {
 				return client.Acquire(ctx, models.ServiceAcquireRequest{Service: service, Port: port, APIKey: key, TTLMS: 30000})
@@ -99,16 +99,16 @@ func TestServiceRulePriorityDefaultsAndIdentityIsolation(t *testing.T) {
 			if specific == "enabled" {
 				wantKey = "known"
 			}
-			pointer, err := s.Get("rl:lease:" + first.LeaseID)
+			pointer, err := s.Get("rl:conn:v2:lease:" + first.LeaseID)
 			require.NoError(t, err)
-			require.Equal(t, "rl:service:leases:ai/inference:8000:"+sha256Hex(wantKey), pointer)
+			require.Equal(t, "rl:conn:v2:service:leases:ai/inference:8000:"+sha256Hex(wantKey), pointer)
 			if specific == "enabled" {
 				for _, key := range []string{"known", "unknown"} {
 					shared, err := acquire("ai/inference", 8000, key)
 					require.NoError(t, err)
-					pointer, err := s.Get("rl:lease:" + shared.LeaseID)
+					pointer, err := s.Get("rl:conn:v2:lease:" + shared.LeaseID)
 					require.NoError(t, err)
-					require.Equal(t, "rl:service:leases:ai/inference:8000:"+sha256Hex(""), pointer)
+					require.Equal(t, "rl:conn:v2:service:leases:ai/inference:8000:"+sha256Hex(""), pointer)
 				}
 				_, err = acquire("ai/inference", 8000, "known")
 				require.ErrorIs(t, err, redis.ErrLimitExceeded)
@@ -118,7 +118,7 @@ func TestServiceRulePriorityDefaultsAndIdentityIsolation(t *testing.T) {
 				_, err = acquire("ai/inference", 8000, "other")
 				require.ErrorIs(t, err, redis.ErrLimitExceeded)
 			}
-			for _, other := range []models.RateLimitConfig{{Service: "ai/inference", Port: 9000, MaxConcurrent: 1, Enabled: true}, {Service: "other/inference", Port: 8000, MaxConcurrent: 1, Enabled: true}, {Service: "ai/another", Port: 8000, MaxConcurrent: 1, Enabled: true}} {
+			for _, other := range []models.RateLimitConfig{{Service: "ai/inference", Port: 9000, APIKeyHash: models.HashAPIKey(""), MaxConcurrent: 1, Enabled: true}, {Service: "other/inference", Port: 8000, APIKeyHash: models.HashAPIKey(""), MaxConcurrent: 1, Enabled: true}, {Service: "ai/another", Port: 8000, APIKeyHash: models.HashAPIKey(""), MaxConcurrent: 1, Enabled: true}} {
 				require.NoError(t, client.SetConfig(ctx, other))
 				res, err := acquire(other.Service, other.Port, "")
 				require.NoError(t, err)

@@ -273,6 +273,8 @@ Kafka 模式按分区连续提交 offset。原始或拒收记录、冲突标记�
 
 例如配置 `["x-api-key", "Authorization"]` 时，依次选择首个合法候选。缺失、重复或非法值跳过并尝试下一个；`Authorization` 只接受 Bearer（方案名不区分大小写，允许多个分隔空格），剥离前缀后取 token。其他头直接取原值，不 trim、不去 Bearer。所有 token 要求 1–4096 字节、可见 ASCII 且不含逗号或空白；不截断。无合法值时沿用未传 API key 的处理，不新增业务拒绝。两个插件应配置相同候选和顺序，以保证采集、并发及 Token 配额使用同一密钥。配置非法时沿用插件配置故障放行。
 
+`user_id_header` 为有序用户请求头数组，省略默认 `["user-id"]`，显式 `[]` 不提取，`null` 非法。最多 8 个 HTTP token 头名，不区分大小写且不得重复，禁止敏感头（如 Authorization、Cookie、x-api-key）。按顺序选择首个恰好出现一次且有效的值：非空、非纯空白、合法 UTF-8、最多 512 字节，不含除 Tab 外的控制字符；保留原值，不裁剪空白。重复或非法候选跳过，无有效候选时用户身份缺失。采集元数据和配额扣费复用本次选择；元数据超出预算时省略，不切换为其他用户。限流 Wasm 顶层同名配置必须保持相同候选和顺序，发行包两端显式设置 `["x-sfe-user-id"]`。宿主读头异常时不生成扣费身份，业务继续转发。
+
 当前旧 request/rewrite、callback_max、per-stream/root 预算字段已删除，严格拒绝旧配置。部署 YAML 使用 block YAML，不嵌套整段 JSON 字符串。
 
 ### 9.2 Observer 和 Consumer 配置契约

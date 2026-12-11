@@ -8,8 +8,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
+	"github.com/redis/go-redis/v9"
 )
 
 var (
@@ -106,7 +106,7 @@ func (c *Client) Close() error {
 
 // Key 返回带前缀的完整 key
 func (c *Client) Key(subKey string) string {
-	return c.prefix + subKey
+	return c.prefix + "conn:v2:" + subKey
 }
 
 func hashAPIKey(apiKey string) string {

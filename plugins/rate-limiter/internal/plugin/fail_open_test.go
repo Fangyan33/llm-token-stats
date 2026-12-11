@@ -13,7 +13,7 @@ import (
 )
 
 func TestInvalidPluginConfigurationStartsInBypassMode(t *testing.T) {
-	for _, cfg := range []string{"", "{", `accepted_request_hosts: ["*."]`} {
+	for _, cfg := range []string{"", "{", `accepted_request_hosts: ["*."]`, `user_id_header: null`, `user_id_header: [Authorization]`, `user_id_header: user-id`} {
 		t.Run(cfg, func(t *testing.T) {
 			host, reset := proxytest.NewHostEmulator(proxytest.NewEmulatorOption().
 				WithVMContext(NewVMContext()).WithPluginConfiguration([]byte(cfg)))

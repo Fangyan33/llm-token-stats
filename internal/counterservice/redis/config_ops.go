@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-	goredis "github.com/redis/go-redis/v9"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
+	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 var (
@@ -31,7 +31,7 @@ func (c *Client) SetConfig(ctx context.Context, cfg models.RateLimitConfig) erro
 		return err
 	}
 
-	key := c.configKey(cfg.Service, cfg.Port, hashAPIKey(cfg.APIKey))
+	key := c.configKey(cfg.Service, cfg.Port, cfg.APIKeyHash)
 	fields := map[string]interface{}{
 		"periods":    string(periods),
 		"enabled":    strconv.FormatBool(cfg.Enabled),
@@ -48,7 +48,7 @@ func (c *Client) SetConfig(ctx context.Context, cfg models.RateLimitConfig) erro
 			pipe.HDel(ctx, key, "description")
 		}
 	}
-	if cfg.APIKey == "" {
+	if cfg.APIKeyHash == hashAPIKey("") {
 		_, err := c.rdb.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
 			write(pipe)
 			return nil
@@ -57,7 +57,7 @@ func (c *Client) SetConfig(ctx context.Context, cfg models.RateLimitConfig) erro
 	}
 
 	shared := c.configKey(cfg.Service, cfg.Port, hashAPIKey(""))
-	version := c.configWriteVersionKey(cfg.Service, cfg.Port)
+	children := c.configChildrenKey(cfg.Service, cfg.Port)
 	return c.watchConfig(ctx, func(tx *goredis.Tx) error {
 		exists, err := tx.Exists(ctx, shared).Result()
 		if err != nil {
@@ -71,17 +71,24 @@ func (c *Client) SetConfig(ctx context.Context, cfg models.RateLimitConfig) erro
 		if _, err := tx.HGetAll(ctx, key).Result(); err != nil {
 			return err
 		}
+		kind, err := tx.Type(ctx, children).Result()
+		if err != nil {
+			return err
+		}
+		if kind != "none" && kind != "set" {
+			return fmt.Errorf("invalid child rule index type")
+		}
 		_, err = tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
 			write(pipe)
-			pipe.Set(ctx, version, uuid.NewString(), 0)
+			pipe.SAdd(ctx, children, cfg.APIKeyHash)
 			return nil
 		})
 		return err
-	}, shared, key)
+	}, shared, key, children)
 }
 
-func (c *Client) configWriteVersionKey(service string, port int) string {
-	return c.Key(fmt.Sprintf("service:config-version:%s:%d", service, port))
+func (c *Client) configChildrenKey(service string, port int) string {
+	return c.Key(fmt.Sprintf("service:config-children:%s:%d", service, port))
 }
 
 func (c *Client) watchConfig(ctx context.Context, fn func(*goredis.Tx) error, keys ...string) error {
@@ -98,11 +105,14 @@ func (c *Client) watchConfig(ctx context.Context, fn func(*goredis.Tx) error, ke
 }
 
 // GetConfig 获取单个配置
-func (c *Client) GetConfig(ctx context.Context, service string, port int, apiKey string) (*models.ConfigView, error) {
+func (c *Client) GetConfig(ctx context.Context, service string, port int, apiKeyHash string) (*models.ConfigView, error) {
+	if !credentials.ValidAPIKeyHash(apiKeyHash) {
+		return nil, fmt.Errorf("invalid api_key_hash")
+	}
 	if err := models.ValidateService(service, port); err != nil {
 		return nil, err
 	}
-	key := c.configKey(service, port, hashAPIKey(apiKey))
+	key := c.configKey(service, port, apiKeyHash)
 
 	result, err := c.rdb.HGetAll(ctx, key).Result()
 	if err != nil {
@@ -112,7 +122,7 @@ func (c *Client) GetConfig(ctx context.Context, service string, port int, apiKey
 		return nil, nil // 不存在返回 nil
 	}
 
-	return configView(service, port, hashAPIKey(apiKey), result)
+	return configView(service, port, apiKeyHash, result)
 }
 
 func configView(service string, port int, hash string, fields map[string]string) (*models.ConfigView, error) {
@@ -141,19 +151,27 @@ func configView(service string, port int, hash string, fields map[string]string)
 }
 
 // DeleteConfig 删除指定配置
-func (c *Client) DeleteConfig(ctx context.Context, service string, port int, apiKey string) error {
+func (c *Client) DeleteConfig(ctx context.Context, service string, port int, apiKeyHash string) error {
+	if !credentials.ValidAPIKeyHash(apiKeyHash) {
+		return fmt.Errorf("invalid api_key_hash")
+	}
 	if err := models.ValidateService(service, port); err != nil {
 		return err
 	}
-	key := c.configKey(service, port, hashAPIKey(apiKey))
-	if apiKey != "" {
-		return c.rdb.Del(ctx, key).Err()
+	key := c.configKey(service, port, apiKeyHash)
+	if apiKeyHash != hashAPIKey("") {
+		_, err := c.rdb.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			pipe.Del(ctx, key)
+			pipe.SRem(ctx, c.configChildrenKey(service, port), apiKeyHash)
+			return nil
+		})
+		return err
 	}
 
-	version := c.configWriteVersionKey(service, port)
+	children := c.configChildrenKey(service, port)
 	return c.watchConfig(ctx, func(tx *goredis.Tx) error {
 		// Scan also catches rules written before the shared-rule prerequisite.
-		// Any concurrent independent write changes version and invalidates EXEC.
+		// Any concurrent independent creation changes children and invalidates EXEC.
 		pattern := redisGlobLiteral(c.configKey(service, port, "")) + "*"
 		iter := tx.Scan(ctx, 0, pattern, 100).Iterator()
 		for iter.Next(ctx) {
@@ -165,11 +183,11 @@ func (c *Client) DeleteConfig(ctx context.Context, service string, port int, api
 			return err
 		}
 		_, err := tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
-			pipe.Del(ctx, key, version)
+			pipe.Del(ctx, key, children)
 			return nil
 		})
 		return err
-	}, key, version)
+	}, key, children)
 }
 
 var globEscaper = strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[", "]", "\\]")

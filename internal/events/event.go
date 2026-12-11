@@ -13,7 +13,6 @@ import (
 	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
 	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
-	q "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
 	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
 	"math"
 	"sort"
@@ -312,12 +311,5 @@ func validQuota(e *Event) bool {
 	if _, conflict := Status(e.Usage); conflict || e.UsageStatus == "conflict" {
 		return false
 	}
-	if c.Resolution == "pending_rule" {
-		return c.Revision == 0 && c.StartMS == 0 && c.EndMS == 0 && c.ChargeDigest == ""
-	}
-	if c.Resolution != "resolved" || c.Revision <= 0 || c.StartMS <= 0 || c.StartMS > e.RequestStartedAtMs || c.EndMS <= e.RequestStartedAtMs {
-		return false
-	}
-	expected := c.Resolve(q.Window{Revision: c.Revision, StartMS: c.StartMS, EndMS: c.EndMS}, e.RequestStartedAtMs)
-	return expected.ChargeDigest == c.ChargeDigest
+	return c.Resolution == "pending_rule"
 }

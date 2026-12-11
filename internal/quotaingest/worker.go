@@ -17,12 +17,6 @@ func RunRealtime(ctx context.Context, s *tokenquota.Store, jobs <-chan tokenquot
 			return
 		case job := <-jobs:
 			request, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-			if job.ResolveOnly != nil {
-				charge, matched, err := s.Resolve(request, job.Charge, job.StartedMS)
-				job.ResolveOnly <- tokenquota.Resolution{Charge: charge, Matched: matched, Err: err}
-				cancel()
-				continue
-			}
 			status, err := s.Settle(request, job)
 			cancel()
 			if err != nil || (status != "no_rule" && status != "applied" && status != "already_applied") {

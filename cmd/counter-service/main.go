@@ -46,8 +46,9 @@ func main() {
 	mux.Handle("/acquire", acquireHandler)
 	mux.Handle("/release", releaseHandler)
 	mux.Handle("/renew", handler.NewRenewHandler(client))
-	mux.Handle("/config", configHandler)
-	mux.Handle("/configs", configHandler)
+	mux.Handle("/conn-quota", configHandler)
+	mux.Handle("/conn-quota/usage", configHandler)
+	mux.Handle("/conn-quotas", configHandler)
 	handler.RegisterTokenQuota(mux, tokenquota.NewStore(client.Rdb(), keyPrefix), clusterDomain)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

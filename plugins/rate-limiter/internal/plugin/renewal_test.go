@@ -273,10 +273,10 @@ func testLongRequestThroughCounterService(t *testing.T, defaultOnly bool) {
 	if defaultOnly {
 		apiKey = ""
 	} else {
-		require.NoError(t, client.SetConfig(context.Background(), models.RateLimitConfig{Service: "ai/inference", Port: 8000}))
+		require.NoError(t, client.SetConfig(context.Background(), models.RateLimitConfig{APIKeyHash: models.HashAPIKey(""), Service: "ai/inference", Port: 8000}))
 	}
 	require.NoError(t, client.SetConfig(context.Background(), models.RateLimitConfig{
-		Service: "ai/inference", Port: 8000, APIKey: apiKey, MaxConcurrent: 1, Enabled: true,
+		Service: "ai/inference", Port: 8000, APIKeyHash: models.HashAPIKey(apiKey), MaxConcurrent: 1, Enabled: true,
 	}))
 	mux := http.NewServeMux()
 	mux.Handle("/acquire", handler.NewAcquireHandler(client))

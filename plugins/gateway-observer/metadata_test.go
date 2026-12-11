@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/binary"
+	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	pb "github.com/Fangyan33/llm-token-stats/gen/observation/v1"
 	w "github.com/Fangyan33/llm-token-stats/pkg/observationwire"
@@ -66,6 +69,10 @@ func TestRequestHeaderSnapshots(t *testing.T) {
 		{"empty", []string{"x-user", "user-id"}, [][2]string{{"x-user", ""}, {"user-id", "fallback"}}, "fallback"},
 		{"long", []string{"x-user", "user-id"}, [][2]string{{"x-user", strings.Repeat("x", 513)}, {"user-id", "fallback"}}, "fallback"},
 		{"duplicate", []string{"x-user", "user-id"}, [][2]string{{"x-user", "a"}, {"x-user", "b"}, {"user-id", "fallback"}}, "fallback"},
+		{"whitespace", []string{"x-user", "user-id"}, [][2]string{{"x-user", " \t"}, {"user-id", "fallback"}}, "fallback"},
+		{"control", []string{"x-user", "user-id"}, [][2]string{{"x-user", "a\x7fb"}, {"user-id", "fallback"}}, "fallback"},
+		{"invalid_utf8", []string{"x-user", "user-id"}, [][2]string{{"x-user", "\xff"}, {"user-id", "fallback"}}, "fallback"},
+		{"preserve", []string{"x-user"}, [][2]string{{"X-USER", " 用户\t "}}, " 用户\t "},
 		{"disabled", []string{}, [][2]string{{"user-id", "ignored"}}, ""},
 		{"none", []string{"missing"}, nil, ""},
 	} {
@@ -77,8 +84,19 @@ func TestRequestHeaderSnapshots(t *testing.T) {
 				}
 				c["extra_request_headers"] = []string{"X-Team", "x-repeat", "missing"}
 			})
+			var started [8]byte
+			binary.LittleEndian.PutUint64(started[:], uint64(time.Now().UnixNano()))
+			if err := h.SetProperty([]string{"request", "time"}, started[:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.SetProperty([]string{"cluster_name"}, []byte("outbound|8081||model.test.svc.cluster.local")); err != nil {
+				t.Fatal(err)
+			}
 			id := h.InitializeHttpContext()
-			headers := append([][2]string{{":method", "POST"}, {":path", "/v1/chat/completions"}, {":authority", "model.example.invalid"}, {"user-agent", "sdk/1.0"}, {"x-team", "team-a"}, {"x-repeat", "one"}, {"x-repeat", "two"}}, tc.headers...)
+			headers := append([][2]string{{":method", "POST"}, {":path", "/v1/chat/completions"}, {":authority", "model.example.invalid"}, {"authorization", "Bearer test-key"}, {"user-agent", "sdk/1.0"}, {"x-team", "team-a"}, {"x-repeat", "one"}, {"x-repeat", "two"}}, tc.headers...)
+			for i := range headers {
+				headers[i][0] = strings.ToLower(headers[i][0])
+			}
 			if h.CallOnRequestHeaders(id, headers, true) != types.ActionContinue {
 				t.Fatal("business blocked")
 			}
@@ -92,6 +110,14 @@ func TestRequestHeaderSnapshots(t *testing.T) {
 				t.Fatal("invalid wire")
 			}
 			st := f.GetStart()
+			identity := st.GetQuotaIdentity()
+			if tc.want == "" {
+				if identity != nil {
+					t.Fatal("unexpected quota identity")
+				}
+			} else if identity == nil || identity.UserId != tc.want || identity.ApiKeyHash != credentials.HashAPIKey([]byte("test-key")) {
+				t.Fatalf("quota identity differs from metadata: %v", identity)
+			}
 			if st.GetUserId() != tc.want || st.GetUserAgent() != "sdk/1.0" || !reflect.DeepEqual(st.RequestHeaders, map[string]string{"x-team": "team-a", "x-repeat": "one,two"}) {
 				t.Fatalf("snapshot mismatch: uid=%q agent=%q extra=%v", st.GetUserId(), st.GetUserAgent(), st.RequestHeaders)
 			}

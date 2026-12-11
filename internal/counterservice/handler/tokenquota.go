@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	quota "github.com/Fangyan33/llm-token-stats/internal/tokenquota"
-	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
 	q "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
 	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
@@ -25,161 +23,142 @@ type TokenQuotaHandler struct {
 
 func RegisterTokenQuota(mux *http.ServeMux, store *quota.Store, domain string) {
 	h := &TokenQuotaHandler{store: store, domain: domain}
+	mux.HandleFunc("/token-quota", h.rule)
 	mux.HandleFunc("/token-quotas", h.list)
+	mux.HandleFunc("/token-quota/usage", h.usage)
+	mux.HandleFunc("/token-quota/reset", h.reset)
 	mux.HandleFunc(q.CheckPath, h.check)
-	mux.HandleFunc("/token-quotas/{namespace}/{name}/{hash}", h.rule)
-	mux.HandleFunc("/token-quotas/{namespace}/{name}/{hash}/usage", h.usage)
 }
-
 func quotaJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
-
-func quotaError(w http.ResponseWriter, status int, code string) {
-	quotaJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": code}})
+func quotaError(w http.ResponseWriter, status int, message string) {
+	quotaJSON(w, status, map[string]string{"error": message})
 }
-
 func quotaStoreError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, quota.ErrNotFound):
-		quotaError(w, 404, "rule_not_found")
-	case errors.Is(err, quota.ErrRevision):
-		quotaError(w, 412, "revision_mismatch")
-	default:
-		quotaError(w, 503, "quota_unavailable")
+	if errors.Is(err, quota.ErrNotFound) {
+		quotaError(w, 404, "rule not found")
+	} else {
+		quotaError(w, 503, "quota unavailable")
 	}
 }
-
 func quotaBody(w http.ResponseWriter, r *http.Request, value any) bool {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
-		quotaError(w, 415, "unsupported_media_type")
+		quotaError(w, 415, "unsupported media type")
 		return false
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<10))
-	if err != nil || strictjson.Decode(data, value) != nil {
-		quotaError(w, 400, "invalid_argument")
+	if err != nil {
+		quotaError(w, 400, "invalid request body")
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		quotaError(w, 400, "request must be a JSON object")
+		return false
+	}
+	for _, field := range fields {
+		if string(field) == "null" {
+			quotaError(w, 400, "fields must not be null")
+			return false
+		}
+	}
+	if err := strictjson.Decode(data, value); err != nil {
+		quotaError(w, 400, "invalid request body")
 		return false
 	}
 	return true
 }
-
-func quotaID(w http.ResponseWriter, r *http.Request) (string, string, bool) {
-	service := r.PathValue("namespace") + "/" + r.PathValue("name")
-	hash := r.PathValue("hash")
-	if upstreamservice.ValidateService(service, 1) != nil || !credentials.ValidAPIKeyHash(hash) || r.URL.RawQuery != "" {
-		quotaError(w, 400, "invalid_argument")
-		return "", "", false
+func tokenIdentity(service, hash string) error {
+	if upstreamservice.ValidateService(service, 1) != nil {
+		return errors.New("service must use namespace/name")
 	}
-	return service, hash, true
+	if hash == "" || hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		return errors.New("api_key_hash must identify a non-empty API key")
+	}
+	if !quota.ValidKeyHash(hash) {
+		return errors.New("api_key_hash must be 64 lowercase hexadecimal characters")
+	}
+	return nil
 }
-
-func quotaVersion(w http.ResponseWriter, r *http.Request) (int64, bool) {
-	match, none := r.Header.Values("If-Match"), r.Header.Values("If-None-Match")
-	if len(match) == 0 && len(none) == 0 {
-		quotaError(w, 428, "precondition_required")
-		return 0, false
+func tokenQuery(r *http.Request) (string, string, error) {
+	if err := validateQuery(r, []string{"service", "api_key_hash"}); err != nil {
+		return "", "", err
 	}
-	if len(none) == 1 && none[0] == "*" && len(match) == 0 && r.Method == http.MethodPut {
-		return 0, true
-	}
-	if len(match) == 1 && len(none) == 0 && len(match[0]) >= 3 {
-		raw := match[0]
-		v, err := strconv.ParseInt(raw[1:len(raw)-1], 10, 64)
-		if err == nil && v > 0 && fmt.Sprintf("%q", strconv.FormatInt(v, 10)) == raw {
-			return v, true
-		}
-	}
-	quotaError(w, 400, "invalid_argument")
-	return 0, false
+	service, hash := r.URL.Query().Get("service"), r.URL.Query().Get("api_key_hash")
+	return service, hash, tokenIdentity(service, hash)
 }
-
 func (h *TokenQuotaHandler) rule(w http.ResponseWriter, r *http.Request) {
-	service, hash, ok := quotaID(w, r)
-	if !ok {
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
-	var result q.Rule
-	var err error
-	status := 200
 	switch r.Method {
-	case http.MethodGet:
-		result, err = h.store.Get(ctx, q.Digest(service, hash))
-	case http.MethodPut, http.MethodDelete:
-		expected, ok := quotaVersion(w, r)
-		if !ok {
+	case http.MethodPut:
+		if err := validateQuery(r, nil); err != nil {
+			quotaError(w, 400, err.Error())
 			return
 		}
-		target := q.Rule{Service: service, APIKeyHash: hash, Enabled: r.Method == http.MethodPut}
-		if target.Enabled {
-			var body struct {
-				Periods []struct {
-					Start json.RawMessage `json:"start"`
-					End   json.RawMessage `json:"end"`
-					Limit *int64          `json:"max_tokens"`
-				} `json:"periods"`
-			}
-			if !quotaBody(w, r, &body) {
+		var input struct {
+			Service string     `json:"service"`
+			Hash    string     `json:"api_key_hash"`
+			Enabled *bool      `json:"enabled"`
+			Periods []q.Period `json:"periods"`
+		}
+		if !quotaBody(w, r, &input) {
+			return
+		}
+		if err := tokenIdentity(input.Service, input.Hash); err != nil {
+			quotaError(w, 400, err.Error())
+			return
+		}
+		if input.Enabled == nil {
+			quotaError(w, 400, "enabled is required and must be a boolean")
+			return
+		}
+		if err := q.NormalizePeriods(input.Periods); err != nil {
+			quotaError(w, 400, err.Error())
+			return
+		}
+		if err := h.store.Write(ctx, q.Rule{Service: input.Service, APIKeyHash: input.Hash, Enabled: *input.Enabled, Periods: input.Periods}); err != nil {
+			quotaStoreError(w, err)
+			return
+		}
+		quotaJSON(w, 200, map[string]string{"status": "ok"})
+	case http.MethodGet, http.MethodDelete:
+		service, hash, err := tokenQuery(r)
+		if err != nil {
+			quotaError(w, 400, err.Error())
+			return
+		}
+		if r.Method == http.MethodDelete {
+			if err := h.store.Delete(ctx, service, hash); err != nil {
+				quotaStoreError(w, err)
 				return
 			}
-			for _, p := range body.Periods {
-				var period q.Period
-				if p.Limit == nil || ((p.Start == nil) != (p.End == nil)) ||
-					(p.Start != nil && (json.Unmarshal(p.Start, &period.Start) != nil || json.Unmarshal(p.End, &period.End) != nil || period.Start == "" || period.End == "")) {
-					quotaError(w, 400, "invalid_argument")
-					return
-				}
-				period.MaxTokens = *p.Limit
-				target.Periods = append(target.Periods, period)
-			}
-			if q.NormalizePeriods(target.Periods) != nil {
-				quotaError(w, 400, "invalid_argument")
-				return
-			}
+			quotaJSON(w, 200, map[string]string{"status": "deleted"})
+			return
 		}
-		result, err = h.store.Write(ctx, target, expected)
-		if err == nil && expected == 0 {
-			status = 201
-			w.Header().Set("Location", r.URL.EscapedPath())
+		result, err := h.store.Get(ctx, q.Digest(service, hash))
+		if err != nil {
+			quotaStoreError(w, err)
+			return
 		}
+		quotaJSON(w, 200, result)
 	default:
 		w.Header().Set("Allow", "GET, PUT, DELETE")
-		quotaError(w, 405, "method_not_allowed")
-		return
+		quotaError(w, 405, "method not allowed")
 	}
-	if err != nil {
-		quotaStoreError(w, err)
-		return
-	}
-	w.Header().Set("ETag", fmt.Sprintf("%q", strconv.FormatInt(result.Revision, 10)))
-	quotaJSON(w, status, result)
 }
-
 func (h *TokenQuotaHandler) list(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		quotaError(w, 405, "method_not_allowed")
+		quotaError(w, 405, "method not allowed")
 		return
 	}
-	if validateQuery(r, []string{"cursor", "limit"}) != nil {
-		quotaError(w, 400, "invalid_argument")
-		return
-	}
-	limit := int64(50)
-	cursor := r.URL.Query().Get("cursor")
-	if r.URL.Query().Has("limit") {
-		var err error
-		limit, err = strconv.ParseInt(r.URL.Query().Get("limit"), 10, 64)
-		if err != nil || limit < 1 || limit > 200 {
-			quotaError(w, 400, "invalid_argument")
-			return
-		}
-	}
-	if r.URL.Query().Has("cursor") && !credentials.ValidAPIKeyHash(cursor) {
-		quotaError(w, 400, "invalid_argument")
+	cursor, limit, err := pagination(r)
+	if err != nil {
+		quotaError(w, 400, err.Error())
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
@@ -189,26 +168,42 @@ func (h *TokenQuotaHandler) list(w http.ResponseWriter, r *http.Request) {
 		quotaStoreError(w, err)
 		return
 	}
-	quotaJSON(w, 200, map[string]any{"items": items, "next_cursor": next})
+	quotaJSON(w, 200, map[string]any{"configs": items, "cursor": next})
 }
 
-func (h *TokenQuotaHandler) usage(w http.ResponseWriter, r *http.Request) {
+type tokenUsageRequest struct {
+	Service string  `json:"service"`
+	Hash    string  `json:"api_key_hash"`
+	User    *string `json:"user_id"`
+}
+
+func readTokenUsage(w http.ResponseWriter, r *http.Request, requireUser bool) (tokenUsageRequest, bool) {
+	var input tokenUsageRequest
 	if r.Method != http.MethodPost {
-		quotaError(w, 405, "method_not_allowed")
-		return
+		quotaError(w, 405, "method not allowed")
+		return input, false
 	}
-	service, hash, ok := quotaID(w, r)
-	if !ok {
-		return
-	}
-	var input struct {
-		User string `json:"user_id"`
+	if err := validateQuery(r, nil); err != nil {
+		quotaError(w, 400, err.Error())
+		return input, false
 	}
 	if !quotaBody(w, r, &input) {
-		return
+		return input, false
 	}
-	if input.User == "" || len(input.User) > 512 {
-		quotaError(w, 400, "invalid_argument")
+	if err := tokenIdentity(input.Service, input.Hash); err != nil {
+		quotaError(w, 400, err.Error())
+		return input, false
+	}
+	// An explicit empty user is invalid, never an alias for reset-all.
+	if (requireUser && input.User == nil) || (input.User != nil && (*input.User == "" || len(*input.User) > 512)) {
+		quotaError(w, 400, "user_id must contain 1 to 512 bytes")
+		return input, false
+	}
+	return input, true
+}
+func (h *TokenQuotaHandler) usage(w http.ResponseWriter, r *http.Request) {
+	input, ok := readTokenUsage(w, r, true)
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
@@ -218,7 +213,7 @@ func (h *TokenQuotaHandler) usage(w http.ResponseWriter, r *http.Request) {
 		quotaStoreError(w, err)
 		return
 	}
-	result, err := h.store.Usage(ctx, service, hash, input.User, now, true)
+	result, err := h.store.Usage(ctx, input.Service, input.Hash, *input.User, now, true)
 	if err != nil {
 		quotaStoreError(w, err)
 		return
@@ -228,6 +223,45 @@ func (h *TokenQuotaHandler) usage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	quotaJSON(w, 200, result)
+}
+func (h *TokenQuotaHandler) reset(w http.ResponseWriter, r *http.Request) {
+	input, ok := readTokenUsage(w, r, false)
+	if !ok {
+		return
+	}
+	user := ""
+	if input.User != nil {
+		user = *input.User
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	if err := h.store.Reset(ctx, input.Service, input.Hash, user); err != nil {
+		quotaStoreError(w, err)
+		return
+	}
+	quotaJSON(w, 200, map[string]string{"status": "ok"})
+}
+
+func pagination(r *http.Request) (uint64, int64, error) {
+	if err := validateQuery(r, []string{"cursor", "limit"}); err != nil {
+		return 0, 0, err
+	}
+	cursor := uint64(0)
+	limit := int64(100)
+	var err error
+	if r.URL.Query().Has("cursor") {
+		cursor, err = strconv.ParseUint(r.URL.Query().Get("cursor"), 10, 64)
+		if err != nil || strconv.FormatUint(cursor, 10) != r.URL.Query().Get("cursor") {
+			return 0, 0, errors.New("cursor must be an unsigned integer")
+		}
+	}
+	if r.URL.Query().Has("limit") {
+		limit, err = strconv.ParseInt(r.URL.Query().Get("limit"), 10, 64)
+		if err != nil || limit < 1 {
+			return 0, 0, errors.New("limit must be a positive integer")
+		}
+	}
+	return cursor, limit, nil
 }
 
 func (h *TokenQuotaHandler) check(w http.ResponseWriter, r *http.Request) {
@@ -239,7 +273,7 @@ func (h *TokenQuotaHandler) check(w http.ResponseWriter, r *http.Request) {
 	if !quotaBody(w, r, &input) {
 		return
 	}
-	if !credentials.ValidAPIKeyHash(input.APIKeyHash) || input.StartedMS <= 0 || input.StartedMS > 253402300799999 ||
+	if !quota.ValidKeyHash(input.APIKeyHash) || input.StartedMS <= 0 || input.StartedMS > 253402300799999 ||
 		len(input.UserID) > 512 || len(input.UpstreamCluster) > 1024 || r.URL.RawQuery != "" {
 		quotaError(w, 400, "invalid_argument")
 		return

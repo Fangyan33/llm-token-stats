@@ -58,6 +58,23 @@ func Value(s string, max int) bool {
 	return true
 }
 
+// UserID selects the first valid, uniquely present candidate without changing its value.
+func UserID(headers [][2]string, names []string) string {
+	for _, name := range names {
+		count, value := 0, ""
+		for _, pair := range headers {
+			if strings.EqualFold(pair[0], name) {
+				count++
+				value = pair[1]
+			}
+		}
+		if count == 1 && Value(value, MaxUserID) {
+			return value
+		}
+	}
+	return ""
+}
+
 // quotedSize matches encoding/json, including HTML and U+2028/U+2029 escapes,
 // without reflection or allocating a serialization inside the Wasm callback.
 func quotedSize(s string) int {

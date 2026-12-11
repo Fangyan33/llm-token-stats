@@ -916,6 +916,12 @@ func (h *httpContext) OnDelete() {
 }
 func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, adapter, ct, enc string) []byte {
 	var quota []byte
+	var user string
+	if len(h.cfg.UserIDHeader) > 0 {
+		if headers, err := proxywasm.GetHttpRequestHeaders(); err == nil {
+			user = requestmeta.UserID(headers, h.cfg.UserIDHeader)
+		}
+	}
 	var upstream string
 	started := now.UnixMilli()
 	routeCluster := property("cluster_name")
@@ -938,10 +944,9 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 	})
 	if len(apiKey) > 0 {
 		b = w.Bytes(b, 17, apiKey)
-		user, err := proxywasm.GetProperty([]string{"request", "headers", "user-id"})
-		if upstream != "" && err == nil && requestmeta.Value(string(user), requestmeta.MaxUserID) {
+		if upstream != "" && user != "" {
 			quota = w.String(nil, 1, credentials.HashAPIKey(apiKey))
-			quota = w.String(quota, 2, string(user))
+			quota = w.String(quota, 2, user)
 			b = w.Bytes(b, 23, quota)
 			b = w.String(b, 24, upstream)
 		}
@@ -976,7 +981,7 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 		clear(value)
 	}
 	// Start is always the first frame in a new observation stream.
-	return h.requestMetadata(b, 1)
+	return h.requestMetadata(b, 1, user)
 }
 
 // Istio cluster names contain '|', which is not a valid HTTP/2 authority for Go gRPC.
@@ -993,34 +998,19 @@ func grpcUpstream(cluster string) []byte {
 
 // requestMetadata appends optional fields only while both budgets allow them.
 // Failed optional reads never drop the existing Start or pause business traffic.
-func (h *httpContext) requestMetadata(b []byte, seq uint64) []byte {
+func (h *httpContext) requestMetadata(b []byte, seq uint64, user string) []byte {
 	var uid, agent *string
 	extras := map[string]string{}
 	fits := func(next []byte) bool {
 		return len(w.Frame(seq, 10, next)) <= int(h.cfg.MetadataMaxBytes) && requestmeta.JSONSize(uid, agent, extras) <= requestmeta.MaxJSONBytes
 	}
-	if len(h.cfg.UserIDHeader) > 0 {
-		headers, err := proxywasm.GetHttpRequestHeaders()
-		if err == nil {
-			for _, name := range h.cfg.UserIDHeader {
-				count, value := 0, ""
-				for _, pair := range headers {
-					if strings.EqualFold(pair[0], name) {
-						count++
-						value = pair[1]
-					}
-				}
-				if count != 1 || !requestmeta.Value(value, requestmeta.MaxUserID) {
-					continue
-				}
-				uid = &value
-				next := w.String(b, 19, value)
-				if fits(next) {
-					b = next
-					break
-				}
-				uid = nil
-			}
+	if user != "" {
+		uid = &user
+		next := w.String(b, 19, user)
+		if fits(next) {
+			b = next
+		} else {
+			uid = nil
 		}
 	}
 	value, err := proxywasm.GetProperty([]string{"request", "headers", "user-agent"})

@@ -16,8 +16,8 @@ func TestAcquireHandler_WritesAccessLogWithMaskedAPIKey(t *testing.T) {
 
 	acquireHandler, _, mr := setupTestHandler(t)
 
-	mr.HSet("rl:service:config:ai/inference:test-key", "max_concurrent", "5")
-	mr.HSet("rl:service:config:ai/inference:test-key", "enabled", "true")
+	mr.HSet("rl:conn:v2:service:config:ai/inference:test-key", "max_concurrent", "5")
+	mr.HSet("rl:conn:v2:service:config:ai/inference:test-key", "enabled", "true")
 
 	// Capture standard logger output.
 	var buf bytes.Buffer

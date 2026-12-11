@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,18 +8,19 @@ import (
 	"strconv"
 
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
+	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
+	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
 )
 
 func decodeJSON(r io.Reader, value any) error {
-	decoder := json.NewDecoder(r)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(value); err != nil {
+	data, err := io.ReadAll(io.LimitReader(r, 128*1024+1))
+	if err != nil {
 		return err
 	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return fmt.Errorf("request must contain exactly one JSON object")
+	if len(data) > 128*1024 {
+		return fmt.Errorf("request body too large")
 	}
-	return nil
+	return strictjson.Decode(data, value)
 }
 
 func validateQuery(r *http.Request, allowed []string) error {
@@ -44,7 +44,7 @@ func validateQuery(r *http.Request, allowed []string) error {
 }
 
 func configIdentity(r *http.Request) (string, int, string, error) {
-	if err := validateQuery(r, []string{"service", "port", "api_key"}); err != nil {
+	if err := validateQuery(r, []string{"service", "port", "api_key_hash"}); err != nil {
 		return "", 0, "", err
 	}
 	q := r.URL.Query()
@@ -56,5 +56,8 @@ func configIdentity(r *http.Request) (string, int, string, error) {
 	if err := models.ValidateService(service, port); err != nil {
 		return "", 0, "", err
 	}
-	return service, port, q.Get("api_key"), nil
+	if !credentials.ValidAPIKeyHash(q.Get("api_key_hash")) {
+		return "", 0, "", fmt.Errorf("api_key_hash is required and must be 64 lowercase hexadecimal characters")
+	}
+	return service, port, q.Get("api_key_hash"), nil
 }

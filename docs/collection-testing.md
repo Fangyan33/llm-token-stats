@@ -63,7 +63,7 @@ make k8s-test K8S_TEST_ARGS='--context kind-dev --kind-cluster dev --namespace m
 | `--group integration` | 全部 Go 集成用例 |
 | `--group deployment` | Istio 部署、选择器与工作负载隔离、正常 JSON / SSE / unknown 采集、非白名单请求、Consumer 恢复及网关扩容 |
 | `--group ecds` | 7 类 ECDS 故障、透传、原地恢复及关闭态验收 |
-| `--group coexistence` | 双插件共存，检查两个网关副本的过滤器顺序、本地 429 采集、依赖停机和恢复。单独运行，可追加 `--rate-limiter-upgrade-image` 验证旧镜像及 Redis PVC 原地升级 |
+| `--group coexistence` | 双插件共存，检查两个网关副本的过滤器顺序、本地 429 采集、依赖停机和恢复；验证 `user_id_header` 自定义候选顺序、空白及超长回退、未配置头不回退、跨网关按所选用户扣费与 400/429，以及非法用户头配置故障放行及恢复。单独运行，可追加 `--rate-limiter-upgrade-image` 验证旧镜像及 Redis PVC 原地升级 |
 
 采集专项和 Go 用例可组合，取并集并去重。未知名称在连接集群前报错。并发限流独立测试使用 `make k8s-test-rate-limiter`，见[并发限流用例清单](#并发限流-e2e)。只选 Go 用例时不创建外层 Istio 测试业务栈，也不执行部署、扩容或 ECDS 专项。ECDS 单组仅准备必要的 Istio 测试栈，使用一个网关副本；只有部署专项执行扩容。所有执行都保留基础设施检查和既有网关前后对照。涉及加载、传输或 fail-open 的改动必须选择对应故障场景，汇总逻辑改动另运行需要 Doris 的 `make summary-test`。
 
@@ -209,6 +209,7 @@ Kubernetes 各组还会检查本轮依赖 Pod 就绪且未重启，并比对既�
 ```bash
 make k8s-test-rate-limiter
 make k8s-test-rate-limiter RATE_LIMITER_E2E_ARGS='--loading-only'
+make k8s-test-rate-limiter RATE_LIMITER_E2E_ARGS='--management-only'
 ```
 
 Make 目标会构建测试镜像和故障 Wasm 并导入测试镜像。通过 `RATE_LIMITER_E2E_ARGS` 传入 `--namespace` 和 `--output` 可指定隔离命名空间和诊断目录。套件默认在结束时删除本次创建的命名空间，保留 `results.json`、`report.md`、网关配置和日志。双插件共存使用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --group coexistence'`。
@@ -219,18 +220,20 @@ Make 目标会构建测试镜像和故障 Wasm 并导入测试镜像。通过 `R
 
 | 模式 | 未提供 `--fault-wasm` | 提供 `--fault-wasm` |
 | --- | ---: | ---: |
-| 默认，限流专项 | 66 | 69 |
+| 默认，限流专项 | 71 | 74 |
 | `--loading-only`，仅执行加载故障和环境检查 | 11 | 14 |
+| `--management-only`，管理 API 与环境检查 | 10 | 10 |
 
-用例数按完整执行至清理计算，含原有资源配置检查。环境异常时，报告可能提前结束并写入异常记录。
+用例数按完整执行至清理计算，含原有资源配置检查。`--management-only` 先通过真实网关 429 确认插件激活，再执行 CRUD、占用查询、导入、分页、校验、无目标放行、共享前置、写删竞态和整数边界九项；不代表完整短 TTL、长流和加载故障套件通过。环境异常时，报告可能提前结束并写入异常记录。
 
 套件复用本地 Istio，在隔离命名空间运行两个测试网关副本、Counter Service、Redis 和模拟 HTTP/SSE 上游。启动和加载故障恢复阶段均通过真实租约占满额度，确认两个副本返回 HTTP 429，以验证限流已生效。
 
-#### Counter Service 配置与租约（12 项）
+#### Counter Service 配置与租约（13 项）
 
 | 用例名称 | 场景和预期断言 |
 | --- | --- |
-| `CS-服务配置CRUD` | 按命名空间、Service、端口和 API Key 创建、查询、更新和删除规则。查询含 Key 的 SHA256 摘要，省略明文和 `domain`，更新后返回新的 `periods`，删除后查询返回 404。 |
+| `CS-服务配置CRUD` | 使用新 /conn-quota 按命名空间、Service、端口和 api_key_hash 创建、查询、更新和删除规则。查询含 Key 的 SHA256 摘要，省略明文和 `domain`，更新后返回新的 `periods`，删除后查询返回 404。 |
+| `CS-槽位占用查询` | 使用 120 秒租约，POST /conn-quota/usage 分别查询独立池和共享池；禁用仍显示占用，过期残留不计入，缺规则容量为 null，旧管理路径返回 404。 |
 | `CS-服务规则导入脚本` | 输入先列独立规则、后列共享规则的 JSON。导入成功且查询到正确额度，非法更新失败退出并保留原配置，两次执行均无明文 Key 输出。 |
 | `CS-分页列表` | 空结果返回 `configs: []`。写入 15 条规则后用 `limit=2` 按游标翻页，收齐全部 Service 和端口，响应省略明文 Key 和 `domain`。 |
 | `CS-新契约输入校验` | 裸服务名、FQDN、通配服务名、非法端口、`enabled: null`、旧 `domain` 字段或查询参数，以及试图覆盖上游身份的 `acquire` 请求均返回 400。 |
@@ -485,3 +488,29 @@ kubectl --context kind-kind delete namespaces llm-token-stats-api-key-e2e llm-to
 ```
 
 专项覆盖 `GW-APIKey有序候选`、`GW-APIKey空配置`、`GW-APIKeyAuthorization`、`GW-APIKey策略与故障放行`：候选顺序、大小写、Bearer 前缀、重复/超长/空白/逗号回退、缺失/null/空数组、策略 429、依赖 503 下真实业务 200，以及非法配置禁用功能。脚本默认清理本次主命名空间和 peer 命名空间，保留输出目录中的报告及网关诊断；显式删除命令用于核实或补充清理。以上均为本地隔离验证，不代表生产 G0–G5 验收。
+
+### Token 管理接口与重置专项
+
+`coexistence --quota-management-only` 冷启动两插件，运行配额定向用例；完整 `coexistence` 中也保留 `token_quota_management_reset`。定向用例覆盖新完整写入格式、GET query 身份、无 ETag/版本、指定用户清零后重新入账及 429、全用户清零、DELETE 后重建从零开始。保留原有用户头候选、双副本共享额度、上游命中及 Doris 统计事件检查。分别执行：
+
+```bash
+make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-quota-api-doris --group coexistence --observer-output-mode doris --quota-management-only'
+make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-quota-api-kafka --group coexistence --observer-output-mode kafka --quota-management-only'
+```
+
+单元测试另外验证重置后迟到请求继续扣、已入账事件重放不恢复累计、大整数与溢出、最新规则立即切换、删除重建以及禁用保留累计。此项通过不表示规格中的全部故障及容量矩阵已完成。每轮结束删除本次创建的命名空间并保留本地诊断。
+
+### 真实 Redis 管理接口组件验证
+
+[真实 Redis 用例](../internal/counterservice/handler/quota_realredis_test.go)使用 `integration` 构建标签，只连接独立的 loopback Redis；未提供地址时直接失败，不静默跳过。它启动真实 HTTP 管理处理器并执行 Redis Lua，覆盖并发独立/共享槽查询、禁用后的占用、token 跨端口共享、单用户及全用户重置、迟到扣减、去重、删除重建、整数边界和账本不可用响应。
+
+```bash
+docker run --rm -d --name llm-token-stats-quota-api-redis \
+  -p 127.0.0.1:16379:6379 redis:8.6.1 --save '' --appendonly no
+TOKEN_QUOTA_TEST_REDIS_ADDR=127.0.0.1:16379 GOMAXPROCS=1 \
+  go test -tags=integration -count=1 -v \
+  -run '^TestQuotaManagementRealRedis$' ./internal/counterservice/handler
+docker rm -f llm-token-stats-quota-api-redis
+```
+
+此项是组件验证，不包含真实 Envoy 转发、Doris/Kafka 投递及生产容量验收。每次使用唯一测试键前缀，结束时仅清理该前缀。

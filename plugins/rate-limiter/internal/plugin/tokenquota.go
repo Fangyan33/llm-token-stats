@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
+	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	q "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
@@ -29,12 +29,16 @@ func (h *httpContext) dispatchToken(upstream, apiKey string) bool {
 	if ms <= 0 {
 		return false
 	}
-	user, err := proxywasm.GetProperty([]string{"request", "headers", "user-id"})
-	if (err != nil && err != types.ErrorStatusNotFound) || len(user) > 512 || !utf8.Valid(user) {
-		return false
+	user := ""
+	if len(h.root.cfg.UserIDHeader) > 0 {
+		headers, err := proxywasm.GetHttpRequestHeaders()
+		if err != nil {
+			return false
+		}
+		user = requestmeta.UserID(headers, h.root.cfg.UserIDHeader)
 	}
 	cfg := h.root.cfg.TokenQuota
-	body, err := json.Marshal(q.CheckRequest{APIKeyHash: credentials.HashAPIKey([]byte(apiKey)), UserID: string(user), UpstreamCluster: upstream, StartedMS: ms})
+	body, err := json.Marshal(q.CheckRequest{APIKeyHash: credentials.HashAPIKey([]byte(apiKey)), UserID: user, UpstreamCluster: upstream, StartedMS: ms})
 	if err != nil {
 		return false
 	}

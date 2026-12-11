@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/redis"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRenewKeepsSlotBeyondOriginalTTL(t *testing.T) {
@@ -22,7 +22,7 @@ func TestRenewKeepsSlotBeyondOriginalTTL(t *testing.T) {
 	ctx := context.Background()
 	seedDisabledShared(t, client, "ai/inference")
 	require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{
-		Port: 8000, Service: "ai/inference", APIKey: "key001", MaxConcurrent: 1, Enabled: true,
+		Port: 8000, Service: "ai/inference", APIKeyHash: models.HashAPIKey("key001"), MaxConcurrent: 1, Enabled: true,
 	}))
 	req := models.ServiceAcquireRequest{Port: 8000, Service: "ai/inference", APIKey: "key001", TTLMS: 3000}
 	lease, err := client.Acquire(ctx, req)
@@ -34,7 +34,7 @@ func TestRenewKeepsSlotBeyondOriginalTTL(t *testing.T) {
 		require.True(t, renewed.Renewed)
 		_, err = client.Acquire(ctx, req)
 		require.ErrorIs(t, err, redis.ErrLimitExceeded)
-		members, err := s.ZMembers("rl:service:leases:ai/inference:8000:" + sha256Hex("key001"))
+		members, err := s.ZMembers("rl:conn:v2:service:leases:ai/inference:8000:" + sha256Hex("key001"))
 		require.NoError(t, err)
 		require.Equal(t, []string{lease.LeaseID}, members)
 	}
@@ -52,11 +52,11 @@ func TestRenewDoesNotResurrectLostLease(t *testing.T) {
 			s.SetTime(now)
 			seedDisabledShared(t, client, "ai/inference")
 			require.NoError(t, client.SetConfig(ctx, models.RateLimitConfig{
-				Port: 8000, Service: "ai/inference", APIKey: "key001", MaxConcurrent: 1, Enabled: true,
+				Port: 8000, Service: "ai/inference", APIKeyHash: models.HashAPIKey("key001"), MaxConcurrent: 1, Enabled: true,
 			}))
 			lease, err := client.Acquire(ctx, models.ServiceAcquireRequest{Port: 8000, Service: "ai/inference", APIKey: "key001", TTLMS: 3000})
 			require.NoError(t, err)
-			leasesKey := "rl:service:leases:ai/inference:8000:" + sha256Hex("key001")
+			leasesKey := "rl:conn:v2:service:leases:ai/inference:8000:" + sha256Hex("key001")
 			switch loss {
 			case "released":
 				_, err = client.Release(ctx, lease.LeaseID)
@@ -74,7 +74,7 @@ func TestRenewDoesNotResurrectLostLease(t *testing.T) {
 			result, err := client.Renew(ctx, models.RenewRequest{LeaseID: lease.LeaseID, TTLMS: 3000})
 			require.ErrorIs(t, err, redis.ErrLeaseNotFound)
 			require.False(t, result.Renewed)
-			require.False(t, s.Exists("rl:lease:"+lease.LeaseID))
+			require.False(t, s.Exists("rl:conn:v2:lease:"+lease.LeaseID))
 		})
 	}
 }

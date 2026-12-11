@@ -311,6 +311,7 @@ class DistributionTests(unittest.TestCase):
                                   if patch['applyTo'] == 'EXTENSION_CONFIG')
             limiter_settings = decode_yaml(limiter_config)
             self.assertEqual(limiter_settings['api_key_header'], ['x-sfe-api-key', 'Authorization'])
+            self.assertEqual(limiter_settings['user_id_header'], ['x-sfe-user-id'])
             self.assertTrue(limiter_settings['token_quota']['enabled'])
             self.assertTrue(limiter_settings['distributed_limit']['enabled'])
             self.assertEqual(limiter_settings['token_quota']['cluster'], 'rate-limiter-counter-service')

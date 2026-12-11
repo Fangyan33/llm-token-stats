@@ -44,3 +44,22 @@ func TestValuesAndConfiguration(t *testing.T) {
 		t.Fatal("escaped JSON budget ignored")
 	}
 }
+
+func TestUserIDCandidateSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers [][2]string
+		want    string
+	}{
+		{"case", [][2]string{{"X-USER", "first"}, {"user-id", "second"}}, "first"},
+		{"duplicate-case", [][2]string{{"X-USER", "a"}, {"x-user", "b"}, {"user-id", "fallback"}}, "fallback"},
+		{"limit", [][2]string{{"x-user", strings.Repeat("x", 512)}}, strings.Repeat("x", 512)},
+		{"invalid-no-fallback", [][2]string{{"x-user", "\x00"}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UserID(tc.headers, []string{"x-user", "user-id"}); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

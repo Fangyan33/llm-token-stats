@@ -3,60 +3,134 @@ package tokenquota
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
-
 	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	q "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 )
 
+func quotaStore(t *testing.T) (*Store, *miniredis.Miniredis, int64, q.Rule) {
+	t.Helper()
+	memory := miniredis.RunT(t)
+	now := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
+	memory.SetTime(now)
+	client := redis.NewClient(&redis.Options{Addr: memory.Addr()})
+	t.Cleanup(func() { client.Close() })
+	s := NewStore(client, "rl:")
+	require.NoError(t, memory.Set(s.prefix+"state", "ready"))
+	rule := q.Rule{Service: "default/service-1", APIKeyHash: credentials.HashAPIKey([]byte("key001")), Enabled: true, Periods: []q.Period{{MaxTokens: 10}}}
+	require.NoError(t, s.Write(context.Background(), rule))
+	return s, memory, now.UnixMilli(), rule
+}
+func charge(rule q.Rule, user, id string, started, input int64) Submission {
+	return Submission{ID: id, StartedMS: started, Charge: q.Charge{Service: rule.Service, APIKeyHash: rule.APIKeyHash, UserID: user, Input: input, Resolution: "pending_rule"}}
+}
 func TestRuleAndIdempotentDebit(t *testing.T) {
 	ctx := context.Background()
-	server := miniredis.RunT(t)
-	now := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
-	server.SetTime(now)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer client.Close()
-	s := NewStore(client, "rl:")
-	if _, err := s.Get(ctx, "absent"); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("uninitialized ledger: %v", err)
-	}
-	if err := server.Set(s.prefix+"state", "ready"); err != nil {
-		t.Fatal(err)
-	}
-	key := credentials.HashAPIKey([]byte("key001"))
-	rule := q.Rule{Service: "default/service-1", APIKeyHash: key, Enabled: true, Periods: []q.Period{{Start: "09:00", End: "18:00", MaxTokens: 10}}}
-	first, err := s.Write(ctx, rule, 0)
-	if err != nil || first.Revision != 1 {
-		t.Fatalf("create: %+v %v", first, err)
-	}
-	if _, err = s.Write(ctx, rule, 0); !errors.Is(err, ErrRevision) {
-		t.Fatalf("CAS: %v", err)
-	}
-	c := q.Charge{Service: rule.Service, APIKeyHash: key, UserID: "alice", Input: 9007199254740993, Output: 1, Resolution: "pending_rule"}
-	c, matched, err := s.Resolve(ctx, c, now.UnixMilli())
-	if err != nil || !matched {
-		t.Fatalf("resolve: %t %v", matched, err)
-	}
+	s, memory, now, rule := quotaStore(t)
+	c := charge(rule, "alice", "observation", now, 9007199254740993)
+	c.Charge.Output = 1
 	for _, want := range []string{"applied", "already_applied"} {
-		if got, err := s.Debit(ctx, "test-observation", c); err != nil || got != want {
-			t.Fatalf("debit: %s %v", got, err)
-		}
+		got, err := s.Settle(ctx, c)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
 	}
-	c.Output++
-	c = c.Resolve(q.Window{Revision: c.Revision, StartMS: c.StartMS, EndMS: c.EndMS}, now.UnixMilli())
-	if got, err := s.Debit(ctx, "test-observation", c); err != nil || got != "conflict" {
-		t.Fatalf("conflict: %s %v", got, err)
+	c.Charge.Output++
+	got, err := s.Settle(ctx, c)
+	require.NoError(t, err)
+	require.Equal(t, "conflict", got)
+	u, err := s.Usage(ctx, rule.Service, rule.APIKeyHash, "alice", now, true)
+	require.NoError(t, err)
+	require.EqualValues(t, 9007199254740994, u.Used)
+	u, err = s.Usage(ctx, rule.Service, rule.APIKeyHash, "bob", now, true)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, u.Used)
+	require.EqualValues(t, 10, u.Remaining)
+	overflow := charge(rule, "alice", "overflow", now, math.MaxInt64)
+	got, err = s.Settle(ctx, overflow)
+	require.NoError(t, err)
+	require.Equal(t, "invalid_or_overflow", got)
+	require.False(t, memory.Exists(s.prefix+"seen:overflow"))
+	require.NoError(t, memory.Set(s.prefix+"state", "recovering"))
+	_, err = s.Get(ctx, q.Digest(rule.Service, rule.APIKeyHash))
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+func TestLatestRuleAndResetWithLateSettlement(t *testing.T) {
+	ctx := context.Background()
+	s, _, now, rule := quotaStore(t)
+	apply := func(c Submission, want string) {
+		t.Helper()
+		got, err := s.Settle(ctx, c)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
 	}
-	u, err := s.Usage(ctx, rule.Service, key, "alice", now.UnixMilli(), true)
-	if err != nil || u.Used != 9007199254740994 {
-		t.Fatalf("alice: %+v %v", u, err)
+	used := func(user string, started, want int64) {
+		t.Helper()
+		u, err := s.Usage(ctx, rule.Service, rule.APIKeyHash, user, started, true)
+		require.NoError(t, err)
+		require.Equal(t, want, u.Used)
 	}
-	u, err = s.Usage(ctx, rule.Service, key, "bob", now.UnixMilli(), true)
-	if err != nil || u.Used != 0 || u.Remaining != 10 {
-		t.Fatalf("bob: %+v %v", u, err)
-	}
+	original := charge(rule, "alice", "original", now, 7)
+	apply(original, "applied")
+	apply(charge(rule, "bob", "bob", now, 3), "applied")
+	apply(charge(rule, "alice", "yesterday", now-86400000, 5), "applied")
+	rule.Periods[0].MaxTokens = 20
+	require.NoError(t, s.Write(ctx, rule))
+	used("alice", now, 7)
+	require.NoError(t, s.Reset(ctx, rule.Service, rule.APIKeyHash, "alice"))
+	used("alice", now, 0)
+	used("alice", now-86400000, 0)
+	used("bob", now, 3)
+	apply(original, "already_applied")
+	apply(charge(rule, "alice", "late", now-1000, 4), "applied")
+	used("alice", now, 4)
+	require.NoError(t, s.Reset(ctx, rule.Service, rule.APIKeyHash, ""))
+	used("alice", now, 0)
+	used("bob", now, 0)
+	apply(original, "already_applied")
+	// No history: an older request is resolved against the latest time table.
+	rule.Periods = []q.Period{{Start: "08:00", End: "18:00", MaxTokens: 30}}
+	require.NoError(t, s.Write(ctx, rule))
+	apply(charge(rule, "alice", "new-schedule", now, 6), "applied")
+	used("alice", now, 6)
+	rule.Enabled = false
+	require.NoError(t, s.Write(ctx, rule))
+	apply(charge(rule, "alice", "disabled", now, 2), "no_rule")
+	rule.Enabled = true
+	require.NoError(t, s.Write(ctx, rule))
+	used("alice", now, 6)
+	require.NoError(t, s.Delete(ctx, rule.Service, rule.APIKeyHash))
+	_, err := s.Get(ctx, q.Digest(rule.Service, rule.APIKeyHash))
+	require.ErrorIs(t, err, ErrNotFound)
+	apply(charge(rule, "alice", "deleted", now, 2), "no_rule")
+	require.NoError(t, s.Write(ctx, rule))
+	used("alice", now, 0)
+	apply(original, "already_applied")
+	apply(charge(rule, "alice", "late-after-recreate", now-1000, 2), "applied")
+	used("alice", now, 2)
+}
+func TestWrongTypesAndNoOldLedger(t *testing.T) {
+	ctx := context.Background()
+	s, memory, now, rule := quotaStore(t)
+	require.NoError(t, memory.Set("rl:tq:v1:{tq}:state", "ready"))
+	require.NoError(t, memory.Set("rl:tq:v1:{tq}:rule:legacy:head", "1"))
+	rules, _, err := s.List(ctx, 0, 100)
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	id := q.Digest(rule.Service, rule.APIKeyHash)
+	memory.HSet(s.usedKey(id), usageField("alice", now), "unused")
+	memory.Del(s.usedKey(id))
+	require.NoError(t, memory.Set(s.usedKey(id), "wrong-type"))
+	_, err = s.Usage(ctx, rule.Service, rule.APIKeyHash, "alice", now, true)
+	require.Error(t, err)
+	_, err = s.Settle(ctx, charge(rule, "alice", "broken", now, 1))
+	require.Error(t, err)
+	require.False(t, memory.Exists(s.prefix+"seen:broken"))
+	memory.Del(s.ruleKey(id))
+	require.True(t, errors.Is(s.Reset(ctx, rule.Service, rule.APIKeyHash, ""), ErrNotFound))
 }

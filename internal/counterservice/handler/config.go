@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
-	"strings"
+
 	"time"
 
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/redis"
+	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 )
 
 // ConfigHandler 处理配置管理相关 API
@@ -28,11 +28,23 @@ func (h *ConfigHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
+	if r.URL.Path == "/conn-quota/usage" {
+		h.handleUsage(w, r)
+		return
+	}
+	if r.URL.Path != "/conn-quota" && r.URL.Path != "/conn-quotas" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.URL.Path == "/conn-quotas" && r.Method != http.MethodGet {
+		h.writeError(w, 405, "method not allowed")
+		return
+	}
 	switch r.Method {
 	case http.MethodPut:
 		h.handlePutConfig(w, r)
 	case http.MethodGet:
-		if strings.HasPrefix(r.URL.Path, "/configs") {
+		if r.URL.Path == "/conn-quotas" {
 			h.handleListConfigs(w, r)
 		} else {
 			h.handleGetConfig(w, r)
@@ -44,7 +56,7 @@ func (h *ConfigHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handlePutConfig 处理 PUT /config
+// handlePutConfig 处理 PUT /conn-quota
 func (h *ConfigHandler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	if err := validateQuery(r, nil); err != nil {
 		h.writeError(w, 400, err.Error())
@@ -115,19 +127,12 @@ func (h *ConfigHandler) handleDeleteConfig(w http.ResponseWriter, r *http.Reques
 	h.writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-// handleListConfigs 处理 GET /configs?cursor=0&limit=100
+// handleListConfigs 处理 GET /conn-quotas?cursor=0&limit=100
 func (h *ConfigHandler) handleListConfigs(w http.ResponseWriter, r *http.Request) {
-	if err := validateQuery(r, []string{"cursor", "limit"}); err != nil {
+	cursor, limit, err := pagination(r)
+	if err != nil {
 		h.writeError(w, 400, err.Error())
 		return
-	}
-	cursorStr := r.URL.Query().Get("cursor")
-	limitStr := r.URL.Query().Get("limit")
-
-	cursor, _ := strconv.ParseUint(cursorStr, 10, 64)
-	limit, _ := strconv.ParseInt(limitStr, 10, 64)
-	if limit <= 0 {
-		limit = 100
 	}
 
 	// 默认全量扫描 pattern
@@ -151,4 +156,38 @@ func (h *ConfigHandler) writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (h *ConfigHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		h.writeError(w, 405, "method not allowed")
+		return
+	}
+	if err := validateQuery(r, nil); err != nil {
+		h.writeError(w, 400, err.Error())
+		return
+	}
+	var input struct {
+		Service string `json:"service"`
+		Port    int    `json:"port"`
+		Hash    string `json:"api_key_hash"`
+	}
+	if err := decodeJSON(r.Body, &input); err != nil {
+		h.writeError(w, 400, "invalid request body")
+		return
+	}
+	if err := models.ValidateService(input.Service, input.Port); err != nil {
+		h.writeError(w, 400, err.Error())
+		return
+	}
+	if !credentials.ValidAPIKeyHash(input.Hash) {
+		h.writeError(w, 400, "api_key_hash is required and must be 64 lowercase hexadecimal characters")
+		return
+	}
+	result, err := h.redisClient.PoolUsage(r.Context(), input.Service, input.Port, input.Hash)
+	if err != nil {
+		h.writeError(w, 503, "quota unavailable")
+		return
+	}
+	h.writeJSON(w, 200, result)
 }

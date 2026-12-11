@@ -430,7 +430,7 @@ class Harness:
                     require(process.poll() is None, 'port-forward 启动失败，见 ' + str(log_path))
                     match = re.search(r'Forwarding from 127\.0\.0\.1:(\d+)', log_path.read_text())
                     return match.group(1) if match else None
-                port = wait_for('port-forward', ready, 15)
+                port = wait_for('port-forward', ready, 60)
                 self.url = 'http://127.0.0.1:' + port
                 self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 yield
@@ -921,6 +921,8 @@ class Harness:
                               for group in TEST_GROUPS},
                    'integration': {'status': 'pending' if 'integration' in self.selection['selected_groups']
                                    else 'not_selected'}}
+        if 'coexistence' in self.selection['selected_groups']:
+            summary['coexistence_mode'] = 'quota-management-only' if getattr(self.args, 'quota_management_only', False) else 'full'
         write_json(self.output / 'result.json', summary)
         print('本地 Kubernetes / Istio 测试；诊断目录：' + str(self.output), flush=True)
         print('执行范围：' + json.dumps(self.selection, ensure_ascii=False), flush=True)
@@ -980,7 +982,11 @@ def main(argv=None, *, action=None):
     parser.add_argument('--list-tests', action='store_true', help='仅列出 Go 顶层用例和专项组，不构建或连接集群')
     parser.add_argument('--startup-timeout-seconds', type=int, help='覆盖 Doris/Kafka 的启动等待时间')
     parser.add_argument('--rate-limiter-upgrade-image', help='共存专项使用的本地旧发行包镜像')
+    parser.add_argument('--quota-management-only', action='store_true',
+                        help='coexistence 仅运行配额管理、真实扣减及依赖故障的定向用例，冷启动双插件')
     args = parser.parse_args(argv)
+    if args.quota_management_only and (args.groups != ['coexistence'] or args.rate_limiter_upgrade_image):
+        parser.error('--quota-management-only 只用于 coexistence，且不能组合旧镜像升级')
     if 'coexistence' in args.groups and (args.groups != ['coexistence'] or args.tests):
         parser.error('coexistence 单独执行，使用 1.13.5 测试代理')
     if args.rate_limiter_upgrade_image and 'coexistence' not in args.groups:

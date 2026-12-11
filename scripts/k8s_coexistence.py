@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -34,7 +35,9 @@ def build_images(h):
     images = [h.images['counter-service'], redis]
     if h.args.rate_limiter_upgrade_image:
         images.append(h.args.rate_limiter_upgrade_image)
-    run(['kind', 'load', 'docker-image', *images, '--name', h.args.kind_cluster], timeout=240, capture=False)
+    # Import one at a time so a changed small service does not re-export Redis.
+    for image in images:
+        run(['kind', 'load', 'docker-image', image, '--name', h.args.kind_cluster], timeout=240, capture=False)
 
 
 def checks(h):
@@ -43,6 +46,11 @@ def checks(h):
     observer = h.get('-n', ns, 'get', 'envoyfilter', h.filter_name)
     observer = {key: observer[key] for key in ('apiVersion', 'kind', 'metadata', 'spec')}
     observer['metadata'] = {'name': h.filter_name, 'namespace': ns}
+    # Set both candidates before loading the collection plugin, so this scenario
+    # tests identity selection without an extra live-stream configuration update.
+    observer_patch = next(p for p in observer['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
+    observer_cfg = observer_patch['patch']['value']['typed_config']['config']['configuration']['value']
+    observer_cfg['user_id_header'] = ['x-quota-user', 'x-sfe-user-id']
     previous_image = h.args.rate_limiter_upgrade_image
     current_image = h.images['counter-service']
     results = {}
@@ -93,10 +101,10 @@ def checks(h):
         h.kubectl('-n', ns, 'delete', 'envoyfilter', name)
 
     def limit(max_concurrent):
-        value = {'service': f'{ns}/{FIXTURE}', 'port': 8081, 'api_key': '',
+        value = {'service': f'{ns}/{FIXTURE}', 'port': 8081, 'api_key_hash': hashlib.sha256(b'').hexdigest(),
                  'enabled': True, 'max_concurrent': max_concurrent}
         with h.forwarding(service=COUNTER):
-            request = urllib.request.Request(h.url + '/config', method='PUT', data=json.dumps(value).encode(),
+            request = urllib.request.Request(h.url + '/conn-quota', method='PUT', data=json.dumps(value).encode(),
                                              headers={'Content-Type': 'application/json'})
             with h.http.open(request, timeout=10) as response:
                 require(response.status == 200, '配置限流规则失败')
@@ -105,7 +113,7 @@ def checks(h):
         return int(h.kubectl('-n', ns, 'exec', 'deployment/' + FIXTURE, '-c', 'fixture', '--',
                              'wget', '-qO-', 'http://127.0.0.1:8081/test/coexistence-hits'))
 
-    def traffic(pod, expected, observed=False, user=None):
+    def traffic(pod, expected, observed=False, user=None, user_headers=None, expected_user=None):
         identifier = str(uuid.uuid4())
         before = upstream_hits()
         with h.forwarding(pod):
@@ -114,7 +122,7 @@ def checks(h):
                 status, _, headers = h.request('/v1/chat/completions',
                     {'model': 'fixture', 'test_case': 'coexistence',
                      'messages': [{'role': 'user', 'content': 'coexistence'}]}, identifier,
-                    extra_headers={'user-id': user} if user is not None else None)
+                    extra_headers=user_headers if user_headers is not None else ({'x-sfe-user-id': user} if user is not None else None))
             except urllib.error.HTTPError as exc:
                 status, headers = exc.code, exc.headers
                 exc.close()
@@ -133,6 +141,10 @@ def checks(h):
                 return value if value else None
             expected_row = f'{expected}\tunknown\tNULL\tNULL\t0' if expected in (400, 429) else '200\tknown\t10\t4\t1'
             require(wait_for('Doris 可见当前请求', row, 90) == expected_row, '采集状态或用量与实际响应不符')
+            if expected_user is not None:
+                actual_user = h.sql('SELECT user_id FROM metering.events_raw WHERE event_type="usage_observed" '
+                                    f'AND logical_request_id="{identifier}";').strip()
+                require(actual_user == expected_user, f'采集用户身份不符：{actual_user!r}')
         return {'pod': pod, 'request_id': identifier, 'status': status, 'elapsed_seconds': round(elapsed, 3),
                 'upstream_requests': upstream_requests}
 
@@ -225,6 +237,9 @@ def checks(h):
             {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
                 'name': REDIS + '-secret', 'key': 'redis-password'}}}]}]}}}}))
     rollout('statefulset/' + OBSERVER)
+    if getattr(h.args, 'quota_management_only', False):
+        return quota_management_checks(h, observer, limiter, scale, rollout, traffic,
+                                       limit, record, expect_filter_order, results)
     scale('deployment/' + GATEWAY, 2)
     if previous_image:
         # The historical Wasm imports proc_exit from its command-mode toolchain.
@@ -282,40 +297,95 @@ def checks(h):
 
     limit(20)
     h.kubectl('-n', ns, 'exec', 'deployment/' + REDIS, '--', 'sh', '-c',
-              'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET "rl:tq:v1:{tq}:state" ready')
+              'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET "rl:tq:v2:{tq}:state" ready')
     key_hash = hashlib.sha256(h.credential.encode()).hexdigest()
-    quota_path = f'/token-quotas/{ns}/{FIXTURE}/{key_hash}'
+    quota_identity = {'service': f'{ns}/{FIXTURE}', 'api_key_hash': key_hash}
+    quota_path = '/token-quota'
     with h.forwarding(service=COUNTER):
         request = urllib.request.Request(h.url + quota_path, method='PUT',
-                                         data=b'{"periods":[{"max_tokens":14}]}',
-                                         headers={'Content-Type': 'application/json', 'If-None-Match': '*'})
+                                         data=json.dumps({**quota_identity, 'enabled': True, 'periods': [{'max_tokens': 14}]}).encode(),
+                                         headers={'Content-Type': 'application/json'})
         with h.http.open(request, timeout=10) as response:
-            require(response.status == 201, '无法创建用户 token 规则')
+            require(response.status == 200, '无法创建用户 token 规则')
     quota_filter = copy.deepcopy(limiter)
     patch = next(p for p in quota_filter['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
     cfg = patch['patch']['value']['typed_config']['config']['configuration']
-    cfg['value'] += '\ntoken_quota:\n  enabled: true\n  timeout_ms: 1000\n'
+    # The rendered template already enables token_quota; do not duplicate YAML keys.
+    require('token_quota:\n  enabled: true\n' in cfg['value'], '模板未启用 token 配额')
+    original_headers = 'user_id_header:\n  - x-sfe-user-id\n'
+    ordered_headers = 'user_id_header:\n  - x-quota-user\n  - x-sfe-user-id\n'
+    require(original_headers in cfg['value'], '模板缺少用户身份候选配置')
+    cfg['value'] = cfg['value'].replace(original_headers, ordered_headers)
     h.apply(quota_filter)
     active_limiter = reload_limiter()
     expect_filter_order(pods, active_observer, active_limiter)
-    cases = [traffic(pods[0], 400, observed=True), traffic(pods[0], 200, observed=True, user='alice')]
+    cases = [traffic(pods[0], 400, observed=True),
+             traffic(pods[0], 400, observed=True, user_headers={'user-id': 'unconfigured'}),
+             traffic(pods[0], 200, observed=True,
+                     user_headers={'x-quota-user': 'alice', 'x-sfe-user-id': 'second', 'user-id': 'legacy'},
+                     expected_user='alice')]
 
-    def applied():
+    def applied(user="alice", tokens=14):
         with h.forwarding(service=COUNTER):
             req = urllib.request.Request(h.url + quota_path + '/usage', method='POST',
-                                         data=b'{"user_id":"alice"}',
+                                         data=json.dumps({**quota_identity, 'user_id': user}).encode(),
                                          headers={'Content-Type': 'application/json'})
             with h.http.open(req, timeout=10) as response:
-                return json.load(response).get('used_tokens') == 14
+                return json.load(response).get('used_tokens') == tokens
 
     wait_for('用户 token 实际用量入账', applied, 60)
     alice_request = cases[-1]['request_id']
     payload = h.sql('SELECT event_json FROM metering.events_raw WHERE event_type="usage_observed" '
                     f'AND logical_request_id="{alice_request}";').strip()
     require(payload and '"quota_charge"' not in payload, 'Doris 统计事件包含配额明细')
-    cases.append(traffic(pods[1], 429, observed=True, user='alice'))
+    cases.append(traffic(pods[1], 429, observed=True,
+                         user_headers={'x-quota-user': 'alice', 'x-sfe-user-id': 'unused'}, expected_user='alice'))
     cases.append(traffic(pods[1], 200, observed=True, user='bob'))
+    cases.append(traffic(pods[0], 200, observed=True,
+                         user_headers={'x-quota-user': ' \t', 'x-sfe-user-id': 'fallback'}, expected_user='fallback'))
+    cases.append(traffic(pods[1], 200, observed=True,
+                         user_headers={'x-quota-user': 'x' * 513, 'x-sfe-user-id': 'bounded'}, expected_user='bounded'))
     record('token_quota_shared_across_gateways', cases)
+
+    invalid_user_filter = copy.deepcopy(quota_filter)
+    invalid_patch = next(p for p in invalid_user_filter['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
+    invalid_cfg = invalid_patch['patch']['value']['typed_config']['config']['configuration']
+    invalid_cfg['value'] = invalid_cfg['value'].replace(ordered_headers, 'user_id_header: null\n')
+    h.apply(invalid_user_filter)
+    active_limiter = reload_limiter()
+    expect_filter_order(pods, active_observer, active_limiter)
+    record('invalid_user_id_configuration_fail_open', [
+        traffic(pod, 200, observed=True, user_headers={'x-quota-user': 'alice'}, expected_user='alice') for pod in pods])
+    h.apply(quota_filter)
+    active_limiter = reload_limiter()
+    expect_filter_order(pods, active_observer, active_limiter)
+    record('user_id_configuration_recovered', [
+        traffic(pod, 429, observed=True, user_headers={'x-quota-user': 'alice'}, expected_user='alice') for pod in pods])
+    def quota_management(method, suffix="", body=None):
+        with h.forwarding(service=COUNTER):
+            req = urllib.request.Request(h.url + quota_path + suffix, method=method,
+                                         data=None if body is None else json.dumps(body).encode(),
+                                         headers={'Content-Type': 'application/json'})
+            with h.http.open(req, timeout=10) as response:
+                require(response.status == 200, 'token 管理接口返回异常')
+                require(not response.headers.get('ETag'), 'token 仍返回 ETag')
+                return json.load(response)
+
+    query = '?' + urllib.parse.urlencode(quota_identity)
+    rule = quota_management('GET', query)
+    require(rule == {**quota_identity, 'enabled': True, 'periods': [{'max_tokens': 14}]}, rule)
+    require(quota_management('POST', '/reset', {**quota_identity, 'user_id': 'alice'}) == {'status': 'ok'},
+            '用户用量重置失败')
+    require(applied('alice', 0), '已入账的用量在重置后被补扣恢复')
+    reset_cases = [traffic(pods[0], 200, observed=True, user='alice')]
+    wait_for('重置后新请求继续入账', applied, 60)
+    reset_cases.append(traffic(pods[1], 429, observed=True, user='alice'))
+    require(quota_management('POST', '/reset', quota_identity) == {'status': 'ok'}, '全部用户重置失败')
+    require(applied('bob', 0), '全部用户重置未清除 bob 用量')
+    require(quota_management('DELETE', query) == {'status': 'deleted'}, '规则删除失败')
+    quota_management('PUT', body={**quota_identity, 'enabled': True, 'periods': [{'max_tokens': 14}]})
+    require(applied('alice', 0), '删除再创建未清除累计用量')
+    record('token_quota_management_reset', reset_cases)
 
     h.apply(limiter)
     active_limiter = reload_limiter()
@@ -351,4 +421,140 @@ def checks(h):
     active_limiter = reload_limiter()
     expect_filter_order(pods, active_observer, active_limiter)
     record('independent_host_lists', [traffic(pod, 200, observed=True) for pod in pods])
+    return results
+
+
+def quota_management_checks(h, observer, limiter, scale, rollout, traffic,
+                            limit, record, expect_filter_order, results):
+    """Focused API and runtime checks; full coexistence assertions remain intact."""
+    ns = h.namespace
+    results['scope'] = 'quota-management-only'
+    scale('deployment/' + GATEWAY, 0, GATEWAY)
+    env = [{'name': 'TOKEN_QUOTA_REDIS_ADDR', 'value': REDIS + ':6379'},
+           {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
+               'name': REDIS + '-secret', 'key': 'redis-password'}}}]
+    if h.args.observer_output_mode == 'kafka':
+        h.kubectl('-n', ns, 'patch', 'deployment', 'llm-token-stats-consumer', '-p', json.dumps({
+            'spec': {'template': {'spec': {'containers': [{'name': 'consumer', 'env': env}]}}}}))
+        rollout('deployment/llm-token-stats-consumer')
+    h.kubectl('-n', ns, 'exec', 'deployment/' + REDIS, '--', 'sh', '-c',
+              'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET "rl:tq:v2:{tq}:state" ready')
+    identity = {'service': f'{ns}/{FIXTURE}', 'api_key_hash': hashlib.sha256(h.credential.encode()).hexdigest()}
+    query = '?' + urllib.parse.urlencode(identity)
+
+    def api(method, path, value=None, expected=200):
+        with h.forwarding(service=COUNTER):
+            req = urllib.request.Request(h.url + path, method=method,
+                                         data=None if value is None else json.dumps(value).encode(),
+                                         headers={'Content-Type': 'application/json'})
+            try:
+                with h.http.open(req, timeout=10) as response:
+                    status, body = response.status, json.load(response)
+                    require(not response.headers.get('ETag'), '管理 API 仍返回 ETag')
+            except urllib.error.HTTPError as exc:
+                status, raw = exc.code, exc.read()
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = {'error': raw.decode('utf-8', errors='replace')}
+                exc.close()
+            require(status == expected, f'{method} {path}: {status}, {body}')
+            return body
+
+    def write_quota(enabled=True, amount=14):
+        value = {**identity, 'enabled': enabled, 'periods': [{'max_tokens': amount}]}
+        require(api('PUT', '/token-quota', value) == {'status': 'ok'}, '写入响应不符')
+        require(api('GET', '/token-quota' + query) == value, '读回规则不符')
+
+    def used(user):
+        return api('POST', '/token-quota/usage', {**identity, 'user_id': user}).get('used_tokens')
+
+    limit(20)
+    write_quota()
+    api('PUT', '/token-quota', {**identity, 'port': 8081, 'enabled': True,
+                               'periods': [{'max_tokens': 14}]}, 400)
+    for hash_value in ('', hashlib.sha256(b'').hexdigest()):
+        body = api('PUT', '/token-quota', {**identity, 'api_key_hash': hash_value,
+                                         'enabled': True, 'periods': [{'max_tokens': 14}]}, 400)
+        require(body == {'error': 'api_key_hash must identify a non-empty API key'}, body)
+    for path in ('/config', '/configs', f'/token-quotas/{ns}/{FIXTURE}/{identity["api_key_hash"]}'):
+        api('GET', path, expected=404)
+    page = api('GET', '/token-quotas?cursor=0&limit=100')
+    require('configs' in page and isinstance(page['cursor'], str), page)
+
+    patch = next(p for p in limiter['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
+    cfg = patch['patch']['value']['typed_config']['config']['configuration']
+    cfg['value'] = cfg['value'].replace('user_id_header:\n  - x-sfe-user-id\n',
+                                      'user_id_header:\n  - x-quota-user\n  - x-sfe-user-id\n')
+    h.apply(limiter)
+    h.apply(observer)
+    h.kubectl('-n', ns, 'patch', 'deployment', GATEWAY, '-p', json.dumps({
+        'spec': {'template': {'spec': {'containers': [{'name': 'istio-proxy',
+            'env': [{'name': 'ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION', 'value': 'false'}]}]}}}}))
+    scale('deployment/' + GATEWAY, 2)
+    pods = sorted(p['metadata']['name'] for p in h.pods(GATEWAY))
+    require(len(pods) == 2, '配额专项需要两个网关副本')
+    def extension(resource):
+        return next(p['patch']['value']['name'] for p in resource['spec']['configPatches']
+                    if p['applyTo'] == 'EXTENSION_CONFIG')
+    expect_filter_order(pods, extension(observer), extension(limiter))
+    def wait_decision(expected, user=None):
+        def ready():
+            outcomes = []
+            for pod in pods:
+                with h.forwarding(pod):
+                    try:
+                        status, _, _ = h.request('/v1/chat/completions', {'model': 'fixture'},
+                            extra_headers={'x-sfe-user-id': user} if user else None)
+                    except urllib.error.HTTPError as exc:
+                        status = exc.code
+                        exc.close()
+                    outcomes.append(status)
+            return outcomes == [expected] * len(pods)
+        wait_for('两个网关的实际配额决策恢复', ready, 90)
+
+    wait_decision(400)
+    record('quota_management_admission', [traffic(pods[0], 400, observed=True),
+        traffic(pods[0], 200, observed=True, user='alice', expected_user='alice')])
+    wait_for('alice 实际入账14', lambda: used('alice') == 14, 60)
+    record('quota_management_isolation', [traffic(pods[1], 429, observed=True, user='alice'),
+        traffic(pods[1], 200, observed=True, user='bob', expected_user='bob')])
+    wait_for('bob 独立入账14', lambda: used('bob') == 14, 60)
+    require(api('POST', '/token-quota/reset', {**identity, 'user_id': 'alice'}) == {'status': 'ok'}, '重置失败')
+    require(used('alice') == 0 and used('bob') == 14, '指定用户重置影响了其他用户')
+    record('quota_management_user_reset', [traffic(pods[0], 200, observed=True, user='alice')])
+    wait_for('重置后重新入账', lambda: used('alice') == 14, 60)
+    write_quota(amount=28)
+    require(used('alice') == 14, '调额清空了累计')
+    write_quota(enabled=False, amount=28)
+    require(api('POST', '/token-quota/usage', {**identity, 'user_id': 'alice'}) == {'matched': False}, '禁用未生效')
+    record('quota_management_disable', [traffic(pods[0], 200, observed=True, user='disabled-only')])
+    write_quota(amount=14)
+    require(used('alice') == 14, '重新启用未保留累计')
+    api('POST', '/token-quota/reset', identity)
+    require(used('alice') == used('bob') == 0, '全用户重置未清零')
+    api('DELETE', '/token-quota' + query)
+    api('GET', '/token-quota' + query, expected=404)
+    api('POST', '/token-quota/reset', identity, expected=404)
+    write_quota()
+    require(used('alice') == 0, '删除重建未从零开始')
+    record('quota_management_delete_recreate', [traffic(pods[0], 200, observed=True, user='alice')])
+    wait_for('重建后重新入账', lambda: used('alice') == 14, 60)
+    record('quota_management_policy_denial', [traffic(pods[1], 429, observed=True, user='alice')])
+    conn = {'service': identity['service'], 'port': 8081,
+            'api_key_hash': hashlib.sha256(b'').hexdigest()}
+    wait_for('并发租约归还', lambda: api('POST', '/conn-quota/usage', conn)['current_count'] == 0, 30)
+    require(api('POST', '/conn-quota/usage', conn) == {
+        'active': True, 'max_concurrent': 20, 'current_count': 0, 'remaining': 20}, '并发用量响应不符')
+
+    scale('deployment/' + COUNTER, 0, COUNTER)
+    record('quota_management_counter_failure_open', [traffic(pod, 200, observed=True, user='alice') for pod in pods])
+    scale('deployment/' + COUNTER, 1)
+    wait_decision(429, 'alice')
+    record('quota_management_counter_recovered', [traffic(pod, 429, observed=True, user='alice') for pod in pods])
+    scale('deployment/' + REDIS, 0, REDIS)
+    record('quota_management_redis_failure_open', [traffic(pod, 200, observed=True, user='alice') for pod in pods])
+    scale('deployment/' + REDIS, 1)
+    wait_decision(429, 'alice')
+    record('quota_management_redis_recovered', [traffic(pod, 429, observed=True, user='alice') for pod in pods])
     return results

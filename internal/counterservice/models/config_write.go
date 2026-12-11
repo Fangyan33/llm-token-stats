@@ -12,7 +12,6 @@ import (
 type ConfigWriteRequest struct {
 	Service       string   `json:"service"`
 	Port          int      `json:"port"`
-	APIKey        string   `json:"api_key"`
 	APIKeyHash    *string  `json:"api_key_hash"`
 	MaxConcurrent *int     `json:"max_concurrent"`
 	Periods       []Period `json:"periods"`
@@ -21,7 +20,7 @@ type ConfigWriteRequest struct {
 }
 
 func (r *ConfigWriteRequest) UnmarshalJSON(data []byte) error {
-	if err := validateConfigFields(data, "service", "port", "api_key", "api_key_hash", "max_concurrent", "periods", "enabled", "description"); err != nil {
+	if err := validateConfigFields(data, "service", "port", "api_key_hash", "max_concurrent", "periods", "enabled", "description"); err != nil {
 		return err
 	}
 	type wire ConfigWriteRequest
@@ -68,8 +67,8 @@ func (r *ConfigWriteRequest) Config() (RateLimitConfig, error) {
 	if r.Enabled == nil {
 		return RateLimitConfig{}, fmt.Errorf("enabled is required and must be a boolean")
 	}
-	if r.APIKeyHash != nil && *r.APIKeyHash != HashAPIKey(r.APIKey) {
-		return RateLimitConfig{}, fmt.Errorf("api_key_hash must equal SHA256(api_key)")
+	if r.APIKeyHash == nil || !credentials.ValidAPIKeyHash(*r.APIKeyHash) {
+		return RateLimitConfig{}, fmt.Errorf("api_key_hash is required and must be 64 lowercase hexadecimal characters")
 	}
 	if (r.MaxConcurrent == nil) == (r.Periods == nil) {
 		return RateLimitConfig{}, fmt.Errorf("provide exactly one of max_concurrent and periods")
@@ -79,7 +78,7 @@ func (r *ConfigWriteRequest) Config() (RateLimitConfig, error) {
 		periods = []Period{{MaxConcurrent: *r.MaxConcurrent}}
 	}
 	cfg := RateLimitConfig{
-		Service: r.Service, Port: r.Port, APIKey: r.APIKey, Periods: periods, Enabled: *r.Enabled,
+		Service: r.Service, Port: r.Port, APIKeyHash: *r.APIKeyHash, Periods: periods, Enabled: *r.Enabled,
 	}
 	if r.Description != nil {
 		cfg.Description, cfg.DescriptionSet = *r.Description, true

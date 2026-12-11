@@ -17,20 +17,19 @@ Counter Service 支持按 Service 端口管理并发额度。空 API Key 规则�
 
 ## 2. 配置契约
 
-一次 `PUT /config` 写入一条规则。规则由 `service + port + api_key` 唯一标识。更新时整体替换该规则的时段和上限；整条规则校验通过后才写入，失败时保留原配置。
+一次 `PUT /conn-quota` 写入一条规则。规则由 `service + port + api_key_hash` 唯一标识。更新时整体替换该规则的时段和上限；整条规则校验通过后才写入，失败时保留原配置。
 
 | 写入字段 | 类型 | 约定 |
 |---|---|---|
 | `service` | 字符串，必填 | 小写的 `namespace/name`，例如 `ai/inference` |
 | `port` | 整数，必填 | Kubernetes Service 的 `spec.ports[].port`，范围为 1 至 65535 |
-| `api_key` | 字符串，可选 | 省略或传空字符串表示共享池；非空字符串表示对应 Key 的独立池 |
+| `api_key_hash` | 字符串，必填 | 64 位小写十六进制 SHA-256；空字符串的摘要表示共享池，其他摘要表示独立池 |
 | `enabled` | 布尔值，必填 | `true` 启用规则，`false` 跳过规则 |
 | `periods` | 非空数组 | 该规则的全部时段。与顶层 `max_concurrent` 必须且只能提供一项 |
 | `periods[].start`、`periods[].end` | 字符串，可选 | 东八区每日的起止时间，格式为 `HH:mm`。同时提供表示指定窗口，同时省略表示全天 |
 | `periods[].max_concurrent` | 非负整数，必填 | 该池在这个窗口的最大在途请求数。显式填 `0` 表示窗口生效、可分配槽位为零 |
 | 顶层 `max_concurrent` | 非负整数 | 全天固定上限的简写 |
 | `description` | 字符串，可选 | 更新时省略则保留已有说明，传空字符串则清空 |
-| `api_key_hash` | 字符串，可选 | 写入时如提供，必须等于 `api_key` 的 SHA-256 小写十六进制值 |
 
 共享池和每个独立池各自定义时段。窗口每天重复，包含起点、不含终点，支持跨午夜。`22:00–02:00` 与 `02:00–05:00` 可以相邻，与 `01:00–03:00` 重叠。只校验**同一条规则**内的重叠；不同池的窗口可以自由交叠。
 
@@ -44,7 +43,7 @@ Counter Service 支持按 Service 端口管理并发额度。空 API Key 规则�
 {
   "service": "ai/inference",
   "port": 8000,
-  "api_key": "",
+  "api_key_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "enabled": true,
   "periods": [
     { "start": "09:00", "end": "18:00", "max_concurrent": 10 },
@@ -59,7 +58,7 @@ Counter Service 支持按 Service 端口管理并发额度。空 API Key 规则�
 {
   "service": "ai/inference",
   "port": 8000,
-  "api_key": "key-a",
+  "api_key_hash": "f10f781241e2246678b6b45c857069208152a53863e47fac33f607ab405006f4",
   "enabled": true,
   "periods": [
     { "start": "12:00", "end": "20:00", "max_concurrent": 2 }
@@ -75,13 +74,13 @@ Counter Service 支持按 Service 端口管理并发额度。空 API Key 规则�
 {
   "service": "ai/inference",
   "port": 8000,
-  "api_key": "",
+  "api_key_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "enabled": true,
   "max_concurrent": 4
 }
 ```
 
-`GET /config` 和 `GET /configs` 返回的规则统一使用 `periods`。查询结果用 `api_key_hash` 标识 Key，不返回明文。上述全天共享规则的查询结果包含以下字段，空字符串的 SHA-256 对应共享池。
+`GET /conn-quota` 和 `GET /conn-quotas` 返回的规则统一使用 `periods`。查询结果用 `api_key_hash` 标识 Key，不返回明文。上述全天共享规则的查询结果包含以下字段，空字符串的 SHA-256 对应共享池。
 
 ```json
 {
@@ -92,6 +91,18 @@ Counter Service 支持按 Service 端口管理并发额度。空 API Key 规则�
   "periods": [{ "max_concurrent": 4 }]
 }
 ```
+
+### 槽位占用查询
+
+`POST /conn-quota/usage` 接收 JSON：`service`、`port`、`api_key_hash` 均必填。只查询所选槽位池；具体 Key 回退到共享池的请求计入共享池，不计入独立池。查询共享池需显式传 `SHA256("")`。
+
+```json
+{"active":true,"max_concurrent":10,"current_count":3,"remaining":7}
+```
+
+`current_count` 只统计到期时间严格晚于 Redis 当前时间的租约，不直接使用 ZCARD。规则禁用、时段外或不存在时仍返回真实占用，`active=false`，`max_concurrent`、`remaining` 为 null。续约沿原池进行，故非活动池也可能存在占用。`remaining=max(0,max_concurrent-current_count)`；降额后允许占用大于新上限。查询不申请或释放租约，失败返回 503。
+
+写入成功统一返回 `200 {"status":"ok"}`，删除返回 `200 {"status":"deleted"}`。查询、删除通过 query 指定相同身份，缺摘要不隐式选择共享池；列表为 `configs/cursor`，结束游标为字符串 `"0"`。没有 ETag 或规则历史。旧 `/config`、`/configs` 和明文 Key 管理格式不再支持；规则及租约使用新 `rl:conn:v2:` 键空间，旧规则不迁移。
 
 ## 3. 请求准入与租约
 

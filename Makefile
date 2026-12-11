@@ -59,7 +59,7 @@ k8s-test-rate-limiter: wasm-limiter
 	cp dist/rate-limiter-plugin.wasm dist/rate-limiter-e2e/
 	docker build -f deploy/rate-limiter/Dockerfile.counter-service-artifacts -t "$(RATE_LIMITER_E2E_IMAGE)" dist/rate-limiter-e2e
 	@for image in redis:8.6.1 python:3.10-slim; do docker image inspect "$$image" >/dev/null 2>&1 || docker pull "$$image" || exit; done
-	kind load docker-image --name kind "$(RATE_LIMITER_E2E_IMAGE)" redis:8.6.1 python:3.10-slim
+	@for image in "$(RATE_LIMITER_E2E_IMAGE)" redis:8.6.1 python:3.10-slim; do kind load docker-image --name kind "$$image" || exit; done
 	cd plugins/rate-limiter && GOWORK=off tinygo build -target=wasi -buildmode=wasi-legacy -scheduler=none -o "$(CURDIR)/dist/rate-limiter-e2e/fault.wasm" ../../tests/rate-limiter/testdata/fault-wasm/main.go
 	python3 scripts/k8s_rate_limiter.py --context kind-kind --image "$(RATE_LIMITER_E2E_IMAGE)" --artifacts "$(CURDIR)/dist/rate-limiter-e2e" --fault-wasm "$(CURDIR)/dist/rate-limiter-e2e/fault.wasm" $(RATE_LIMITER_E2E_ARGS)
 k8s-clean:

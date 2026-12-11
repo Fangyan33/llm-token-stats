@@ -85,10 +85,7 @@
           "maxLength": 512
         },
         "resolution": {
-          "enum": [
-            "resolved",
-            "pending_rule"
-          ]
+          "const": "pending_rule"
         },
         "input_tokens": {
           "type": "integer",
@@ -97,22 +94,6 @@
         "output_tokens": {
           "type": "integer",
           "minimum": 0
-        },
-        "rule_revision": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "window_start_ms": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "window_end_ms": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "charge_digest": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
         }
       }
     },

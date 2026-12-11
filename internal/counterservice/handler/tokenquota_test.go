@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -13,51 +15,86 @@ import (
 	q "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTokenQuotaManagementAndCheck(t *testing.T) {
 	memory := miniredis.RunT(t)
 	now := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
 	memory.SetTime(now)
-	if err := memory.Set("rl:tq:v1:{tq}:state", "ready"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, memory.Set("rl:tq:v2:{tq}:state", "ready"))
 	client := redis.NewClient(&redis.Options{Addr: memory.Addr()})
 	defer client.Close()
+	store := tokenquota.NewStore(client, "rl:")
 	mux := http.NewServeMux()
-	RegisterTokenQuota(mux, tokenquota.NewStore(client, "rl:"), "cluster.local")
-	apiKeyHash := credentials.HashAPIKey([]byte("key001"))
-	path := "/token-quotas/default/service-1/" + apiKeyHash
-	call := func(method, path, body, condition string) *httptest.ResponseRecorder {
+	RegisterTokenQuota(mux, store, "cluster.local")
+	hash := credentials.HashAPIKey([]byte("key001"))
+	path := "/token-quota?" + url.Values{"service": {"default/service-1"}, "api_key_hash": {hash}}.Encode()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
-		request := httptest.NewRequest(method, path, strings.NewReader(body))
-		request.Header.Set("Content-Type", "application/json")
-		if condition == "*" {
-			request.Header.Set("If-None-Match", condition)
-		} else if condition != "" {
-			request.Header.Set("If-Match", condition)
-		}
-		response := httptest.NewRecorder()
-		mux.ServeHTTP(response, request)
-		return response
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
 	}
-	r := call("PUT", path, `{"periods":[{"max_tokens":0}]}`, "*")
-	if r.Code != 201 || r.Header().Get("ETag") != `"1"` {
-		t.Fatalf("create: %d %s", r.Code, r.Body)
+	payload := `{"service":"default/service-1","api_key_hash":"` + hash + `","enabled":true,"periods":[{"max_tokens":0}]}`
+	for range 2 {
+		r := call("PUT", "/token-quota", payload)
+		require.Equal(t, 200, r.Code, r.Body.String())
+		require.JSONEq(t, `{"status":"ok"}`, r.Body.String())
+		require.Empty(t, r.Header().Get("ETag"))
 	}
-	if r = call("PUT", path, `{"periods":[{"max_tokens":1}]}`, "*"); r.Code != 412 {
-		t.Fatalf("duplicate creation: %d %s", r.Code, r.Body)
-	}
-	for _, c := range []struct{ user, want string }{{"", q.MissingUser}, {"alice", q.Exhausted}} {
-		input, _ := json.Marshal(q.CheckRequest{APIKeyHash: apiKeyHash, UserID: c.user, UpstreamCluster: "outbound|8000||service-1.default.svc.cluster.local", StartedMS: now.UnixMilli()})
-		r = call("POST", q.CheckPath, string(input), "")
+	for _, tc := range []struct{ user, want string }{{"", q.MissingUser}, {"alice", q.Exhausted}} {
+		input, _ := json.Marshal(q.CheckRequest{APIKeyHash: hash, UserID: tc.user, UpstreamCluster: "outbound|8000||service-1.default.svc.cluster.local", StartedMS: now.UnixMilli()})
+		r := call("POST", q.CheckPath, string(input))
 		var decision q.Decision
-		if json.Unmarshal(r.Body.Bytes(), &decision) != nil || r.Code != 200 || decision.Decision != c.want {
-			t.Fatalf("check: %d %s", r.Code, r.Body)
-		}
+		require.Equal(t, 200, r.Code, r.Body.String())
+		require.NoError(t, json.Unmarshal(r.Body.Bytes(), &decision))
+		require.Equal(t, tc.want, decision.Decision)
 	}
-	r = call("DELETE", path, "", `"1"`)
-	if r.Code != 200 || r.Header().Get("ETag") != `"2"` {
-		t.Fatalf("disable: %d %s", r.Code, r.Body)
+	r := call("GET", path, "")
+	require.Equal(t, 200, r.Code, r.Body.String())
+	require.NotContains(t, r.Body.String(), "revision")
+	require.NotContains(t, r.Body.String(), "effective_at_ms")
+	r = call("GET", "/token-quotas?cursor=0&limit=1", "")
+	require.Equal(t, 200, r.Code)
+	var page map[string]any
+	require.NoError(t, json.Unmarshal(r.Body.Bytes(), &page))
+	require.Contains(t, page, "configs")
+	require.Contains(t, page, "cursor")
+	require.NotContains(t, page, "items")
+	usage := `{"service":"default/service-1","api_key_hash":"` + hash + `","user_id":"alice"}`
+	submission := tokenquota.Submission{ID: "test", StartedMS: now.UnixMilli(), Charge: q.Charge{Service: "default/service-1", APIKeyHash: hash, UserID: "alice", Input: 7, Resolution: "pending_rule"}}
+	_, err := store.Settle(context.Background(), submission)
+	require.NoError(t, err)
+	r = call("POST", "/token-quota/usage", usage)
+	require.Equal(t, 200, r.Code)
+	require.Contains(t, r.Body.String(), `"used_tokens":7`)
+	for _, body := range []string{usage, strings.Replace(usage, `,"user_id":"alice"`, "", 1)} {
+		r = call("POST", "/token-quota/reset", body)
+		require.Equal(t, 200, r.Code, r.Body.String())
 	}
+	r = call("POST", "/token-quota/usage", usage)
+	require.Contains(t, r.Body.String(), `"used_tokens":0`)
+	for _, invalid := range []string{
+		strings.Replace(payload, hash, "", 1), strings.Replace(payload, hash, credentials.HashAPIKey(nil), 1),
+		strings.Replace(payload, `"api_key_hash"`, `"api_key"`, 1), strings.Replace(payload, `"enabled":true,`, "", 1),
+		strings.Replace(payload, `"enabled":true`, `"enabled":null`, 1), strings.Replace(payload, `"max_tokens":0`, `"max_tokens":null`, 1),
+		strings.Replace(payload, `"max_tokens":0`, `"max_tokens":1.5`, 1), strings.Replace(payload, `"max_tokens":0`, `"start":"09:00","max_tokens":1`, 1),
+		strings.Replace(payload, `"max_tokens":0`, `"max_tokens":0,"max_tokens":1`, 1), strings.Replace(payload, `"enabled":true`, `"port":8000,"enabled":true`, 1),
+	} {
+		r = call("PUT", "/token-quota", invalid)
+		require.Equal(t, 400, r.Code, invalid+" "+r.Body.String())
+	}
+	r = call("POST", "/token-quota/reset", strings.Replace(usage, `"alice"`, `null`, 1))
+	require.Equal(t, 400, r.Code)
+	for _, old := range []string{"/token-quotas/default/service-1/" + hash, "/token-quotas/default/service-1/" + hash + "/usage"} {
+		require.Equal(t, 404, call("PUT", old, payload).Code)
+	}
+	r = call("DELETE", path, "")
+	require.Equal(t, 200, r.Code)
+	require.JSONEq(t, `{"status":"deleted"}`, r.Body.String())
+	require.Equal(t, 404, call("GET", path, "").Code)
+	require.Equal(t, 404, call("POST", "/token-quota/reset", usage).Code)
 }

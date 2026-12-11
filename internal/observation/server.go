@@ -114,7 +114,6 @@ func (s *Server) newID() (string, error) {
 }
 
 type observation struct {
-	quotaResolution   <-chan quota.Resolution
 	quotaIdentity     *q.Charge
 	quotaCharge       *q.Charge
 	s                 *Server
@@ -211,12 +210,6 @@ func (s *Server) start(ctx context.Context, id uint64, f *pb.ObservationFrame) (
 		credentials.ValidAPIKeyHash(identity.ApiKeyHash) && validString(identity.UserId, 512) {
 		if service, _, ok := upstreamservice.ParseUpstreamCluster(st.GetUpstreamCluster(), s.QuotaClusterDomain); ok {
 			o.quotaIdentity = pendingQuota(service, identity.ApiKeyHash, identity.UserId)
-			resolution := make(chan quota.Resolution, 1)
-			select {
-			case s.QuotaQueue <- quota.Submission{ID: e.ObservationID, StartedMS: e.RequestStartedAtMs, Charge: *o.quotaIdentity, ResolveOnly: resolution}:
-				o.quotaResolution = resolution
-			default:
-			}
 		}
 	}
 	o.startRequest(st)

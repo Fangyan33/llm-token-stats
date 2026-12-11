@@ -248,6 +248,9 @@ sql -e 'ADMIN SET FRONTEND CONFIG ("dynamic_partition_enable" = "true");'
 def applications(args, images):
     from observer_storage import configure
     resources = []
+    limiter_namespace = args.rate_limiter_namespace or args.namespace
+    redis_service = 'redis-service' if args.rate_limiter_legacy_source_names else 'rate-limiter-redis'
+    redis_secret = 'redis-secret' if args.rate_limiter_legacy_source_names else 'rate-limiter-redis-secret'
     for name, replicas, ports, cpu, memory in (
             ('observer', 2, {'grpc': 9090, 'health': 9091, 'http-wasm': 9093}, '500m', '256Mi'),
             ('consumer', 1, {'health': 9092}, '250m', '128Mi')):
@@ -270,7 +273,13 @@ def applications(args, images):
                 container['envFrom'].append({'secretRef': {'name': 'llm-token-stats-observer-doris'}})
         else:
             container['envFrom'] = [{'secretRef': {'name': 'llm-token-stats-consumer-credentials'}}]
-        container.setdefault('env', []).append({'name': 'LOG_LEVEL', 'value': 'info'})
+        container.setdefault('env', []).extend([
+            {'name': 'LOG_LEVEL', 'value': 'info'},
+            {'name': 'TOKEN_QUOTA_REDIS_ADDR',
+             'value': f'{redis_service}.{limiter_namespace}.svc.cluster.local:6379'},
+            {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
+                'name': redis_secret, 'key': 'redis-password', 'optional': True}}},
+        ])
         template = pod_spec([container], volumes=[{'name': 'config', 'configMap': {'name': app}}])
         template['metadata']['labels'] = {'app': app}
         resources.append(resource('Deployment', app, args.namespace, spec={

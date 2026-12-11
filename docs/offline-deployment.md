@@ -58,7 +58,7 @@ python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context "$CONTEXT" \
 Token 配额限流还需要完成以下配置：
 
 - 包内 EnvoyFilter 已启用 `token_quota`；使用 `/token-quotas/{namespace}/{name}/{api_key_hash}` 管理配额规则。没有匹配规则的请求直接放行。
-- 给 Observer 设置 `TOKEN_QUOTA_REDIS_ADDR=<Redis Service>.<限流命名空间>.svc.cluster.local:6379`，通过同命名空间 Secret 注入 `REDIS_PASSWORD`。Kafka 模式的 Consumer 也设置相同配置。Redis 名称默认是 `rate-limiter-redis`，旧源码名称模式是 `redis-service`；跨命名空间部署需要在采集命名空间配置密码 Secret。`REDIS_KEY_PREFIX` 必须与 Counter Service 一致，默认 `rl:`。
+- Observer 和 Kafka 模式的 Consumer 清单已包含 `TOKEN_QUOTA_REDIS_ADDR`，自动指向打包参数指定的限流命名空间。`REDIS_PASSWORD` 引用本命名空间 Secret 的 `redis-password` 键。默认 Service 和 Secret 为 `rate-limiter-redis`、`rate-limiter-redis-secret`，旧源码名称模式使用 `redis-service`、`redis-secret`。密码引用设为可选，以便尚未部署限流 Redis 时采集服务仍可启动。启用配额前须创建密码 Secret，跨命名空间时在采集命名空间创建同名、同密码 Secret，创建或更新后重启 Observer 和 Consumer。`REDIS_KEY_PREFIX` 必须与 Counter Service 一致，默认 `rl:`。
 - 仅在新账本初始化完成后，将 `rl:tq:v1:{tq}:state` 设为 `ready`。已有账本需保留原有计数，禁止通过清空 Redis 重置。未完成账本初始化或依赖故障时按故障放行。
 - 验证真实用量扣减和超限响应：并发超限默认返回 `Concurrent request limit exceeded`，Token 配额耗尽返回 `Token quota exceeded`，状态码均为 429。
 

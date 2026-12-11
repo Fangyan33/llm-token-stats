@@ -114,6 +114,28 @@ class DistributionTests(unittest.TestCase):
                       sts['spec']['template']['spec']['containers'][0]['envFrom'])
         self.assertTrue(any(r['kind'] == 'CronJob' for r in resources))
 
+    def test_quota_redis_environment_matches_limiter_resources(self):
+        for legacy in (False, True):
+            for mode in ('doris', 'kafka'):
+                with self.subTest(legacy=legacy, mode=mode):
+                    args = self.args('--namespace', 'collection',
+                                     '--rate-limiter-namespace', 'limits')
+                    args.rate_limiter_legacy_source_names = legacy
+                    args.observer_output_mode = mode
+                    workloads = [r for r in bundle.applications(args, self.images())
+                                 if r['kind'] in ('Deployment', 'StatefulSet')]
+                    self.assertEqual(len(workloads), 2 if mode == 'kafka' else 1)
+                    for workload in workloads:
+                        container = workload['spec']['template']['spec']['containers'][0]
+                        env = {entry['name']: entry for entry in container['env']}
+                        service = 'redis-service' if legacy else 'rate-limiter-redis'
+                        secret = 'redis-secret' if legacy else 'rate-limiter-redis-secret'
+                        self.assertEqual(env['TOKEN_QUOTA_REDIS_ADDR']['value'],
+                                         service + '.limits.svc.cluster.local:6379')
+                        self.assertEqual(env['REDIS_PASSWORD']['valueFrom'], {
+                            'secretKeyRef': {'name': secret, 'key': 'redis-password',
+                                             'optional': True}})
+
     def test_configs_share_topic_database_and_migrations_in_required_order(self):
         args = self.args('--namespace', 'isolated', '--database', 'offline_data', '--topic', 'offline-events')
         args.observer_output_mode = 'kafka'

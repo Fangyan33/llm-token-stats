@@ -10,7 +10,7 @@
 | [限流插件](../../../plugins/rate-limiter/internal/plugin/root.go)、[定时器和租约](../../../plugins/rate-limiter/internal/plugin/renewal.go) | 扩展请求头阶段的有界异步状态机，先检查 token、再按原规则 acquire 并发租约。释放、续租只面向实际取得的并发租约。 |
 | [根模块共享包](../../../pkg/) | 规划的 tokenquota 包在此定义键、摘要、窗口和规则校验。Redis 访问归属服务端。 |
 | [采集 Wasm](../../../plugins/gateway-observer/)、[观察协议](../../../api/observation/v1/observation.proto)、[Observer](../../../internal/observation/server.go) | 计算 Bearer 密钥摘要，读取原始 user-id 和请求头阶段的 Envoy cluster，扩展 Start，Observer 冻结路由 Service 与用量并提交实时任务。请求及响应回调直接 Continue。 |
-| [事件](../../../internal/events/)、[Doris 批处理](../../../internal/consumer/processor.go)、[直写恢复](../../../internal/producer/direct.go)、[消费位点](../../../internal/ingestworker/batching.go) | 将配额结算字段纳入版本化事件、规范编码和 Doris 批次；登记可恢复的待扣明细。增加共用补扣执行逻辑，由当前写入端在回执确认后触发，并运行持久任务扫描。 |
+| [事件](../../../internal/events/)、[Doris 批处理](../../../internal/consumer/batch.go)、[直写恢复](../../../internal/producer/direct.go)、[消费位点](../../../internal/ingestworker/batching.go) | 投递事件保留补扣上下文，构造 Doris 行前移除。写入端在回执确认后触发共用的内存补扣执行逻辑。 |
 
 ### 现有并发限流的改动范围
 
@@ -151,7 +151,7 @@ return "applied"
 
 在 `Start` 增加可选 `QuotaIdentity quota_identity = 23`，子消息只含 `api_key_hash`、`user_id`。另加 `optional string upstream_cluster = 24` 传递可信的请求头阶段路由上下文，最大 1024 字节，复用现有帧上限。原字段 17 的临时 `api_key` 继续用于统计侧 `customer_lookup` 的查询与清理。Observer 收到 Start 后解析路由并冻结 `service` 和 `api_key_hash`。旧帧缺摘要、摘要非法或上游无法识别时继续统计并跳过配额结算。实时扣减和 Doris 补扣都使用所保存的摘要。统计事件的顶层 `api_key_id` 仍取客户查询结果。响应回调及重试继续使用 Start 固定的 Service。协议修改后执行 `make generate`。以新旧消息交叉测试可选字段缺失、最大帧预算和敏感字段过滤。
 
-按[结算事件契约](../user-token-quota.md#结算事件契约)扩展事件类型、Schema、规范编码、合成样例和 Doris 映射。消费端将结算用输入、输出与已有上报统计列对照校验。新字段参与新事件摘要，旧事件按旧编码核验。升级读端后再启用生产端。
+按[结算事件契约](../user-token-quota.md#结算事件契约)扩展投递事件类型、Schema 和规范编码。消费端将结算用输入、输出与已有上报统计列对照校验。补扣字段用于投递，生成 Doris 统计事件时移除。升级读端后再启用生产端。
 
 沿用[现有解析器](../../../internal/adapters/chatcompletions/parser.go)的整帧替换语义。不要在看到首条 usage 时提交，也不要因为前一候选和最后候选数值不同而记冲突。将最终候选自身的字段有效性、归一化冲突和输入输出完整性封装为一个纯函数。现有 `usage_eligible` 同时受观察完整性约束，不能直接作为断流扣减条件。
 
@@ -171,55 +171,23 @@ finalize():
 
 Redis worker 使用固定数量协程、独立连接池和写超时。使用不可变明细值，不向后台传观察对象、解析器或含正文的缓冲。Observer 收到 `[DONE]` 后若连接保持打开，队列有容量且配额账户已确定，应能在 End 到达前观察到 Redis 累加。统计归属查询的等待不阻塞实时扣减。规则查询晚到时，通过单一所有者串行推进状态。收尾时仍未取得规则且 Service、摘要和用户齐备，则落待解析明细。
 
-## 6. Doris 持久任务、回执与恢复
+## 6. 批次确认后补扣与失败指标
 
-在[初始化迁移](../../../migrations/doris/metering/)和[升级迁移](../../../migrations/doris/upgrades/)加入以下逻辑表，随包提供迁移 SQL、更新字段文档与 Stream Load 校验。初始化和升级使用各自序列的下一可用编号。待扣和结果分表，使旧批次重放写入任务时无法覆盖已完成状态。
+`quota_charge` 随 SQLite spool 或 Kafka 事件传递，仅用于补扣。构造 Doris 行前复制统计事件并移除该对象，使用移除后的事件计算 `payload_hash` 和 `event_json`。沿用已有表、列、迁移和批次回执。
 
-| 拟增表 | 唯一键及主要列 |
-| --- | --- |
-| `quota_charge_tasks` | `(source_kind, receipt_key, observation_id, payload_hash)`。存事件日期、冻结配额身份、请求开始毫秒、输入输出、解析状态和已知窗口。保存原批次回执定位列。 |
-| `quota_charge_resolutions` | `(observation_id, payload_hash)`。仅待解析任务使用，保存首次确定的历史版本、账户、窗口和摘要，或确认无匹配规则的结果。 |
-| `quota_charge_results` | `(observation_id, payload_hash)`。保存 `applied`、`no_rule` 或 `conflict`、处理时间及摘要。Redis 返回 already_applied 也落 applied。未确认写成功及溢出需保留诊断，不可误标已完成。 |
-
-`receipt_key` 按来源和完整原生回执主键编码。直写来自 `(observer_source_id, batch_id)`，Consumer 来自 `(kafka_topic, kafka_partition, first_offset, last_offset, batch_id)`。任务关联已有回执时用实际键值，避免不同模式或分区的偏移碰撞。处理相同观察、不同 payload 的冲突沿用已有证据检查；对内容矛盾的金额不再扣第二笔，记录已入账与待核对的信息。
-
-```text
-Processor.Process(batch):
-    沿用 raw、rejected、冲突证据和日期通知的加载流程
-    从 batch 的合格 usage 事件派生确定性的任务行和 label
-    Load 并确认任务行可见；再 Load 并确认原生批次回执可见
-    非阻塞唤醒补扣协程；返回成功
-    直写端随后回收 SQLite 批次；Consumer 随后提交 offset
-
-Recover(batch):
-    若已有匹配回执 → 任务已持久化，唤醒扫描后沿原流程回收
-    若缺回执 → 使用冻结批次和确定性 label 重放 Process
-
-Settle(task):
-    只处理原生回执可见、没有完成结果的任务
-    对 pending_rule 用历史配置解析并持久化结果，再提交 Redis
-    无匹配规则 → 记 no_rule；存储故障 → 留待重试
-    resolved → 调用与 Observer 相同的 Redis 脚本
-    applied 或 already_applied → 持久化完成结果
-    conflict → 隔离并记录；网络超时 → 保留任务并退避
-```
-
-在写入端确认批次后按该批任务键立即尝试补扣，定期扫描作为重启和通知丢失的恢复入口。扫描使用两支按原生键 JOIN 回执的查询拼合直写、Consumer 候选，再反查完成表，分片限量取任务。按分片轮询并给失败任务独立退避，避免故障记录长期占住扫描首批。不要只按请求时间设置单向水位。多副本扫描同一任务允许重复投递，确定性的历史解析、固定的输入和 Redis 脚本保证同一笔只累加一次。待解析的规则历史必须保留；无法确认历史完整时保留任务并告警。
-
-| 崩溃或丢包位置 | 重启后结果 |
-| --- | --- |
-| 任务已写，Doris 回执未写 | 后台暂不扣；写入端重放，原生回执可见后可扣。 |
-| 回执已写，未通知、未回收 SQLite 或未提交 offset | 后台可从持久表发现；重复批次不覆盖完成回执。 |
-| Redis 已扣，客户端未收到回包或未写完成回执 | 用同一 ID 重试，收到 already_applied 后写完成回执。 |
-| Redis 数据丢失 | 隔离普通结算和准入，恢复规则备份，在受控重建代次重放 Doris 已确认明细（包括已有完成回执），恢复过程中继续收集待扣。完整性核对通过后切换 ready，再追赶积压。 |
+- Observer 直写在 `Processor.Process` 成功或确认已有匹配回执后，从冻结批次提取结算明细，非阻塞入队，再进入原回收流程。
+- Consumer 在 `Processor.Process` 成功后，从当前批次提取结算明细，非阻塞入队，再沿用原提交 offset 流程。
+- 两种模式使用同一有界内存队列和独立 worker。待解析任务按请求开始时间查历史规则，复用实时扣减的 Redis 脚本及 `observation_id`。`applied`、`already_applied`、`no_rule` 为正常完成。
+- 补扣 Redis 写入失败、超时、冲突、非法账本、队列满或接收端未配置时，按笔增加 `metering_quota_makeup_failures_total`。指标无用户、Key、观察 ID 标签。补扣失败不阻塞批次回收、位点提交或业务转发。
+- 已完成补扣接力后的内存队列随进程退出而丢失。现有批次自然重放可再次触发补扣，Redis 去重保护已入账记录。持久账本恢复依赖 Redis 备份。
 
 ## 7. 交付及验收
 
 1. 先实现共享类型、键、历史窗口、配置 CAS 和扣减脚本。跑规则日界、空档、窗口内调额、待切换和同毫秒并发测试。用真实 Redis 验证脚本整数边界、断连、超时重试和原子可见性。
-2. 部署 Doris 迁移和兼容读端，再启用密钥摘要采集、Observer 实时扣减与两种写入端的待扣登记。最后在新窗口为选定 Key + Service 启用准入。关闭准入时允许业务继续转发，已入库的待扣仍处理。
+2. 先部署兼容读端，再启用密钥摘要采集、Observer 实时扣减与两种写入端的内存补扣。最后在新窗口为选定 Key + Service 启用准入。关闭准入时允许业务继续转发，已入队的补扣仍处理。
 3. 开发阶段执行根目录 `make test`、网关 Wasm ABI 检查和 `make k8s-test-rate-limiter`。通过 `--list-tests` 确认新增用例后定向运行；双插件用 `make k8s-test K8S_TEST_ARGS='--context kind-kind --group coexistence'`。保留实测记录并删除本次 E2E 创建的测试命名空间。
 4. 在隔离集群验证同 Key 两个用户、同用户不同 Service、缺头规则优先级、零额度、跨窗 SSE、并发在途超额和配额超限后其余用户仍成功。分别覆盖上游不可识别、Counter Service 与 Redis 超时、统计归属查询中断及远程 Wasm 加载故障，核对真实转发与既有并发租约释放。
-5. 暂停 Doris 刷盘，验证 Observer 直写 Redis 可先触发下一请求的 429。停 Kafka 后在 Doris 直写模式让实时 Redis 提交失败，验证回执可见后自动补一次；Consumer 路径重复同一恢复矩阵。记录 `[DONE]` 到 Redis 生效的延迟、待补条数和最老年龄、去重和冲突数、故障放行及队列丢弃。日志和指标标签均避免暴露凭据和用户标识。
+5. 暂停 Doris 刷盘，验证 Observer 直写 Redis 可先触发下一请求的 429。停 Kafka 后在 Doris 直写模式让实时 Redis 提交失败，验证回执可见后自动补一次；Consumer 路径重复同一恢复矩阵。记录 `[DONE]` 到 Redis 生效的延迟、补扣失败数和去重结果、故障放行及队列丢弃。日志和指标标签均避免暴露凭据和用户标识。
 6. 以真实并发量分别测量准入延迟、单主 Redis 脚本吞吐、每观察去重键内存及补扣追赶速度。采集网关按仓库容量目标对照启用前后 Pod RSS。单测、隔离集群实测和生产验收分别报告。
 
 ## 8. 端到端测试用例
@@ -228,7 +196,7 @@ Settle(task):
 
 - 使用 `kind-kind`、Kubernetes 1.22.17、Istio 1.13.5 和 `istio/proxyv2:1.13.5`，每轮使用独立测试命名空间。用例独立建规则、用户和记录标识。普通用例先证明两个插件已加载、规则可命中、正常请求可入账；故障用例再注入故障。用前置鉴权 fixture 放行已登记的测试 Bearer，无需返回 Key ID。使用真实 Istio 路由选择上游。仅在核对统计归属独立性时使用 `service_lookup` fixture。
 - 时段用例用测试专用时钟控制管理写入和网关流开始时间，统一用 UTC+08:00。通过 fixture 屏障控制响应、SSE 帧、Doris 回执和故障恢复顺序，按可观测状态有界轮询。需要证明“尚未发生”的断言在对应屏障保持关闭时检查，超时失败并保留诊断。
-- 普通准入用例默认关闭并发限制，模型 fixture 正常返回 200。对本地 400/429 同时核对模型侧该请求的命中数为零。对故障放行核对模型确实收到请求、状态码及响应体完整返回、请求在对应超时预算内恢复。按请求关联标识定位事件，再以 `observation_id` 对齐 Redis 去重记录、Doris 明细和完成结果。
+- 普通准入用例默认关闭并发限制，模型 fixture 正常返回 200。对本地 400/429 同时核对模型侧该请求的命中数为零。对故障放行核对模型确实收到请求、状态码及响应体完整返回、请求在对应超时预算内恢复。按请求关联标识定位事件，用 `observation_id` 对齐 Redis 去重记录及现有 Doris 统计事件，并核对写入端的补扣失败指标。
 - 补扣矩阵中的“两种模式”分别运行 `--group coexistence --observer-output-mode doris` 和 `--group coexistence --observer-output-mode kafka`。直写不部署 Kafka 和 Consumer。Kafka 模式核对实际分区的 offset。收集响应、用量查询、账本、回执、租约与故障触发证据，逐编号记录结果。测试结束用 `kubectl --context kind-kind delete namespaces <本次创建的命名空间>` 清理，保留本地诊断。
 
 ### 管理 API 与规则生效
@@ -259,18 +227,18 @@ Settle(task):
 | TQ-R10 | 加权路由按实际分支计数 | 同一 Host 和路径加权指向两个 Service。先使一个 Service 的账户耗尽，再发请求覆盖两个分支。用网关路由信息和模型 fixture 命中记录定位实际分支。 | 耗尽分支返回 429，有余额分支正常转发且仅给自身入账。同一条被放行的请求中，限流 check 的 cluster 和 Start 中的 cluster 一致。 |
 | TQ-R11 | 改投后仍扣初始 Service | 让请求头阶段选中 Service A，再通过位于两插件之后的测试过滤器更改路由条件并清除 Envoy 路由缓存，使 router 转发到 Service B，由 B 返回完整 usage。分别记录准入 cluster 和模型 B 的真实命中。 | 检查和实时入账均归 A，B 的账户无该请求增量。重放同一观察时仍归 A。 |
 | TQ-R12 | 不支持的上游与统计归属独立 | 分别路由至非 Kubernetes 的可达上游、模拟 cluster 属性不可读或为空，并对可识别的 Kubernetes 上游注入 `service_lookup` 超时或返回不同的统计映射。 | 前两类不读取 token 规则、正常转发且无配额结算记录。Kubernetes 上游仍按实际选中的 Service 入账并在耗尽时返回 429。 |
-| TQ-R13 | 密钥轮换独立计数 | 用旧密钥在接近阈值时开启一条长流并暂扣响应。给新密钥的摘要配置独立规则，让同一用户用新密钥发请求，再释放旧流并重放旧事件。令客户查询对新旧密钥返回同一个统计 Key ID。 | 新摘要从自己的余额起算。旧流只增加旧摘要账户一次，最终旧账户返回 429，新账户仍按自身用量准入。Doris 顶层统计 `api_key_id` 一致，配额明细的摘要不同。 |
+| TQ-R13 | 密钥轮换独立计数 | 用旧密钥在接近阈值时开启一条长流并暂扣响应。给新密钥的摘要配置独立规则，让同一用户用新密钥发请求，再释放旧流并重放旧事件。令客户查询对新旧密钥返回同一个统计 Key ID。 | 新摘要从自己的余额起算。旧流只增加旧摘要账户一次，最终旧账户返回 429，新账户仍按自身用量准入。Doris 顶层统计 `api_key_id` 一致，投递事件的配额摘要不同。 |
 
-### Doris 补扣、重放与账本恢复
+### 批次确认、补扣与失败指标
 
 | 编号 | 场景 | 前置条件及操作 | 通过条件 |
 | --- | --- | --- | --- |
-| TQ-D01 | Doris 回执触发补扣 | 两种模式分别只阻断 Observer 到 Redis 的实时写入，保留检查和补扣连接。发送成功的模型响应，待任务行可见后控制批次回执写入。 | 回执前用量不变；回执可见后完成补扣，账户精确增加该笔用量。直写环境无 Kafka；Kafka 模式确认 offset 在待扣行及回执可见后才提交。 |
-| TQ-D02 | 回执前后崩溃 | 两种模式分别设两个子例，在待扣行可见但回执缺失时、回执可见但尚未回收 SQLite 或提交 offset 时中止写入进程。重启时复用原 PVC 或原消费组。 | 前一子例在重放补齐回执前不扣减。后一子例即使唤醒通知丢失也能扫描到任务。最终只有一次 Redis 增量和一条对应完成结果，原批次进度可继续。 |
-| TQ-D03 | Redis 已写但响应丢失 | 使用测试代理确认 Redis 已执行脚本后丢弃返回；在补扣子例中再模拟写完成结果前重启。调度两个补扣副本或重放同一事件。 | 同一 `observation_id` 的 used 增量与 seen 标记一致；所有后续投递只走已处理分支，最终完成结果为 `applied`。 |
-| TQ-D04 | 同 ID 不同明细与数值边界 | 从真实网关请求取得结算事件，重放同一观察 ID 的不同金额或不同账户明细。另以受控账本初值分别验证超过 2^53 的整数和累加超过 int64 上限。 | 冲突产生可定位的诊断，两个账户合计只保留第一笔增量。大整数精确，溢出保持原 used 且不新增对应 seen，不标记完成。 |
-| TQ-D05 | 待解析按历史规则补扣 | 在 Observer 解析规则时注入暂时不可用，保留已冻结的上游 Service 和配额身份，写入 `pending_rule`。切换到下一个窗口或新规则版本后恢复查询。 | 补扣依请求起始时间解析旧窗口并持久化解析结果，当前账户无该笔增量。无历史匹配的独立子例记为 `no_rule`。 |
-| TQ-D06 | 重建与积压追赶 | 两种模式各准备已完成的 Doris 明细和未处理任务。隔离 token Redis 数据，按计划从规则备份及已确认明细重建；重建期间继续经网关请求。 | 重建期间 token 检查按故障放行，普通扣减等待恢复。切回 ready 后，已完成明细及待扣分别按实际用量恢复且只算一次，达到阈值的下一请求恢复 429。并发配置和活动租约可继续读写。 |
+| TQ-D01 | Doris 回执触发补扣 | 两种模式分别只阻断 Observer 到 Redis 的实时写入，保留检查和补扣连接。发送成功的模型响应，控制已有批次回执写入。 | 回执前用量不变；回执后内存补扣使账户精确增加。直写环境无 Kafka。Doris 的 schema 和事件形状与原格式一致。 |
+| TQ-D02 | 批次自然重放 | 分别在回执可见前后重启写入端，复用原 SQLite 卷或消费组。针对消费进度已提交后内存任务丢失另设子例。 | 尚可重放的批次再次尝试补扣，同一观察只累加一次。进度已提交的内存任务没有数据库恢复入口。 |
+| TQ-D03 | Redis 执行后丢失响应 | 确认 Redis 已执行脚本后丢弃响应，再重放同一冻结批次。 | 首次超时计入失败指标；重放返回已处理，Redis 保持一笔增量。 |
+| TQ-D04 | 同 ID 不同明细与数值边界 | 从真实网关请求取得结算事件，重放同一观察 ID 的不同金额或不同账户明细。另以受控账本初值分别验证超过 2^53 的整数和累加超过 int64 上限。 | 冲突计入失败指标，两个账户合计只保留第一笔增量。大整数精确，溢出保持原 used 且不新增对应 seen，计入失败指标。 |
+| TQ-D05 | 待解析按历史规则补扣 | 在 Observer 解析规则时注入暂时不可用，保留已冻结的上游 Service 和配额身份，写入 `pending_rule`。切换到下一个窗口或新规则版本后恢复查询。 | 补扣按原请求起始时间解析旧窗口，当前账户无该笔增量。无历史匹配时跳过扣减。 |
+| TQ-D06 | 补扣失败与业务隔离 | 两种写入模式分别断开补扣 worker 到 Redis 的连接或填满内存队列，再让批次确认。 | `metering_quota_makeup_failures_total` 按失败笔数增加，批次回收或 offset 正常推进，业务继续转发。 |
 
 ### 依赖故障与真实业务转发
 
@@ -288,8 +256,8 @@ Settle(task):
 | TQ-C01 | 旧插件、旧客户端接新 Counter Service | 用旧镜像和原配置写入共享、独立规则并持有活跃流。保留 Redis 数据升级服务，继续运行原 CRUD、分页和导入脚本。 | 字段、状态码和旧游标契约匹配；独立槽用完可借共享槽，两池用完按现有响应拒绝；原 `lease_id` 可续约、释放。 |
 | TQ-C02 | 新插件加载旧配置 | 分别接旧、新 Counter Service。省略 token 段，停用 token 账本和 Observer，再发起可触发并发阈值的流。 | token 检查调用数为 0；并发按原格式执行 acquire、renew、release，原超时及自定义拒绝响应生效。 |
 | TQ-C03 | 新插件双启用、接旧 Counter Service | 模拟滚动升级或回滚，请求命中旧实例的 token 路由 404；分别用空池和已满池发送请求。 | 404 仅跳过 token 检查，原格式 acquire 各发一次；空池转发，满池仍按旧策略拒绝。 |
-| TQ-C04 | 双策略顺序及故障隔离 | 双启用。分别触发缺少 `user-id`、token 已耗尽、token 有余额但并发槽满，以及没有有效 Bearer 且共享并发槽已满。再注入 token 超时及迟到拒绝、并发依赖故障。 | token 明确拒绝的请求没有 acquire 调用。无有效 Bearer 时跳过 token 检查，仍按共享并发槽判定。token 故障时并发有完整判定机会；并发故障时已通过 token 检查的请求转发，已取得租约正常释放。 |
-| TQ-C05 | 停用、回滚与存储隔离 | 创建 token 待补记录，并占用一个并发租约。关闭 token 开关、恢复旧配置，再回滚插件或服务，保留兼容补扣组件处理积压。 | 活动租约可继续更新和释放，原并发规则可用。已入库的 token 待扣继续完成，操作范围限定在 token 自己的配置与键。 |
+| TQ-C04 | 双策略顺序及故障隔离 | 双启用。分别触发缺少 `user-id`、token 已耗尽、token 有余额但并发槽满，以及没有有效 Bearer 且共享并发槽已满。再注入 token 超时及迟到拒绝、并发依赖故障。 | token 明确拒绝的请求没有 acquire 调用。token 429 正文为 `Token quota exceeded`，默认并发 429 正文为 `Concurrent request limit exceeded`，自定义并发消息仍可生效。无有效 Bearer 时跳过 token 检查，仍按共享并发槽判定。token 故障时并发有完整判定机会；并发故障时已通过 token 检查的请求转发，已取得租约正常释放。 |
+| TQ-C05 | 停用、回滚与存储隔离 | 创建 token 待补记录，并占用一个并发租约。关闭 token 开关、恢复旧配置，再回滚插件或服务，让兼容补扣组件处理尚未退出进程里的内存队列。 | 活动租约可继续更新和释放，原并发规则可用。尚在内存队列的 token 补扣继续尝试，操作范围限定在 token 自己的配置与键。 |
 | TQ-C06 | 共用摘要、独立配置 | 用并发 `PUT /config` 写入具体 Key 规则。取旧 `GET /config` 返回的摘要，用同一 Service 在新路径创建、更新、停用 token 规则。随后修改原并发配置，再查询 token 规则及用量。 | 两个接口识别同一摘要。token 写入不改变并发配置、活动租约或 `/configs` 结果；并发写入不改变 token 规则版本、状态或已用量。 |
 
 并发兼容用例复用[并发管理契约测试](../../../internal/counterservice/handler/config_contract_test.go)和[并发依赖故障测试](../../../internal/counterservice/handler/acquire_fail_open_test.go)的断言。加载及故障放行结果需记录已覆盖的故障阶段，并注明 Envoy 宿主故障等未覆盖边界。

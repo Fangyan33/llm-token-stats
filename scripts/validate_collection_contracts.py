@@ -393,7 +393,7 @@ def validate_repository():
     ddl = (ROOT / "migrations/doris/metering/001_init.sql").read_text(encoding="utf-8")
     columns = set(re.findall(r"^\s+(\w+)\s+(?:DATE|VARCHAR|CHAR|BIGINT|SMALLINT|INT|STRING|TINYINT|BOOLEAN|ARRAY|MAP|DATETIME)", ddl, re.M))
     fields = load(ROOT / "api/events/v1/metering-event.schema.json")["properties"]
-    require(set(fields) - {"usage"} <= columns, "event_doris_column_drift")
+    require(set(fields) - {"usage", "quota_charge"} <= columns, "event_doris_column_drift")
     require(all(n in columns and n + "_source" in columns for n in TOKEN_NAMES), "token_doris_column_drift")
     # Identity comparison must agree across hashes, evidence reads and both
     # database projections; route diagnostics must never re-enter this key.

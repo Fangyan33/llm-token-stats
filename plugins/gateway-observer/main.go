@@ -2,6 +2,7 @@ package main
 
 import (
 	"container/heap"
+	"encoding/binary"
 	"strconv"
 	"strings"
 	"time"
@@ -914,7 +915,17 @@ func (h *httpContext) OnDelete() {
 	h.s = nil
 }
 func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, adapter, ct, enc string) []byte {
-	b := w.UInt(nil, 1, uint64(now.UnixMilli()))
+	var quota []byte
+	var upstream string
+	started := now.UnixMilli()
+	routeCluster := property("cluster_name")
+	requestTime, _ := proxywasm.GetProperty([]string{"request", "time"})
+	if len(requestTime) == 8 && len(routeCluster) > 0 && len(routeCluster) <= 1024 && utf8.ValidString(routeCluster) {
+		if ms := int64(binary.LittleEndian.Uint64(requestTime)) / int64(time.Millisecond); ms > 0 {
+			started, upstream = ms, routeCluster
+		}
+	}
+	b := w.UInt(nil, 1, uint64(started))
 	b = w.String(b, 2, h.instanceID)
 	b = w.String(b, 3, h.cfg.ConfigVersion)
 	b = w.String(b, 4, routeinfo.Name(route))
@@ -928,6 +939,13 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 	apiKey := credentials.Bearer(authorization)
 	if len(apiKey) > 0 {
 		b = w.Bytes(b, 17, apiKey)
+		user, err := proxywasm.GetProperty([]string{"request", "headers", "user-id"})
+		if upstream != "" && err == nil && requestmeta.Value(string(user), requestmeta.MaxUserID) {
+			quota = w.String(nil, 1, credentials.HashAPIKey(apiKey))
+			quota = w.String(quota, 2, string(user))
+			b = w.Bytes(b, 23, quota)
+			b = w.String(b, 24, upstream)
+		}
 	}
 	clear(authorization)
 	b = w.String(b, 11, "POST")

@@ -21,6 +21,7 @@ import (
 
 type Sink interface{ Emit(*events.Event) }
 type Producer struct {
+	onDorisConfirmed     func([]*events.Event)
 	mu                   sync.Mutex
 	c                    *kgo.Client
 	pending              map[*kgo.Record]time.Time
@@ -71,14 +72,18 @@ func Options(k config.Kafka) ([]kgo.Opt, error) {
 	return o, nil
 }
 func New(ctx context.Context, cfg config.Kafka, h *health.State, fatal func()) (*Producer, error) {
-	return newProducer(ctx, config.Config{Kafka: cfg}, h, fatal, nil)
+	return newProducer(ctx, config.Config{Kafka: cfg}, h, fatal, nil, nil)
 }
 
-func NewObserver(ctx context.Context, cfg config.Config, h *health.State, fatal func(), store *doris.Store) (*Producer, error) {
-	return newProducer(ctx, cfg, h, fatal, store)
+func NewObserver(ctx context.Context, cfg config.Config, h *health.State, fatal func(), store *doris.Store, onConfirmed ...func([]*events.Event)) (*Producer, error) {
+	var callback func([]*events.Event)
+	if len(onConfirmed) > 0 {
+		callback = onConfirmed[0]
+	}
+	return newProducer(ctx, cfg, h, fatal, store, callback)
 }
 
-func newProducer(ctx context.Context, cfg config.Config, h *health.State, fatal func(), store *doris.Store) (*Producer, error) {
+func newProducer(ctx context.Context, cfg config.Config, h *health.State, fatal func(), store *doris.Store, onConfirmed func([]*events.Event)) (*Producer, error) {
 	if err := cfg.Kafka.ProducerDefaults(); err != nil {
 		return nil, err
 	}
@@ -89,7 +94,7 @@ func newProducer(ctx context.Context, cfg config.Config, h *health.State, fatal 
 	if mode == "doris" && store == nil {
 		return nil, errors.New("Doris output requires a configured store")
 	}
-	p := &Producer{cfg: cfg.Kafka, mode: mode, h: h, fatal: fatal, pending: map[*kgo.Record]time.Time{}}
+	p := &Producer{onDorisConfirmed: onConfirmed, cfg: cfg.Kafka, mode: mode, h: h, fatal: fatal, pending: map[*kgo.Record]time.Time{}}
 	if mode == "kafka" || cfg.KafkaEndpoint() == nil {
 		c, err := p.client()
 		if err != nil {

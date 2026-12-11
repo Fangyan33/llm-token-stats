@@ -203,6 +203,9 @@ func (p *Producer) runDirect(ctx context.Context) {
 		if batch == nil {
 			continue
 		}
+		if p.onDorisConfirmed != nil {
+			p.onDorisConfirmed(batch.Batch.Events)
+		}
 		attempts = 0
 		logging.Recovered("spool_doris", "observer_doris_batch_recovered")
 		p.h.Gauge("observer_doris_batch_rows", int64(batch.Count))

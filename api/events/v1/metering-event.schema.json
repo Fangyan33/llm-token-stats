@@ -59,6 +59,63 @@
     "customer_name"
   ],
   "properties": {
+    "quota_charge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "service",
+        "api_key_hash",
+        "user_id",
+        "resolution",
+        "input_tokens",
+        "output_tokens"
+      ],
+      "properties": {
+        "service": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+/[a-z0-9-]+$"
+        },
+        "api_key_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "user_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "resolution": {
+          "enum": [
+            "resolved",
+            "pending_rule"
+          ]
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rule_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_start_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_end_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "charge_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
     "response_streaming": {
       "type": [
         "boolean",

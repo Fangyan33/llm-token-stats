@@ -40,12 +40,16 @@ func (s *State) Gauge(name string, value int64) {
 }
 
 func (s *State) Count(name string) {
+	s.AddCount(name, 1)
+}
+
+func (s *State) AddCount(name string, count int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.counts == nil {
 		s.counts = map[string]int64{}
 	}
-	s.counts[name]++
+	s.counts[name] += count
 }
 func (s *State) Handler() http.Handler {
 	m := http.NewServeMux()

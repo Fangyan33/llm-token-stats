@@ -9,6 +9,8 @@ import (
 	"github.com/Fangyan33/llm-token-stats/internal/ingestworker"
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
 	"github.com/Fangyan33/llm-token-stats/internal/producer"
+	"github.com/Fangyan33/llm-token-stats/internal/quotaingest"
+	"github.com/Fangyan33/llm-token-stats/internal/tokenquota"
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"os"
 	"os/signal"
@@ -43,6 +45,14 @@ func run() error {
 	if err != nil {
 		return logging.WithCause("consumer_initialization_failed", err)
 	}
+	ledger, closeLedger := tokenquota.OpenFromEnv()
+	defer closeLedger()
+	var makeup chan tokenquota.Submission
+	if ledger != nil {
+		makeup = make(chan tokenquota.Submission, 256)
+		go quotaingest.RunMakeup(ctx, ledger, makeup, h)
+	}
+	w.OnDorisConfirmed = quotaingest.ConfirmedBatch(h, makeup)
 	if err = w.Run(ctx); err != nil && ctx.Err() == nil {
 		return logging.WithCause("consumer_failure", err)
 	}

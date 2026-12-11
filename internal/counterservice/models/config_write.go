@@ -2,10 +2,9 @@ package models
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"strings"
 )
 
@@ -61,8 +60,7 @@ func validateConfigFields(data []byte, allowed ...string) error {
 }
 
 func HashAPIKey(apiKey string) string {
-	sum := sha256.Sum256([]byte(apiKey))
-	return hex.EncodeToString(sum[:])
+	return credentials.HashAPIKey([]byte(apiKey))
 }
 
 // Config validates the entire write before any Redis command can be issued.

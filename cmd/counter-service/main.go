@@ -13,6 +13,7 @@ import (
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/handler"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/redis"
+	"github.com/Fangyan33/llm-token-stats/internal/tokenquota"
 )
 
 func main() {
@@ -47,6 +48,7 @@ func main() {
 	mux.Handle("/renew", handler.NewRenewHandler(client))
 	mux.Handle("/config", configHandler)
 	mux.Handle("/configs", configHandler)
+	handler.RegisterTokenQuota(mux, tokenquota.NewStore(client.Rdb(), keyPrefix), clusterDomain)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))

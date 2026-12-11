@@ -30,6 +30,7 @@ type rootContext struct {
 	dispatchHTTPCall httpCallDispatcher
 	setTickPeriod    func(uint32) error
 	contextID        uint32
+	pendingTokens    map[uint32]*httpContext
 	pendingAcquires  map[uint32]*httpContext
 	resumeRequest    func() error
 	sendResponse     func(uint32, [][2]string, []byte, int32) error
@@ -45,6 +46,8 @@ type httpContext struct {
 	contextID          uint32
 	acquirePending     bool
 	acquireDeadline    time.Time
+	tokenDeadline      time.Time
+	tokenCluster       string
 }
 
 func NewVMContext() types.VMContext {
@@ -128,12 +131,13 @@ func (r *rootContext) NewHttpContext(contextID uint32) types.HttpContext {
 func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (action types.Action) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			h.clearPendingToken()
 			h.clearPendingAcquire()
 			safeLogCriticalf("request headers panic: %v; failing open", recovered)
 			action = types.ActionContinue
 		}
 	}()
-	if h.root == nil || !h.root.asyncDistributed || !h.root.renewalReady {
+	if h.root == nil || (!h.root.asyncDistributed && !h.root.cfg.TokenQuota.Enabled) || !h.root.renewalReady {
 		return types.ActionContinue
 	}
 	authority, err := proxywasm.GetHttpRequestHeader(":authority")
@@ -154,7 +158,10 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (ac
 	}
 
 	h.distributedAPIKey = apiKey
-	return h.dispatchAcquire(string(cluster), apiKey)
+	if h.root.cfg.TokenQuota.Enabled && apiKey != "" && h.dispatchToken(string(cluster), apiKey) {
+		return types.ActionPause
+	}
+	return h.continueConcurrent(string(cluster))
 }
 
 func (h *httpContext) dispatchAcquire(cluster, apiKey string) types.Action {
@@ -213,6 +220,7 @@ func (h *httpContext) OnHttpStreamDone() {
 			safeLogCriticalf("release panic: %v; business response remains unchanged", recovered)
 		}
 	}()
+	h.clearPendingToken()
 	h.clearPendingAcquire()
 
 	if h.distributedLeaseID == "" || h.root == nil {

@@ -111,6 +111,9 @@ func (w *Worker) processPartition(ctx context.Context, fp kgo.FetchTopicPartitio
 			logging.Debug("batch_processing", "topic", fp.Topic, "partition", fp.Partition, "first_offset", b.First, "last_offset", b.Last, "record_count", len(b.Records))
 			p := consumer.Processor{Store: store, Owns: func() bool { return w.ownsEpoch(fp.Partition, epoch) }}
 			err = p.Process(c, b)
+			if err == nil && w.OnDorisConfirmed != nil {
+				w.OnDorisConfirmed(b.Events)
+			}
 			if err == nil {
 				err = c.Err()
 			}

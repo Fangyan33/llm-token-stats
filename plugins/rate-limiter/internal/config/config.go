@@ -12,7 +12,7 @@ import (
 
 const (
 	defaultErrorStatusCode           = 429
-	defaultErrorMessage              = "Rate limit exceeded"
+	defaultErrorMessage              = "Concurrent request limit exceeded"
 	defaultCounterServiceAcquirePath = "/acquire"
 	defaultCounterServiceReleasePath = "/release"
 	defaultCounterServiceRenewPath   = "/renew"
@@ -20,9 +20,35 @@ const (
 )
 
 type Config struct {
+	TokenQuota           TokenQuotaConfig       `yaml:"token_quota"`
 	AcceptedRequestHosts HostPatterns           `yaml:"accepted_request_hosts"`
 	DistributedLimit     DistributedLimitConfig `yaml:"distributed_limit"`
 	ErrorResponse        ErrorResponse          `yaml:"error_response"`
+}
+
+type TokenQuotaConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	Cluster   string `yaml:"cluster"`
+	TimeoutMS int    `yaml:"timeout_ms"`
+}
+
+func (c *TokenQuotaConfig) UnmarshalYAML(n *yaml.Node) error {
+	type fields TokenQuotaConfig
+	var value fields
+	if n.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i < len(n.Content); i += 2 {
+		switch n.Content[i].Value {
+		case "enabled", "cluster", "timeout_ms":
+		default:
+			return nil
+		}
+	}
+	if n.Decode(&value) == nil && value.TimeoutMS >= 0 {
+		*c = TokenQuotaConfig(value)
+	}
+	return nil
 }
 
 type DistributedLimitConfig struct {
@@ -100,6 +126,12 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("configuration must contain one YAML document")
 	}
 	cfg.applyDefaults()
+	if cfg.TokenQuota.Cluster == "" {
+		cfg.TokenQuota.Cluster = cfg.DistributedLimit.CounterService.Cluster
+	}
+	if cfg.TokenQuota.Cluster == "" {
+		cfg.TokenQuota.Enabled = false
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}

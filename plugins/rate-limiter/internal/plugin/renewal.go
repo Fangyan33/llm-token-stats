@@ -44,8 +44,8 @@ func renewalInterval(ttlMS int) time.Duration {
 
 func (r *rootContext) configureRenewalTimer() {
 	period := time.Second
-	needed := r.asyncDistributed || len(r.activeLeases) > 0 || len(r.pendingAcquires) > 0
-	if len(r.pendingAcquires) > 0 {
+	needed := r.cfg.TokenQuota.Enabled || len(r.pendingTokens) > 0 || r.asyncDistributed || len(r.activeLeases) > 0 || len(r.pendingAcquires) > 0
+	if len(r.pendingAcquires) > 0 || len(r.pendingTokens) > 0 {
 		period = 100 * time.Millisecond
 	}
 	if r.asyncDistributed {
@@ -97,6 +97,11 @@ func (r *rootContext) trackLease(id string, cs config.CounterServiceConfig, star
 func (r *rootContext) OnTick() {
 	defer r.recoverRoot("timer")
 	now := r.currentTime()
+	for _, pending := range r.pendingTokens {
+		if !now.Before(pending.tokenDeadline) && proxywasm.SetEffectiveContext(pending.contextID) == nil {
+			pending.finishToken()
+		}
+	}
 	for _, pending := range r.pendingAcquires {
 		if !now.Before(pending.acquireDeadline) {
 			r.resumePendingAcquire(pending)

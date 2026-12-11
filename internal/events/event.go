@@ -8,10 +8,13 @@ import (
 	"errors"
 	"github.com/Fangyan33/llm-token-stats/internal/config"
 	"github.com/Fangyan33/llm-token-stats/internal/identitylookup"
+	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"github.com/Fangyan33/llm-token-stats/pkg/requesthost"
 	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
 	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
+	q "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
+	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
 	"math"
 	"sort"
 	"time"
@@ -55,6 +58,9 @@ func Decode(b, key []byte, now time.Time) (*Event, error) {
 	var e Event
 	if strictjson.Decode(b, &e) != nil {
 		return nil, errors.New("event_json")
+	}
+	if !validQuota(&e) {
+		return nil, errors.New("event_quota_charge")
 	}
 	if !requestmeta.Valid(e.UserID, e.UserAgent, e.RequestHeaders) {
 		return nil, errors.New("event_request_headers")
@@ -288,4 +294,30 @@ func timingValid(e *Event) bool {
 		}
 	}
 	return true
+}
+
+func validQuota(e *Event) bool {
+	c := e.QuotaCharge
+	if c == nil {
+		return true
+	}
+	if e.EventType != "usage_observed" || e.Usage == nil || e.Usage.InputTokens.Value == nil ||
+		e.Usage.OutputTokens.Value == nil || e.Usage.InputTokens.Source != "reported" ||
+		e.Usage.OutputTokens.Source != "reported" || c.Input != *e.Usage.InputTokens.Value ||
+		c.Output != *e.Usage.OutputTokens.Value || c.Input < 0 || c.Output < 0 || c.Input > math.MaxInt64-c.Output ||
+		!credentials.ValidAPIKeyHash(c.APIKeyHash) || upstreamservice.ValidateService(c.Service, 1) != nil ||
+		!requestmeta.Value(c.UserID, 512) {
+		return false
+	}
+	if _, conflict := Status(e.Usage); conflict || e.UsageStatus == "conflict" {
+		return false
+	}
+	if c.Resolution == "pending_rule" {
+		return c.Revision == 0 && c.StartMS == 0 && c.EndMS == 0 && c.ChargeDigest == ""
+	}
+	if c.Resolution != "resolved" || c.Revision <= 0 || c.StartMS <= 0 || c.StartMS > e.RequestStartedAtMs || c.EndMS <= e.RequestStartedAtMs {
+		return false
+	}
+	expected := c.Resolve(q.Window{Revision: c.Revision, StartMS: c.StartMS, EndMS: c.EndMS}, e.RequestStartedAtMs)
+	return expected.ChargeDigest == c.ChargeDigest
 }

@@ -18,22 +18,23 @@ import (
 )
 
 type Worker struct {
-	Cfg           config.Config
-	Store         *doris.Store
-	Health        *health.State
-	Client        *kgo.Client
-	mu            sync.Mutex
-	owned         map[int32]bool
-	ready         map[int32]bool
-	pending       map[int32]*consumer.Batch
-	buffered      map[int32]*recordBuffer
-	blocked       map[int32]bool
-	retryAt       map[int32]time.Time
-	auditOK       bool
-	auditRetry    retrySchedule
-	setupRetry    map[int32]retrySchedule
-	setupPending  map[int32]*maintenanceLoad
-	repairPending *repairBatch // Accessed only by the main consumer loop.
+	OnDorisConfirmed func([]*events.Event)
+	Cfg              config.Config
+	Store            *doris.Store
+	Health           *health.State
+	Client           *kgo.Client
+	mu               sync.Mutex
+	owned            map[int32]bool
+	ready            map[int32]bool
+	pending          map[int32]*consumer.Batch
+	buffered         map[int32]*recordBuffer
+	blocked          map[int32]bool
+	retryAt          map[int32]time.Time
+	auditOK          bool
+	auditRetry       retrySchedule
+	setupRetry       map[int32]retrySchedule
+	setupPending     map[int32]*maintenanceLoad
+	repairPending    *repairBatch // Accessed only by the main consumer loop.
 	// gate serializes partition lifecycle changes with bounded processing rounds.
 	gate     sync.RWMutex
 	epochs   map[int32]uint64

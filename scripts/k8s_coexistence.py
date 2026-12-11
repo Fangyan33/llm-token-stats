@@ -105,7 +105,7 @@ def checks(h):
         return int(h.kubectl('-n', ns, 'exec', 'deployment/' + FIXTURE, '-c', 'fixture', '--',
                              'wget', '-qO-', 'http://127.0.0.1:8081/test/coexistence-hits'))
 
-    def traffic(pod, expected, observed=False):
+    def traffic(pod, expected, observed=False, user=None):
         identifier = str(uuid.uuid4())
         before = upstream_hits()
         with h.forwarding(pod):
@@ -113,7 +113,8 @@ def checks(h):
             try:
                 status, _, headers = h.request('/v1/chat/completions',
                     {'model': 'fixture', 'test_case': 'coexistence',
-                     'messages': [{'role': 'user', 'content': 'coexistence'}]}, identifier)
+                     'messages': [{'role': 'user', 'content': 'coexistence'}]}, identifier,
+                    extra_headers={'user-id': user} if user is not None else None)
             except urllib.error.HTTPError as exc:
                 status, headers = exc.code, exc.headers
                 exc.close()
@@ -130,7 +131,7 @@ def checks(h):
                               'FROM metering.events_raw WHERE event_type="usage_observed" '
                               f'AND logical_request_id="{identifier}";').strip()
                 return value if value else None
-            expected_row = '429\tunknown\tNULL\tNULL\t0' if expected == 429 else '200\tknown\t10\t4\t1'
+            expected_row = f'{expected}\tunknown\tNULL\tNULL\t0' if expected in (400, 429) else '200\tknown\t10\t4\t1'
             require(wait_for('Doris 可见当前请求', row, 90) == expected_row, '采集状态或用量与实际响应不符')
         return {'pod': pod, 'request_id': identifier, 'status': status, 'elapsed_seconds': round(elapsed, 3),
                 'upstream_requests': upstream_requests}
@@ -218,6 +219,12 @@ def checks(h):
     require(observer['spec']['workloadSelector']['labels'] == limiter['spec']['workloadSelector']['labels'] == selector,
             '两个插件的网关选择器不同')
     remove_filter(h.filter_name)
+    h.kubectl('-n', ns, 'patch', 'statefulset', OBSERVER, '-p', json.dumps({
+        'spec': {'template': {'spec': {'containers': [{'name': 'observer', 'env': [
+            {'name': 'TOKEN_QUOTA_REDIS_ADDR', 'value': REDIS + ':6379'},
+            {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
+                'name': REDIS + '-secret', 'key': 'redis-password'}}}]}]}}}}))
+    rollout('statefulset/' + OBSERVER)
     scale('deployment/' + GATEWAY, 2)
     if previous_image:
         # The historical Wasm imports proc_exit from its command-mode toolchain.
@@ -272,6 +279,49 @@ def checks(h):
     active_observer = Reloader(h.args.context, ns, h.filter_name).reload()['discovery_name']
     expect_filter_order(pods, active_observer, active_limiter)
     record('observer_restored', [traffic(pod, 429, observed=True) for pod in pods])
+
+    limit(20)
+    h.kubectl('-n', ns, 'exec', 'deployment/' + REDIS, '--', 'sh', '-c',
+              'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET "rl:tq:v1:{tq}:state" ready')
+    key_hash = hashlib.sha256(h.credential.encode()).hexdigest()
+    quota_path = f'/token-quotas/{ns}/{FIXTURE}/{key_hash}'
+    with h.forwarding(service=COUNTER):
+        request = urllib.request.Request(h.url + quota_path, method='PUT',
+                                         data=b'{"periods":[{"max_tokens":14}]}',
+                                         headers={'Content-Type': 'application/json', 'If-None-Match': '*'})
+        with h.http.open(request, timeout=10) as response:
+            require(response.status == 201, '无法创建用户 token 规则')
+    quota_filter = copy.deepcopy(limiter)
+    patch = next(p for p in quota_filter['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
+    cfg = patch['patch']['value']['typed_config']['config']['configuration']
+    cfg['value'] += '\ntoken_quota:\n  enabled: true\n  timeout_ms: 1000\n'
+    h.apply(quota_filter)
+    active_limiter = reload_limiter()
+    expect_filter_order(pods, active_observer, active_limiter)
+    cases = [traffic(pods[0], 400, observed=True), traffic(pods[0], 200, observed=True, user='alice')]
+
+    def applied():
+        with h.forwarding(service=COUNTER):
+            req = urllib.request.Request(h.url + quota_path + '/usage', method='POST',
+                                         data=b'{"user_id":"alice"}',
+                                         headers={'Content-Type': 'application/json'})
+            with h.http.open(req, timeout=10) as response:
+                return json.load(response).get('used_tokens') == 14
+
+    wait_for('用户 token 实际用量入账', applied, 60)
+    alice_request = cases[-1]['request_id']
+    payload = h.sql('SELECT event_json FROM metering.events_raw WHERE event_type="usage_observed" '
+                    f'AND logical_request_id="{alice_request}";').strip()
+    require(payload and '"quota_charge"' not in payload, 'Doris 统计事件包含配额明细')
+    cases.append(traffic(pods[1], 429, observed=True, user='alice'))
+    cases.append(traffic(pods[1], 200, observed=True, user='bob'))
+    record('token_quota_shared_across_gateways', cases)
+
+    h.apply(limiter)
+    active_limiter = reload_limiter()
+    limit(0)
+    wait_policy_denial(pods)
+    expect_filter_order(pods, active_observer, active_limiter)
 
     for app in (COUNTER, REDIS):
         scale('deployment/' + app, 0, app)

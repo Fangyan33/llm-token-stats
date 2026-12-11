@@ -50,6 +50,11 @@ message Cancel {}
 // Stops only request-body capture, never the observation or business stream.
 message RequestBodyStopped {}
 
+message QuotaIdentity {
+  string api_key_hash = 1;
+  string user_id = 2;
+}
+
 message Start {
   reserved 5, 7, 8, 9, 10;
   reserved "service_id", "api_key_id", "customer_id", "application_id", "identity_status";
@@ -70,6 +75,8 @@ message Start {
   optional string user_agent = 20; // 标准 User-Agent，最多 2048 UTF-8 字节
   map<string, string> request_headers = 21; // 小写白名单头名，最多 16 项
   bool request_body_capture_enabled = 22;
+  QuotaIdentity quota_identity = 23;
+  optional string upstream_cluster = 24;
 }
 
 message ResponseHeaders {

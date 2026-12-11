@@ -14,6 +14,7 @@ import (
 	"github.com/Fangyan33/llm-token-stats/internal/config"
 	"github.com/Fangyan33/llm-token-stats/internal/consumer"
 	"github.com/Fangyan33/llm-token-stats/internal/events"
+	"github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -140,5 +141,93 @@ func TestDirectUnknownSchemaStaysOnDisk(t *testing.T) {
 	batch, err := p.nextDirect(context.Background(), time.Now())
 	if batch != nil || err == nil || !strings.Contains(err.Error(), "unknown_schema") || p.byTarget["doris"].count != 1 {
 		t.Fatalf("unknown schema batch %v, error %v, pending %v", batch, err, p.byTarget)
+	}
+}
+
+type quotaReceiptStore struct {
+	checked chan struct{}
+	release chan struct{}
+}
+
+func (s quotaReceiptStore) ObserverConfirmed(ctx context.Context, _ *consumer.Batch) (bool, error) {
+	close(s.checked)
+	select {
+	case <-s.release:
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (quotaReceiptStore) Load(context.Context, string, string, []byte, []map[string]any) error {
+	return errors.New("confirmed batch must not be written to Doris again")
+}
+
+func (quotaReceiptStore) Evidence(context.Context, []string) ([]consumer.Evidence, error) {
+	return nil, errors.New("confirmed batch must not query Doris again")
+}
+
+func TestDirectQuotaCallbackWaitsForExistingReceipt(t *testing.T) {
+	p := testSpool(t, t.TempDir())
+	p.cfg.SpoolMaxBytes = 1 << 20
+	p.mode = "doris"
+	store := quotaReceiptStore{checked: make(chan struct{}), release: make(chan struct{})}
+	p.direct = &directWriter{
+		store: store, limits: config.BatchLimits{Rows: 1, Bytes: 4 << 20, FlushMS: 1},
+		validation: config.Consumer{AcceptedConfigs: []string{"collection-v1"}},
+	}
+	p.directResults = make(chan *directBatch)
+	p.directSettled = make(chan struct{})
+	confirmed := make(chan *events.Event, 1)
+	p.onDorisConfirmed = func(batch []*events.Event) {
+		confirmed <- batch[0]
+	}
+
+	record := directFixture(t, time.Now())
+	var event events.Event
+	if err := json.Unmarshal(record.Value, &event); err != nil {
+		t.Fatal(err)
+	}
+	event.QuotaCharge = &tokenquota.Charge{
+		Service: "default/model", APIKeyHash: strings.Repeat("a", 64), UserID: "test-user",
+		Input: *event.Usage.InputTokens.Value, Output: *event.Usage.OutputTokens.Value, Resolution: "pending_rule",
+	}
+	var err error
+	record.Value, err = events.Canonical(&event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueueTest(t, p, record)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		p.runDirect(ctx)
+	}()
+	defer func() { cancel(); <-stopped }()
+	select {
+	case <-store.checked:
+	case <-ctx.Done():
+		t.Fatal("receipt was not checked")
+	}
+	select {
+	case <-confirmed:
+		t.Fatal("quota callback ran before the receipt was confirmed")
+	default:
+	}
+	close(store.release)
+	select {
+	case got := <-confirmed:
+		if got.ObservationID != event.ObservationID || got.QuotaCharge == nil || got.QuotaCharge.UserID != "test-user" {
+			t.Fatalf("unexpected callback event: %v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("confirmed batch did not invoke the quota callback")
+	}
+	select {
+	case <-p.directResults:
+	case <-ctx.Done():
+		t.Fatal("confirmed batch did not proceed to reclamation")
 	}
 }

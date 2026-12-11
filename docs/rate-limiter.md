@@ -28,7 +28,7 @@ distributed_limit:
     lease_ttl_ms: 30000
 error_response:
   status_code: 429
-  message: Rate limit exceeded
+  message: Concurrent request limit exceeded
 ```
 
 限流和采集各自配置 `accepted_request_hosts`。网关使用 `:authority` 匹配精确 DNS 域名、各级子域通配符（如 `*.example.org`）或 `*`。子域通配不包含根域。请求域名忽略大小写、末尾点及合法端口，名单中的域名不能带端口。空名单、未命中、IP 或无效域名直接转发。非法名单会禁用限流并记录配置错误。
@@ -147,6 +147,21 @@ acquire的Redis连接等待、执行和重试共用500ms预算。Wasm对非200�
 
 创建或查询使用 `/token-quotas/default/service-1/<api_key_hash>`，可直接复制并发查询为该 Key 返回的 `api_key_hash`。两个 Wasm 对 Bearer 密钥计算相同的 SHA-256 摘要，分别用于 token 检查和结算。轮换产生新摘要，新密钥使用独立规则和余额。同一 Service 的各端口和 subset 共用 token 额度。若请求重试改投其他 Service，仍按首次准入选择的 Service 入账。
 
-例如，同一把 Key 被甲、乙使用时，两人各有自己的 token 额度；同时进行的请求仍竞争该 Key 在目标 Service 端口的并发槽，独立槽用满后可尝试共享槽。两项都启用时先查 token，明确缺头或耗尽时直接返回 400 或 429，此次请求不占并发槽。token 检查放行或发生故障后，继续执行原有并发检查；槽位用满仍可按现有 `error_response` 拒绝。
+例如，同一把 Key 被甲、乙使用时，两人各有自己的 token 额度；同时进行的请求仍竞争该 Key 在目标 Service 端口的并发槽，独立槽用满后可尝试共享槽。两项都启用时先查 token，明确缺头或耗尽时直接返回 400 或 429，此次请求不占并发槽。token 检查放行或发生故障后，继续执行原有并发检查；槽位用满仍按 `error_response` 拒绝，默认 429 正文为 `Concurrent request limit exceeded`。token 额度耗尽时的 429 正文为 `Token quota exceeded`，缺少用户头的 400 正文为 `Missing user-id header`。
 
 设计中的网关开关为 `token_quota.enabled`，省略时关闭。只使用并发限制的部署可继续用原插件配置、Redis 数据和 `scripts/import-service-configs.sh`。升级时先更新 Counter Service 和结算组件，再更新插件，最后显式开启 token 检查。接口示例、错误码和用量查询见[管理 API 契约](spec/user-token-quota.md#管理-api)，新旧版本的验收场景见[实施计划](spec/plan/user-token-quota.md#并发兼容验收)。
+
+### 启用用户 token 配额
+
+配额沿用现有 Doris schema。Counter Service 和 Observer 使用同一个 Redis 账本前缀和 Kubernetes 集群域。给 Observer 设置 `TOKEN_QUOTA_REDIS_ADDR`，用 Secret 注入 `REDIS_PASSWORD`。两端的 `REDIS_KEY_PREFIX` 默认都是 `rl:`，`KUBERNETES_CLUSTER_DOMAIN` 默认都是 `cluster.local`。Kafka 模式的 Consumer 也配置相同的 Redis 环境变量，用于在 Doris 批次确认后补扣。补扣失败由写入端的 `metering_quota_makeup_failures_total` 计数。
+
+只在新账本初始化完毕后，将 Redis 键 `rl:tq:v1:{tq}:state` 设为 `ready`。该键缺失或标为 `rebuilding` 时，token 准入按故障放行。部署时沿用管理网段的访问控制，仅对受信调用方开放规则管理和内部检查路径。
+
+在限流 Wasm 配置中启用以下配置。若省略 `cluster`，沿用并发限流的 Counter Service cluster。生产启用前验证请求头阶段的 Envoy `request.time` 和 `cluster_name` 可读取。
+
+```yaml
+token_quota:
+  enabled: true
+  cluster: counter-service
+  timeout_ms: 1000
+```

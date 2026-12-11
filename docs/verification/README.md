@@ -8,7 +8,7 @@
 - [ECDS 故障与恢复](envoyfilter-ecds-verification.md)、[请求标识](request-id-verification.md)、[请求头](request-header-verification.md)、[请求模型](request-model-verification.md)
 - [请求输入估算正式事件](request-body-token-event-verification.md)、[请求输入估算原型](request-body-token-prototype-verification.md)、[TTFT 和 TPOT](request-performance-verification.md)
 
-- [限流合仓验证](rate-limiter-reorganization-verification.md)
+- [限流合仓验证](rate-limiter-reorganization-verification.md)、[用户 Token 配额](user-token-quota-verification.md)
 
 ## 数据库与汇总
 

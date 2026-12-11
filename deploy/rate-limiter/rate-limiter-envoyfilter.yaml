@@ -70,7 +70,7 @@ spec:
                       lease_ttl_ms: 30000
                   error_response:
                     status_code: 429
-                    message: Rate limit exceeded
+                    message: Concurrent request limit exceeded
     - applyTo: HTTP_FILTER
       match:
         context: GATEWAY

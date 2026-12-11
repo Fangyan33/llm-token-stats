@@ -1,5 +1,7 @@
 package events
 
+import "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
+
 const SchemaVersion = 1
 
 type Token struct {
@@ -68,4 +70,6 @@ type Event struct {
 	RawUsageJSON           string            `json:"raw_usage_json"`
 	RawUsageTruncated      bool              `json:"raw_usage_truncated"`
 	AnomalyCodes           []string          `json:"anomaly_codes"`
+
+	QuotaCharge *tokenquota.Charge `json:"quota_charge,omitempty"`
 }

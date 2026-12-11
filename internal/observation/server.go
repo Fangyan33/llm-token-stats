@@ -15,12 +15,15 @@ import (
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
 	"github.com/Fangyan33/llm-token-stats/internal/producer"
 	"github.com/Fangyan33/llm-token-stats/internal/requesttokens"
+	quota "github.com/Fangyan33/llm-token-stats/internal/tokenquota"
 	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"github.com/Fangyan33/llm-token-stats/pkg/observationwire"
 	"github.com/Fangyan33/llm-token-stats/pkg/requesthost"
 	"github.com/Fangyan33/llm-token-stats/pkg/requestid"
 	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	"github.com/Fangyan33/llm-token-stats/pkg/routeinfo"
+	q "github.com/Fangyan33/llm-token-stats/pkg/tokenquota"
+	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -55,6 +58,8 @@ func (Codec) Unmarshal(b []byte, v any) error {
 }
 
 type Server struct {
+	QuotaQueue         chan<- quota.Submission
+	QuotaClusterDomain string
 	pb.UnimplementedObservationServiceServer
 	Cfg              config.Observer
 	Sink             producer.Sink
@@ -109,6 +114,9 @@ func (s *Server) newID() (string, error) {
 }
 
 type observation struct {
+	quotaResolution   <-chan quota.Resolution
+	quotaIdentity     *q.Charge
+	quotaCharge       *q.Charge
 	s                 *Server
 	capture           uint64
 	e                 *events.Event
@@ -199,6 +207,18 @@ func (s *Server) start(ctx context.Context, id uint64, f *pb.ObservationFrame) (
 	o := &observation{s: s, capture: id, e: &e, p: chatcompletions.New(), lookup: lookup, started: time.Now(), seq: 1, base: base, reservation: base,
 		requestEvent: &requestEvent{server: s, captureEnabled: st.RequestBodyCaptureEnabled}}
 	o.eos[0] = st.RequestEndStream
+	if identity := st.GetQuotaIdentity(); s.QuotaQueue != nil && identity != nil &&
+		credentials.ValidAPIKeyHash(identity.ApiKeyHash) && validString(identity.UserId, 512) {
+		if service, _, ok := upstreamservice.ParseUpstreamCluster(st.GetUpstreamCluster(), s.QuotaClusterDomain); ok {
+			o.quotaIdentity = pendingQuota(service, identity.ApiKeyHash, identity.UserId)
+			resolution := make(chan quota.Resolution, 1)
+			select {
+			case s.QuotaQueue <- quota.Submission{ID: e.ObservationID, StartedMS: e.RequestStartedAtMs, Charge: *o.quotaIdentity, ResolveOnly: resolution}:
+				o.quotaResolution = resolution
+			default:
+			}
+		}
+	}
 	o.startRequest(st)
 	return o, nil
 }
@@ -284,6 +304,9 @@ func (o *observation) feed(f *pb.ObservationFrame) string {
 		o.bodySeq[1] = b.BodySeq
 		o.offset[1] += uint64(len(b.Data))
 		o.eos[1] = b.EndStream
+		if p.Done || (!p.SSE && b.EndStream) {
+			o.freezeQuotaUsage()
+		}
 	}
 	if end := f.GetEnd(); end != nil {
 		if o.request != nil && (!end.RequestBodyCaptureComplete || end.LastRequestBodySeq != o.bodySeq[0] || end.RequestBytesSeen != o.offset[0]) {
@@ -318,6 +341,8 @@ func (o *observation) finalize() {
 		p.Anomaly(a)
 	}
 	p.Finalize()
+	o.freezeQuotaUsage()
+	e.QuotaCharge = o.quotaCharge
 	if reason != "finalized" {
 		// ACK reasons and Kafka anomaly codes are separate closed enums.
 		if reason == "resource_limit" {

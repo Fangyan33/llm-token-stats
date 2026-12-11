@@ -107,7 +107,11 @@ func FreezeIngest(ctx context.Context, rs []IngestRecord, source string, c confi
 			b.Rejected = append(b.Rejected, row)
 			continue
 		}
-		canonical, _ := events.Canonical(e)
+		// The quota envelope travels through the spool and Kafka. Doris receives
+		// the existing statistical event and computes its hash from that event.
+		statistical := *e
+		statistical.QuotaCharge = nil
+		canonical, _ := events.Canonical(&statistical)
 		var row map[string]any
 		json.Unmarshal(canonical, &row)
 		delete(row, "usage")

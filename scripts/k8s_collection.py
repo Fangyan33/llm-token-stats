@@ -443,8 +443,10 @@ class Harness:
                         process.kill()
                         process.wait(timeout=5)
 
-    def request(self, path, body=None, request_id=None, method=None):
+    def request(self, path, body=None, request_id=None, method=None, extra_headers=None):
         headers = {'Host': 'wasm-verify.local', 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.credential}
+        if extra_headers:
+            headers.update(extra_headers)
         if request_id:
             headers['x-request-id'] = request_id
             headers['x-client-request-id'] = request_id

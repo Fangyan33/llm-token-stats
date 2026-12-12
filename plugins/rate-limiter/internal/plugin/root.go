@@ -23,6 +23,8 @@ type rootContext struct {
 	counterService   config.CounterServiceConfig
 	asyncDistributed bool
 	activeLeases     map[string]*activeLease
+	leaseSchedule    leaseHeap
+	leaseIntervals   map[time.Duration]int
 	started          bool
 	renewalReady     bool
 	tickPeriod       uint32
@@ -227,7 +229,7 @@ func (h *httpContext) OnHttpStreamDone() {
 	if h.distributedLeaseID == "" || h.root == nil {
 		return
 	}
-	delete(h.root.activeLeases, h.distributedLeaseID)
+	h.root.removeLease(h.distributedLeaseID)
 
 	cs := h.counterService
 	body, _ := json.Marshal(struct {

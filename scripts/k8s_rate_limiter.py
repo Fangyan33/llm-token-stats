@@ -184,6 +184,8 @@ class Suite:
                         {"name": "ISTIO_META_UNPRIVILEGED_POD", "value": "true"}],
                     "ports": [{"containerPort": 8080}],
                     "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}}})
+        # Resolve service.ns.svc.cluster.local before appending search suffixes.
+        gateway["spec"]["template"]["spec"]["dnsConfig"] = {"options": [{"name": "ndots", "value": "4"}]}
         gateway["spec"]["replicas"] = 2
         meta = gateway["spec"]["template"]["metadata"]
         meta["labels"]["istio"] = "llm-token-stats-rate-limiter-e2e"
@@ -411,7 +413,14 @@ class Suite:
     def restart_counter(self):
         self.k("-n", self.ns, "rollout", "restart", COUNTER)
         self.k("-n", self.ns, "rollout", "status", COUNTER, "--timeout=60s", timeout=70)
-        self.cs = self.forward("service/llm-token-stats-rate-limiter-e2e-counter-service", 8080)[0]
+        # Service port-forward can still pick a terminating Pod after a rollout.
+        pods = json.loads(self.k("-n", self.ns, "get", "pods", "-l",
+                                 "app=" + COUNTER.split("/")[1], "-o", "json"))["items"]
+        live = [pod["metadata"]["name"] for pod in pods if not pod["metadata"].get("deletionTimestamp")]
+        check(len(live) == 1, "Counter Service 滚动更新后应有一个存活副本")
+        self.cs = self.forward("pod/" + live[0], 8080)[0]
+        # A ready Pod does not imply that the fixture's Service route has converged.
+        eventually(lambda: request(self.fixture, "/counter-health")["status"] == 200, 30)
 
     def leases(self, service=None, key=None, port=8080):
         service = service or self.service

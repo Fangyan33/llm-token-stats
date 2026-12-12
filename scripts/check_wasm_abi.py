@@ -35,8 +35,10 @@ if args.rate_limiter:
     required_exports |= {'proxy_on_request_headers', 'proxy_on_http_call_response', 'proxy_on_done'}
     required_imports = {'proxy_http_call', 'proxy_continue_stream', 'proxy_send_local_response'}
 else:
-    required_exports |= {'proxy_on_grpc_receive', 'proxy_on_grpc_close', 'proxy_on_grpc_receive_initial_metadata',
-                         'proxy_on_grpc_receive_trailing_metadata', 'proxy_on_request_body'}
+    required_exports |= {'proxy_on_grpc_receive', 'proxy_on_grpc_close', 'proxy_on_request_body'}
+    # Envoy 1.21 can re-enter the VM during synchronous no-healthy-upstream replies.
+    metadata_callbacks = {'proxy_on_grpc_receive_initial_metadata', 'proxy_on_grpc_receive_trailing_metadata'}
+    assert not exports & metadata_callbacks, exports & metadata_callbacks
     required_imports = {'proxy_grpc_stream', 'proxy_grpc_send', 'proxy_grpc_cancel'}
 assert required_exports <= exports, required_exports - exports
 assert required_imports <= imports, required_imports - imports

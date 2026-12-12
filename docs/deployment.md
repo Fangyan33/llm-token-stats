@@ -2,6 +2,12 @@
 
 统一发行包提供用量采集和可选的并发限流。目标网关、业务路由和鉴权由 Istio 环境提供。部署步骤见[离线包部署手册](offline-deployment.md)。
 
+## 重要修复｜2026-12-12 Observer 断流后网关段错误和请求超时
+
+旧版采集 Wasm 在 Observer 异常退出后可能导致网关请求超时，后续配置更新还可能触发 Envoy 段错误。修复版在 Kubernetes 1.22.17、Istio 1.13.5 原版控制面和数据面上完成单插件故障注入，192 个 SSE 请求全部通过，网关零重启。双插件场景仍需单独验收。
+
+**升级前先确认旧网关是否经历过断流。** 若已断流或无法确认，建议先在独立网关验证新版 Wasm，切走并排空旧实例流量后再替换，避免热更新触发旧上下文清理。发布时同步更新 Observer 提供的 Wasm 和 EnvoyFilter 摘要。详见[故障复现、修复原理与上线注意事项](verification/observer-stream-disconnect.md)。
+
 ## 编译与构建镜像
 
 ### 工具与版本
@@ -381,7 +387,7 @@ python3 scripts/render_gateway_filter.py \
 kubectl apply -f "$DEPLOY_DIR/envoyfilter.enabled.yaml"
 ```
 
-上述源码渲染命令通过代理版本条件排除已复现崩溃的 Istio 1.13.x。隔离测试固定为 `istio/proxyv2:1.13.5` / Envoy 1.21.3-dev，测试入口单独匹配该版本。该历史版本仅用于隔离评估，生产需选择受支持的完整版本组合完成验收。[ECDS 验证记录](verification/envoyfilter-ecds-verification.md)
+上述源码渲染命令通过代理版本条件排除已复现崩溃的 Istio 1.13.x。隔离测试固定为 `istio/proxyv2:1.13.5` / Envoy 1.21.3-dev，测试入口单独匹配该版本。该历史版本仅用于隔离评估，生产需选择受支持的完整版本组合完成验收。[ECDS 验证记录](verification/envoyfilter-ecds-verification.md) · [Observer 断流修复、定向复测与旧网关切换注意事项](verification/observer-stream-disconnect.md)
 
 目标网关需在 Pod 注解中保留 ECDS 指标，合并到既有 `proxy.istio.io/config`，不要覆盖其他代理设置：
 

@@ -43,16 +43,10 @@ func grpcCallback(root, token uint32, fn func(GrpcCallbacks)) {
 	fn(cb)
 }
 
-//export proxy_on_grpc_receive_initial_metadata
-func proxyOnGrpcReceiveInitialMetadata(root, token uint32, count int) {}
-
 //export proxy_on_grpc_receive
 func proxyOnGrpcReceive(root, token uint32, size int) {
 	grpcCallback(root, token, func(cb GrpcCallbacks) { cb.OnReceive(token, size) })
 }
-
-//export proxy_on_grpc_receive_trailing_metadata
-func proxyOnGrpcReceiveTrailingMetadata(root, token uint32, count int) {}
 
 //export proxy_on_grpc_close
 func proxyOnGrpcClose(root, token, status uint32) {

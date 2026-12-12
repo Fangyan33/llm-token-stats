@@ -625,6 +625,13 @@ func (r *root) OnClose(token, status uint32) {
 			if !c.closing && !c.failed && (status != 0 || c.head != nil || c.recordHead < len(c.records)) {
 				r.repeatedLog(logsafe.Error, "grpc_stream_closed", "transport_slot", r.transportSlot(c), "grpc_status", strconv.FormatUint(uint64(status), 10), "action", "skip_observation")
 			}
+			// Envoy 1.21 keeps the Wasm stream handle after remote close,
+			// but frees the backing stream after this callback. Remove the
+			// handle now so Context teardown cannot reset a stale pointer.
+			// Never retry after returning from this terminal callback.
+			if err := proxywasm.CancelGrpcStream(r.id, token); err != nil {
+				r.repeatedLog(logsafe.Error, "grpc_cancel_failed", "phase", "remote_close", "host_status", hostError(err), "action", "skip_observation")
+			}
 			r.releaseChannel(c, "transport_lost")
 			return
 		}

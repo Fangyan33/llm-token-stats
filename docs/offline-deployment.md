@@ -2,6 +2,12 @@
 
 以下命令在分发包根目录执行。包内默认使用 Doris 直写，开发清单采用单节点和开发凭据。生产使用满足实际容量、持久化和认证要求的基础设施。目标集群需已有 Istio、业务路由和鉴权，节点需能拉取或已导入 `manifest.json` 的 `external_images`。
 
+## 重要修复｜2026-12-12 Observer 断流后网关段错误和请求超时
+
+旧版采集 Wasm 在 Observer 异常退出后可能导致网关请求超时，后续配置更新还可能触发 Envoy 段错误。修复版在 Kubernetes 1.22.17、Istio 1.13.5 原版控制面和数据面上完成单插件故障注入，192 个 SSE 请求全部通过，网关零重启。双插件场景仍需单独验收。
+
+**升级前先确认旧网关是否经历过断流。** 若已断流或无法确认，建议先在独立网关验证新版 Wasm，切走并排空旧实例流量后再替换，避免热更新触发旧上下文清理。发布时同步更新 Observer 提供的 Wasm 和 EnvoyFilter 摘要。详见[故障复现、修复原理与上线注意事项](verification/observer-stream-disconnect.md)。
+
 ## 部署采集服务
 
 先从 `manifest.json` 读取 `namespace`、`gateway_namespace`、`gateway_filter_name` 和 `gateway_selector`。示例是默认值，执行前替换上下文、部署名和必要变量。

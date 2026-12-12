@@ -1,12 +1,14 @@
 # 网关数据采集组件实现计划
 
-> 历史资料。保留当时的设计、命令和结果，当前入口见[功能规格](../../spec/README.md)。
+> 本文已归档。下文的命令、默认值和验证结果对应当时的版本。当前行为请查阅[功能规格](../../spec/README.md)。
 
 确认日期：2026-10-13。依据 V1.9 采集方案及设计闭环清单。
 
 ## 目标
 
-实现 Wasm → 双向 gRPC → Observer → Kafka → Consumer → Doris，交付可构建组件、部署模板和可复现本地联调。Auth fixture 只模拟访问允许，归属通过 Observer 查询占位保持未知；估算、汇总 Worker、查询 API、门户和计费属于后续工作。
+当时的目标是打通从网关到 Doris 的采集链路。Wasm 通过双向 gRPC 把数据交给 Observer，Observer 发送到 Kafka，最后由 Consumer 写入 Doris。交付内容包括可构建的组件、部署模板和可复现的本地联调步骤。
+
+Auth fixture 只模拟访问允许，归属通过 Observer 查询占位保持未知；估算、汇总 Worker、查询 API、门户和计费属于后续工作。
 
 ## 已确认决策
 
@@ -52,13 +54,21 @@
 
 ## 2026-10-15 Wasm 下载增量
 
-Observer 新增可选固定文件下载服务，Wasm 随 Observer 镜像发布；网关使用原生 HTTP 下载和 SHA-256 校验，保持 `fail_open`。本地网关不再挂载 Wasm，由启动脚本渲染摘要、核对下载后启动。README、运行说明、总体设计及采集实现方案同步这一发布方式。单版本允许下载失败期间缺少采集，恢复与版本回退需显式重载；验证证据追加到[本地验证记录](../../verification/gateway-collection-verification.md)，本地真实 Istio 部署验证已在同日后续完成，生产验收仍独立执行。
+Observer 新增可选固定文件下载服务，Wasm 随 Observer 镜像发布；网关使用原生 HTTP 下载和 SHA-256 校验，保持 `fail_open`。
+
+本地网关不再挂载 Wasm，由启动脚本渲染摘要、核对下载后启动。README、运行说明、总体设计及采集实现方案同步这一发布方式。单版本允许下载失败期间缺少采集，恢复与版本回退需显式重载；验证证据追加到[本地验证记录](../../verification/gateway-collection-verification.md)，本地真实 Istio 部署验证已在同日后续完成，生产验收仍独立执行。
 
 
 ## 2026-10-15 本地 Istio 部署修正
 
-真实 kind 集群验证发现启动后追加 UID 标签不能命中旧版代理标签快照；渲染器改为必填 Pod 名称，按启动元数据 NAME/NAMESPACE 匹配，UID 继续作为采集实例 ID。Istio 的 outbound 集群名包含竖线，插件显式生成服务 DNS/端口形式的 gRPC authority，保留集群路由和 TLS/SNI。独立测试命名空间已部署并完成 JSON/SSE/unknown 入库，具体环境与边界见验证记录。
+真实 kind 集群验证发现启动后追加 UID 标签不能命中旧版代理标签快照；渲染器改为必填 Pod 名称，按启动元数据 NAME/NAMESPACE 匹配，UID 继续作为采集实例 ID。
+
+Istio 的 outbound 集群名包含竖线，插件显式生成服务 DNS/端口形式的 gRPC authority，保留集群路由和 TLS/SNI。独立测试命名空间已部署并完成 JSON/SSE/unknown 入库，具体环境与边界见验证记录。
 
 ## 2026-10-16 Host 与 API Key 归属映射增量计划
 
-当前归属接口已实现并以未实现占位运行：Wasm 临时发送入口 authority 与 Authorization: Bearer token，Observer 固定集群/环境并调用服务/客户 resolver；合法输入的四项 ID 和版本为 null，两类状态为 lookup_not_implemented，原始 usage 保留，identity_status=invalid、usage_eligible=false。HTTP/HTTPS、x-remote-data 认证及实例内成功结果缓存已实现；配置 URI 为空时继续占位，真实第三方联调须在部署环境验收；应用维度及 PG 归属读取均已删除。 详见[归属接口计划](host-service-provider-implementation.md)，前面历史记录不作为旧模型兼容要求。
+当前归属接口已实现并以未实现占位运行：Wasm 临时发送入口 authority 与 Authorization: Bearer token，Observer 固定集群/环境并调用服务/客户 resolver；合法输入的四项 ID 和版本为 null，两类状态为 lookup_not_implemented，原始 usage 保留，identity_status=invalid、usage_eligible=false。
+
+HTTP/HTTPS、x-remote-data 认证及实例内成功结果缓存已实现；配置 URI 为空时继续占位，真实第三方联调须在部署环境验收；应用维度及 PG 归属读取均已删除。
+
+ 详见[归属接口计划](host-service-provider-implementation.md)，前面历史记录不作为旧模型兼容要求。

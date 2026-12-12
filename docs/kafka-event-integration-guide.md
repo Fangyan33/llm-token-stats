@@ -1,22 +1,50 @@
 # Kafka 计量事件应用接入指南
 
-本文面向订阅计量事件的应用开发者，描述[网关采集规格](spec/gateway-collection.md)对应的当前 **schema_version=1 契约**。既有链路的历史验证见[验证记录](verification/gateway-collection-verification.md)；本次请求标识变更的验证边界见[请求标识验证记录](verification/request-id-verification.md)，历史结果不作为本次数据库链路已通过的证据。生产 Broker、认证权限及完整 G0–G5 尚需在实际环境验收。
+接入 Kafka 计量事件时，请使用[网关采集规格](spec/gateway-collection.md)定义的 **schema_version=1**。先用 `observation_id` 关联一次请求的两类事件，再按 `event_id` 和内容摘要检查重复与冲突。统计用量时，只读取响应事件中的服务端上报值。
 
-本页描述唯一有效事件模型：应用维度已删除，归属由 Observer 的服务/客户接口解析。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Doris 直写或 Kafka 链路写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。
+[采集链路验证](verification/gateway-collection-verification.md)和[请求标识验证](verification/request-id-verification.md)分别记录了当时实际执行的检查。旧结果不能证明变更后的数据库链路已通过。
 
-Observer 默认对两个接口分别缓存完整成功结果 30 分钟；仅瞬时故障时额外沿用旧值最多 15 分钟，每条目失败后 5 秒内不重查。认证失败、业务码 100001/650013 或非法响应作废旧值。缓存命中及旧值回退沿用 mapped 和完整 ID/名称，事件字段不变；缓存来源通过 Observer 指标观察。名称是本次观察使用的归属快照，可能来自缓存，默认变更延迟最多约 30 分钟，持续瞬时故障时最多约 45 分钟；不保证是第三方此刻的最新值，也不改写历史。配置及边界见[归属结果缓存](spec/identity-lookup.md#410-归属结果缓存)。
+生产 Broker、认证权限和 G0–G5 仍需在目标环境验收。
 
-当前[归属接口契约](spec/identity-lookup.md#48-错误契约与-observer-映射)中，HTTP 200 + `responseCode="650013"` 同时表示零条或多条结果，统一映射为 `lookup_invalid_response`；HTTP 200 + `responseCode="100001"` 及 HTTP 401 认证失败映射为 `lookup_unavailable`。当前远端适配器不再从错误码产生 `unknown_host` / `unknown_api_key`，历史事件枚举仍保留。响应包装字段不进入 Kafka，消费者继续读取两类固定映射状态及冻结的 ID、名称快照。
+## 如何读取服务和客户信息
 
-观察取消、超时或 ACK 失败时，已接纳的归属查询继续到完成或原查询截止时间，保留成功侧的 ID、名称及版本，未返回侧复核旧缓存回退资格，无法回退时标为 lookup_timeout。开始事件与结果事件共用冻结快照，迟到结果不回写；归属成功不恢复观察完整性或有效统计资格。该规则限于 Observer 正常运行期间，不保证事件必然投递到 Kafka。
+事件已移除应用维度。Observer 分别查询服务和客户归属。两个接口均可通过 HTTP 或 HTTPS 发送 POST 请求，请求体使用 JSON，认证头为 x-remote-data。
 
-归属查询在定稿前已确认 HTTP 401/403 响应头时，该侧保持 `lookup_unavailable`，ID、名称和版本为 null；诊断正文读取超时不能覆盖认证失败或恢复旧归属的 `mapped`。此规则同样作用于同键尚未冻结的缓存候选，已冻结事件不追溯改写，另一侧成功归属继续保留。
+未配置 URI 时不发起查询，返回 lookup_not_implemented。Observer 从配置读取部署环境（prd、stg 或 dev），在资源限额内异步查询 ID 和名称。
+
+service_name、provider_name、customer_name 在两种投递模式下都会写入 Doris 的独立列和 event_json。如果某个接口未配置或查询失败，对应的 ID、名称和版本为 null，历史记录不再补写。
+
+系统保留原始 usage，业务凭据不会写入事件、数据库或日志。
+
+Observer 默认对两个接口分别缓存完整成功结果 30 分钟。只有出现瞬时故障时，才允许继续使用旧值，最长再用 15 分钟，每条目失败后 5 秒内不重查。认证失败、业务码 100001/650013 或非法响应作废旧值。
+
+缓存命中及旧值回退沿用 mapped 和完整 ID/名称，事件字段不变；缓存来源通过 Observer 指标观察。名称是本次观察使用的归属快照，可能来自缓存，默认变更延迟最多约 30 分钟，持续瞬时故障时最多约 45 分钟；不保证是第三方此刻的最新值，也不改写历史。
+
+配置及边界见[归属结果缓存](spec/identity-lookup.md#410-归属结果缓存)。
+
+当前[归属接口契约](spec/identity-lookup.md#48-错误契约与-observer-映射)中，HTTP 200 + `responseCode="650013"` 同时表示零条或多条结果，统一映射为 `lookup_invalid_response`；HTTP 200 + `responseCode="100001"` 及 HTTP 401 认证失败映射为 `lookup_unavailable`。
+
+当前远端适配器不再从错误码产生 `unknown_host` / `unknown_api_key`，历史事件枚举仍保留。响应包装字段不进入 Kafka，消费者继续读取两类固定映射状态及冻结的 ID、名称快照。
+
+观察取消、超时或 ACK 失败时，已接纳的归属查询继续到完成或原查询截止时间，保留查询成功时返回的 ID、名称及版本，尚未返回结果的接口检查能否继续使用旧缓存，无法回退时标为 lookup_timeout。
+
+开始事件与结果事件共用冻结快照，迟到结果不回写；归属成功不恢复观察完整性或有效统计资格。该规则限于 Observer 正常运行期间，不保证事件必然投递到 Kafka。
+
+归属查询在定稿前已确认 HTTP 401/403 响应头时，该侧保持 `lookup_unavailable`，ID、名称和版本为 null；诊断正文读取超时不能覆盖认证失败或恢复旧归属的 `mapped`。此规则同样作用于同键尚未冻结的缓存候选，已冻结事件不会被事后修改，另一项查询已取得的归属信息仍然保留。
 
 正式字段契约见 [事件 Schema](../api/events/v1/metering-event.schema.json)，合成事件见 [testdata/collection](../testdata/collection)。运行时还须执行 UTF-8 字节、状态关系、来源与 Kafka key 校验；[离线校验器](../scripts/validate_collection_contracts.py)提供可复现参考。Doris Consumer 的写入/冲突/dirty/提交恢复顺序见[Consumer 恢复与统计边界](collection-components.md#consumer-恢复与统计边界)。
 
-采集与汇总协调使用 Doris 保存日期通知、消费批次凭据和发布状态，无额外 PostgreSQL 依赖。Consumer 在原始/拒收记录、冲突标记、日期通知及批次凭据确认可见后提交 offset，不等待尚未实现的 Worker 发布汇总；发布状态由未来 Worker 负责，参见[Doris 协调设计](doris-summary-coordination.md)。这些内部处理元数据不加入 schema_version=1 Kafka value，也不要求其他订阅应用建设同样的状态表；各应用仍按自己的幂等处理结果提交进度。
+## 何时提交消费进度
 
-采集范围由 Wasm 配置 `accepted_request_hosts` 统一控制，支持精确域名、后缀通配和 `*`。无效或未匹配的 Host 不建立观察流、不发送事件，业务继续透传。Observer / Consumer 不维护服务或 Host 白名单；事件中的空 Host 与 invalid_host 状态为直接观察及历史诊断保留，不能据此认为当前 Wasm 会采集无效 Host。
+项目自带的 Consumer 依次确认原始事件或拒收记录、冲突标记、日期通知和批次凭据在 Doris 中可查，然后提交 offset。`usage-worker` 独立刷新汇总，Consumer 无需等待。
+
+协调状态保存在 Doris 中，无需 PostgreSQL，详见[Doris 协调设计](doris-summary-coordination.md)。
+
+这些内部记录不写入 `schema_version=1` 的 Kafka 消息体。其他订阅应用无需复制这套状态表，应在自己的幂等处理成功后再提交消费进度。
+
+采集范围由 Wasm 配置 `accepted_request_hosts` 统一控制，支持精确域名、后缀通配和 `*`。无效或未匹配的 Host 不建立观察流、不发送事件，业务继续透传。
+
+Observer / Consumer 不维护服务或 Host 白名单；事件中的空 Host 与 invalid_host 状态为直接观察及历史诊断保留，不能据此认为当前 Wasm 会采集无效 Host。
 
 ## 1. 接入信息
 
@@ -36,15 +64,27 @@ Observer 默认对两个接口分别缓存完整成功结果 30 分钟；仅瞬�
 1. `request_started`：Observer 接到有效请求开始观察消息后尝试发送。它说明观察到请求开始，不包含 token 用量。
 2. `usage_observed`：Observer 定稿时尝试发送，合并用量和网关可观察的终态。即使 token 未知或没有收到有效的网关 End，也可能发送这条事件。
 
-两条事件独立发送，可能只有一条到达；开启请求体采集后 start 等待冻结归属和计数结果，可能晚于 usage，只生成一次，补发沿用相同 ID 和字节；下游不能要求先看到 start 才处理 usage，也不能把 start 和 usage 算成两次模型调用。Kafka 重放可能带来物理重复。唯一请求标识是 `observation_id`，事件级标识是 `event_id`；`x_request_id` 仅供辅助排查。
+两条事件独立发送，可能只有一条到达；开启请求体采集后 start 等待冻结归属和计数结果，可能晚于 usage，只生成一次，补发沿用相同 ID 和字节；下游不能要求先看到 start 才处理 usage，也不能把 start 和 usage 算成两次模型调用。Kafka 重放可能带来物理重复。
+
+唯一请求标识是 `observation_id`，事件级标识是 `event_id`；`x_request_id` 仅供辅助排查。
 
 ### 1.1 `observation_id` 由 Observer 生成
 
-Observer 是唯一的请求 ID 生成方。网关 Wasm 只在请求头回调记录 `request_started_at_ms` 并随首帧 `Start` 发送；它不生成或提交 `observation_id`。Observer 收到并校验有效 Start 后，通过操作系统安全随机源生成 **UUIDv4**：读取 16 字节随机数，设置版本位为 4、变体位为 RFC 规定值，输出 36 字符小写规范形式 `xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`。例如 `7f6c2a90-4b13-4b68-9d21-67283e0c5f44`。随机源失败则拒绝该观察流并报警，不退化为时间戳、Pod UID 或客户端请求头。[RFC 9562 UUIDv4](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.4)
+网关 Wasm 在收到请求头时记录 `request_started_at_ms`，并通过首帧 `Start` 发送给 Observer。只有 Observer 负责生成 `observation_id`。
 
-ID 与一个 gRPC 观察流绑定一次，Observer 在有效 Start ACK 中回传；后续 ACK、`request_started` 与 `usage_observed` 复用它。Kafka key 是该 `observation_id` 的 UTF-8 字节，`event_id` 分别追加 `:start` 和 `:usage`。Kafka 发送失败、End 缺失或消息重放都不重新生成 ID；客户端重新发起请求得到新观察流和新 UUID。
+校验 Start 成功后，Observer 从操作系统的安全随机源读取 16 字节，按照 [RFC 9562 UUIDv4](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.4) 设置版本位和变体位。版本号为 4，结果使用 36 个小写字符，格式为 `xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`，例如 `7f6c2a90-4b13-4b68-9d21-67283e0c5f44`。
 
-UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事件字段，Consumer 从该字段计算北京时间`request_date`；不得从 UUID 推导日期。相同 UUID 的开始和结果事件应携带相同开始时间；不一致时按请求冲突处理。采集插件不再注入 `X-Metering-Request-Id` 响应头。`logical_request_id` 来自 Wasm 配置的客户端请求头，未命中为 `null`；`x_request_id` 保持网关可见值。下游按事件 ID 去重，不以 `x_request_id` 重新构造请求 ID。具体协议、跨日期冲突和查询方式见[采集开发方案](spec/gateway-collection.md#22-请求标识及时间)。
+随机源不可用时，Observer 放弃本次观察并报警，不会改用时间戳、Pod UID 或客户端请求头构造 ID。
+
+每次观察只分配一个 ID。Observer 在 Start ACK 中返回该 ID，后续 ACK、`request_started` 和 `usage_observed` 都会复用它。同一条共享 gRPC 流可以承载多次观察。
+
+Kafka key 使用 `observation_id` 的 UTF-8 字节。开始事件的 `event_id` 追加 `:start`，结果事件追加 `:usage`。发送失败、缺少 End 或重放消息时沿用原 ID。客户端重新发起请求时，新观察会分配新的 UUID。
+
+UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事件字段，Consumer 从该字段计算北京时间`request_date`；不得从 UUID 推导日期。
+
+相同 UUID 的开始和结果事件应携带相同开始时间；不一致时按请求冲突处理。采集插件不再注入 `X-Metering-Request-Id` 响应头。`logical_request_id` 来自 Wasm 配置的客户端请求头，未命中为 `null`；`x_request_id` 保持网关可见值。
+
+下游按事件 ID 去重，不以 `x_request_id` 重新构造请求 ID。具体协议、跨日期冲突和查询方式见[采集开发方案](spec/gateway-collection.md#22-请求标识及时间)。
 
 ## 2. Kafka value 字段字典
 
@@ -107,7 +147,9 @@ UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事�
 
 ### 2.2 `usage` 对象中的每个字段
 
-每个子字段统一为 `{"value": 非负整数或 null, "source": "reported"、"estimated" 或 "unknown"}`。`reported` 仅用于响应事件，表示有效的上游上报值；`estimated` 仅允许请求事件的 input_tokens，使用固定 o200k_base / text_tools_v1 文本和工具估算；`unknown` 时 value 必须为 null。上游明确上报的 0 保留为 0/reported，合法空文本输入可为 0/estimated。请求估算不补齐响应 usage，不参与有效用量和日/月汇总。配置与计数范围见[请求输入 token 估算](spec/request-collection.md)。
+每个子字段统一为 `{"value": 非负整数或 null, "source": "reported"、"estimated" 或 "unknown"}`。`reported` 仅用于响应事件，表示有效的上游上报值；`estimated` 仅允许请求事件的 input_tokens，使用固定 o200k_base / text_tools_v1 文本和工具估算；`unknown` 时 value 必须为 null。
+
+上游明确上报的 0 保留为 0/reported，合法空文本输入可为 0/estimated。请求估算不补齐响应 usage，不计入有效用量和日/月汇总。配置与计数范围见[请求输入 token 估算](spec/request-collection.md)。
 
 | `usage` 子字段 | 上游 Chat Completions 路径 | 含义与包含关系 |
 | --- | --- | --- |
@@ -118,7 +160,9 @@ UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事�
 | `reasoning_tokens` | `usage.completion_tokens_details.reasoning_tokens` | 可报告的推理 token 数，已包含在 `output_tokens` 中。 |
 | `reported_total_tokens` | `usage.total_tokens` | 上游原样上报的总量；不使用输入加输出的推导值覆盖。 |
 
-`cached_read_tokens`、`cached_write_tokens` 和 `reasoning_tokens` 是细分量，不能再加到输入/输出总量上。两项缓存值都已知时，其和不得大于输入总量。兼容 OpenAI 的服务未必返回可选的 `cache_write_tokens`；接入时应核对实际响应。[OpenAI Chat Completions 用量定义](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+`cached_read_tokens`、`cached_write_tokens` 和 `reasoning_tokens` 是细分量，不能再加到输入/输出总量上。两项缓存值都已知时，其和不得大于输入总量。
+
+兼容 OpenAI 的服务未必返回可选的 `cache_write_tokens`；接入时应核对实际响应。[OpenAI Chat Completions 用量定义](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 
 ### 2.3 两种事件的字段差异
 
@@ -480,9 +524,15 @@ public class MeteringConsumer {
 
 ### Q3：什么情况下 `usage_eligible=true`？可以直接累加或收费吗？
 
-**A：只有数字可靠、采集完整、身份有效，并通过相关检查，才是有效统计候选。**
+**不能直接累加或收费。** `usage_eligible` 表示采集端是否通过用量质量检查。Doris 日/月汇总使用 `usage_effective` 的筛选条件，计费还需要单独判断。
 
-条件包括适配成功、`observation_status=complete`、`usage_status=known`，以及没有用量冲突和使结果失效的异常。identity_invalid 保留为归属诊断，不单独否决用量资格；客户报表仍要求客户和 API Key 归属已知。下游仍需排除请求级身份冲突。
+结果事件要通过质量检查，必须满足以下条件。
+
+- 响应适配成功，且 `observation_status=complete`。
+- 用量已知，即 `usage_status=known`。
+- 没有用量冲突或其他会使结果失效的异常。
+
+仅缺少客户身份时，`identity_invalid` 用于诊断归属，不影响此标记。客户报表仍要求客户和 API Key 归属已知。
 
 `true` 不代表收费资格；下游仍需按 `event_id` 去重，并排除事件或请求冲突。`false` 不代表没有消耗 token，也不代表调用失败，记录仍可用于异常排查和采集质量分析。开始事件固定为 `false`。
 

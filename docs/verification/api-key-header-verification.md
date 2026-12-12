@@ -1,6 +1,12 @@
 # API key 请求头配置验证
 
-2026-12-11，两个 Wasm 的 `api_key_header` 按有序数组配置：Authorization 使用现有 Bearer 解析并去前缀，其他头直接取值；缺失、null 或空数组视为客户端未传 API key。完整契约见[采集配置](../spec/gateway-collection.md#91-插件配置)，运行与清理步骤见[测试手册](../collection-testing.md#api-key-请求头来源专项)。
+2026-12-11 验证了采集和限流两个 Wasm 插件读取 API Key 的顺序。两者都按 `api_key_header` 数组顺序查找请求头。
+
+- 对 Authorization，沿用 Bearer 解析逻辑并去掉前缀。
+- 对其他请求头，直接使用头值。
+- 如果配置缺失、为 null 或为空数组，按客户端未提供 API Key 处理。
+
+配置规则见[采集配置](../spec/gateway-collection.md#91-插件配置)，运行与清理步骤见[测试手册](../collection-testing.md#api-key-请求头来源专项)。
 
 ## 单元测试与构建
 
@@ -19,7 +25,9 @@
 | TestBearerPrivacyAndInvalidInputs | PASS | 真实采集链路，合法/重复/拼接/缺失/非 Bearer 凭据；检查业务转发、Doris、Kafka 及组件日志的隐私。 |
 | TestWasmConfigurationDiagnosticsAndFailOpen | PASS | JSON 和 Struct 各注入多字段错误、类型错误和 API key 头名重复；核对诊断、业务正文透传与敏感内容不入日志。 |
 
-成功运行诊断目录：`.tmp/k8s-collection/kind-kind/metering-wasm-api-key-headers/314ecc989bbd/`，含 `result.json` 与 `integration.log`；入口日志 `/tmp/api-key-k8s-rerun.log`。采集 Wasm SHA-256 为 `83cb82955615c782e86111ee96a2be60595edd787c76c1f063b28374858d2624`。
+成功运行诊断目录：`.tmp/k8s-collection/kind-kind/metering-wasm-api-key-headers/314ecc989bbd/`，含 `result.json` 与 `integration.log`；入口日志 `/tmp/api-key-k8s-rerun.log`。
+
+采集 Wasm SHA-256 为 `83cb82955615c782e86111ee96a2be60595edd787c76c1f063b28374858d2624`。
 
 首轮新增用例的合成接收端漏填 ACK 原因码，触发 Wasm 协议保护而漏采，业务仍为 200。修正接收端后，重跑相同三个顶层用例及其全部子用例通过，未放宽断言。首轮诊断保留于同目录下的 `e29a79bf5d09/`。
 

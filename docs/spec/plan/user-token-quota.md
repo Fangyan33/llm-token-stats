@@ -1,6 +1,6 @@
 # 用户 token 配额实施计划
 
-规则及 API 契约见[功能规格](../user-token-quota.md)，实际执行结果见[验证记录](../../verification/user-token-quota-verification.md)。本文件描述当前实现与尚需扩展的验收矩阵，不把未执行场景计为通过。
+本计划说明如何检查用户余额、结算实际用量和处理故障。规则与 API 见[功能规格](../user-token-quota.md)。下文列出了需要覆盖的场景，已执行的用例及结果以[验证记录](../../verification/user-token-quota-verification.md)为准。
 
 ## 1. 代码边界
 
@@ -14,9 +14,18 @@
 
 ## 2. 管理 API 实现
 
-所有管理操作直接接收 api_key_hash，不再次 hash。并发共享规则必须显式传 SHA256("")；token 拒绝空值及该摘要。两类 PUT 校验整份请求，拒绝原始 api_key、未知字段、重复键、null 和类型错误。token 的 port 也是未知字段。
+调用管理接口时直接传入 `api_key_hash`，服务端不会再次计算摘要。并发共享规则必须显式传入空字符串的摘要 `SHA256("")`。Token 配额规则既不接受空值，也不接受该摘要。
 
-PUT 为无条件完整替换，200 返回 status=ok；GET 读当前配置；DELETE 清配置和 token 累计值。列表分别 SCAN 自己的规则前缀，返回 configs/cursor，字符串 0 表示结束。无 ETag、内部 revision、时间线或待生效安排。新规则在自然窗口中从零开始；不把窗口起点截断到创建时刻。
+两类 PUT 接口都会校验整份请求。传入明文 `api_key`、未知字段、重复键、null 或错误类型都会被拒绝。Token 配额按 Service 计数，传入 `port` 也会被视为未知字段。
+
+| 操作 | 处理方式 |
+| --- | --- |
+| PUT | 完整替换配置，成功时返回 HTTP 200 和 `status=ok` |
+| GET | 读取当前配置 |
+| DELETE | 删除配置，同时清除对应的 token 累计值 |
+| 列表查询 | 分别用 SCAN 遍历各自的规则前缀。响应包含 `configs` 和 `cursor`，游标为字符串 `"0"` 表示遍历结束 |
+
+更新配置无需提供 ETag。系统不保存内部版本号或变更时间线，也不支持预约生效。新规则的用量从零开始，仍按自然窗口计算起点，创建时间不会改变窗口边界。
 
 并发管理使用 service、port、api_key_hash；独立规则依赖共享配置。并发创建独立规则时 WATCH 共享配置和子规则集合，事务写入配置并 SADD 子规则摘要；删除共享配置时 WATCH 同一集合并扫描独立规则，保持引用约束，不通过内部版本号实现竞争检测。
 
@@ -24,11 +33,21 @@ PUT 为无条件完整替换，200 返回 status=ok；GET 读当前配置；DELE
 
 ## 3. 准入、并发策略和网关生命周期
 
-两个插件从同一可信流上下文读取开始时间（统一 Unix 毫秒）。在目标 Envoy 上验证属性的类型、单位和读取时点。API key 和路由身份读取故障按既有边界放行。用户身份通过共享 `requestmeta.UserID` 按顶层 `user_id_header` 顺序选择，限流检查、采集元数据和扣费使用相同规则；重复、空白、超长、非法 UTF-8 或控制字符候选跳过，均无有效值时作为缺少 user-id，宿主读取异常按故障放行。采集插件一次提取后复用，避免元数据与扣费选中不同用户。两插件在请求头回调读取 Envoy 的 `cluster_name`，冻结原值。限流插件用它调用 token check，同一次流的并发 acquire 复用该值。采集插件把它写入 Start。两个 Wasm 各自读取，因此任一个插件故障时另一个仍能工作。沿用鉴权、采集、限流、router 的顺序，在真实 Istio 的加权路由中验证两次读取命中同一分支。既有请求头 Host 门控继续决定是否处理该流。
+两个插件从同一可信流上下文读取开始时间（统一 Unix 毫秒）。在目标 Envoy 上验证属性的类型、单位和读取时点。API key 和路由身份读取故障按既有边界放行。
+
+用户身份通过共享 `requestmeta.UserID` 按顶层 `user_id_header` 顺序选择，限流检查、采集元数据和扣费使用相同规则；重复、空白、超长、非法 UTF-8 或控制字符候选跳过，均无有效值时作为缺少 user-id，宿主读取异常按故障放行。采集插件一次提取后复用，避免元数据与扣费选中不同用户。
+
+两插件在请求头回调读取 Envoy 的 `cluster_name`，冻结原值。限流插件用它调用 token check，同一次流的并发 acquire 复用该值。采集插件把它写入 Start。
+
+两个 Wasm 各自读取，因此任一个插件故障时另一个仍能工作。沿用鉴权、采集、限流、router 的顺序，在真实 Istio 的加权路由中验证两次读取命中同一分支。既有请求头 Host 门控继续决定是否处理该流。
 
 两个 Wasm 均按 `api_key_header` 有序候选读取 Envoy 合并后的请求头属性，并复用[共享提取函数](../../../pkg/credentials/headers.go)。Authorization 调用 Bearer 解析器去前缀，其他头直接校验原值；缺失或空配置不提取。候选缺失、重复或非法时尝试下一候选。保留解析出的密钥原始字节。所有候选均缺失、重复、非法或超长时跳过 token 检查和结算。把[并发限流的 SHA-256 实现](../../../internal/counterservice/models/config_write.go)提取到 `pkg/credentials`，由两个 Wasm 和原 `HashAPIKey` 包装调用。token check 请求只包含摘要，既有并发 acquire 继续使用原序列化格式。
 
-把[现有 Istio cluster 解析和 Service 名称校验](../../../internal/counterservice/models/service.go)中两端共用的部分提取到根模块 `pkg/`，由 Counter Service 和 Observer 共用。并发入口继续校验并使用端口；token 路径只取 `namespace/name`。部署为二者配置同一个 Kubernetes 集群域，Counter Service 沿用 `KUBERNETES_CLUSTER_DOMAIN`，Observer 增加对应配置，默认同为 `cluster.local`。`service_lookup` 的超时或统计映射结果不参与 token 检查或结算。
+把[现有 Istio cluster 解析和 Service 名称校验](../../../internal/counterservice/models/service.go)中两端共用的部分提取到根模块 `pkg/`，由 Counter Service 和 Observer 共用。
+
+并发入口继续校验并使用端口；token 路径只取 `namespace/name`。部署为二者配置同一个 Kubernetes 集群域，Counter Service 沿用 `KUBERNETES_CLUSTER_DOMAIN`，Observer 增加对应配置，默认同为 `cluster.local`。
+
+`service_lookup` 的超时或统计映射结果不参与 token 检查或结算。
 
 ```text
 Check(ctx, request):
@@ -47,9 +66,15 @@ Check(ctx, request):
 
 实现分支要短路：明确命中后的缺头、零额度均可在配置确认后判定，无须访问 used；整体账本处于恢复态时走故障放行。读取或解析计数失败返回 503。只有在健康账本读到不存在的计数键时取 0。新规则并发创建时，“规则不存在”的放行也要基于同一次规则读取。内部请求错误不能映射为业务缺头。
 
-在插件配置中增加可选的顶层 `token_quota`。先分别解析两个功能的启用状态；旧配置省略新段时直接进入原来的并发入口。token 段的配置或初始化失败只禁用 token 检查。单独启用 token 时也要建立独立超时恢复，不能依赖并发模块已启动续租定时器。共同的 `accepted_request_hosts` 范围在两种检查前匹配。
+在插件配置中增加可选的顶层 `token_quota`。先分别解析两个功能的启用状态；旧配置省略新段时直接进入原来的并发入口。token 段的配置或初始化失败只禁用 token 检查。
 
-双启用时，每条流依次经过 `token_check → concurrent_acquire → finished`。token 回调、派发失败和独立看门狗超时都只能推进一次；进入并发阶段后忽略迟到的 token 拒绝，断流后忽略所有迟到决策。明确的 token 拒绝结束本流，其他结果进入原有并发入口。token 使用自己的有界等待；开始 acquire 时按原配置重新计算其 deadline，原服务端 500 ms Redis 预算和网关看门狗继续生效。这样 token 超时后并发仍有完整的判定机会。两阶段复用已冻结的 Envoy upstream cluster。并发阶段额外使用解析出的端口并处理租约。
+单独启用 token 时也要建立独立超时恢复，不能依赖并发模块已启动续租定时器。共同的 `accepted_request_hosts` 范围在两种检查前匹配。
+
+双启用时，每条流依次经过 `token_check → concurrent_acquire → finished`。token 回调、派发失败和独立看门狗超时都只能推进一次；进入并发阶段后忽略迟到的 token 拒绝，断流后忽略所有迟到决策。
+
+明确的 token 拒绝结束本流，其他结果进入原有并发入口。token 使用自己的有界等待；开始 acquire 时按原配置重新计算其 deadline，原服务端 500 ms Redis 预算和网关看门狗继续生效。这样 token 超时后并发仍有完整的判定机会。
+
+两阶段复用已冻结的 Envoy upstream cluster。并发阶段额外使用解析出的端口并处理租约。
 
 ## 4. Redis 编码及原子扣减
 
@@ -80,13 +105,17 @@ Settle(observation, started, charge):
         HSET 累计值，SET 全局 seen 指纹
 ```
 
-金额不通过 Lua 浮点或 cjson 数字改写；在任何写入前完成键类型和溢出检查。重置和删除与扣减使用同一个 Redis 原子执行边界。全用户重置 DEL used:R；指定用户重置删除该 Hash 内所有以 U: 开头的 field。清除不修改 seen，迟到且未入账的请求照常计入。清除指定用户需要遍历该规则的字段，管理调用须设置超时并在容量验收时覆盖大规则。
+金额不通过 Lua 浮点或 cjson 数字改写；在任何写入前完成键类型和溢出检查。重置和删除与扣减使用同一个 Redis 原子执行边界。全用户重置 DEL used:R；指定用户重置删除该 Hash 内所有以 U: 开头的 field。清除不修改 seen，迟到且未入账的请求照常计入。
+
+清除指定用户需要遍历该规则的字段，管理调用须设置超时并在容量验收时覆盖大规则。
 
 ## 5. Observer 实时路径和事件格式
 
 Start 的 quota_identity 仅包含 api_key_hash、user_id；upstream_cluster 由两插件各自读取可信 Envoy 上下文。Observer 保存初始路由 Service 和请求开始时间，不提前解析规则。
 
-服务端 usage 定稿时生成 quota_charge，字段只有 service、api_key_hash、user_id、input_tokens、output_tokens、resolution=pending_rule。JSON 完整响应、SSE DONE、或收尾时已有完整无冲突用量均可触发有界异步队列，不等待 Doris。观察只提交一次；无有效身份或完整上报用量时不提交。两个 Wasm 的正文回调保持 Continue。
+服务端 usage 定稿时生成 quota_charge，字段只有 service、api_key_hash、user_id、input_tokens、output_tokens、resolution=pending_rule。
+
+JSON 完整响应、SSE DONE、或收尾时已有完整无冲突用量均可触发有界异步队列，不等待 Doris。观察只提交一次；无有效身份或完整上报用量时不提交。两个 Wasm 的正文回调保持 Continue。
 
 队列任务只含不可变身份和数值，不含正文、解析器或观察对象。每次实时结算及补扣均使用最新规则。没有 resolved 事件、冻结窗口、rule_revision、charge_digest 或开始阶段的规则预取。Doris 表结构、统计字段和批次回执不变；投递事件 Schema 同步移除旧版本、窗口和摘要字段。
 
@@ -102,13 +131,19 @@ Start 的 quota_identity 仅包含 api_key_hash、user_id；upstream_cluster 由
 
 ## 7. 交付及验证
 
-开发执行完整 make test（含 race），构建 Wasm ABI。隔离 kind-kind 顺序运行并发专项和 coexistence --quota-management-only，后者分别验证 Doris 直写及 Kafka 模式；此选择器不等于完整 coexistence 热更新验收。记录实际运行组、用例和失败点，测试结束删除本次创建的命名空间并保留诊断。用例清单见[测试手册](../../collection-testing.md)。
+开发执行完整 make test（含 race），构建 Wasm ABI。隔离 kind-kind 顺序运行并发专项和 coexistence --quota-management-only，后者分别验证 Doris 直写及 Kafka 模式；此选择器不等于完整 coexistence 热更新验收。
+
+记录实际运行组、用例和失败点，测试结束删除本次创建的命名空间并保留诊断。用例清单见[测试手册](../../collection-testing.md)。
 
 此版本不兼容旧管理客户端和旧账本，部署须先更新 Counter Service、Observer、Consumer，再配置新规则和启用新账本；网关侧并发租约调用协议继续使用原格式。每次生产升级仍须独立完成真实故障放行及生产容量验收。
 
 ## 8. 端到端测试用例
 
-以下编号用于实现后的 E2E 验收。以现有 [Kubernetes E2E 手册](../../collection-testing.md#kubernetes-端到端测试)为基础扩展 `coexistence`，通过真实 Istio 网关向模型 fixture 发请求。用真实 Counter Service、Redis、Observer 和 Doris 执行 token 配额链路。需要跑 Consumer 的用例另启真实 Kafka。并发限流独立回归继续使用 `make k8s-test-rate-limiter`。
+以下编号用于实现后的 E2E 验收。以现有 [Kubernetes E2E 手册](../../collection-testing.md#kubernetes-端到端测试)为基础扩展 `coexistence`，通过真实 Istio 网关向模型 fixture 发请求。
+
+用真实 Counter Service、Redis、Observer 和 Doris 执行 token 配额链路。需要跑 Consumer 的用例另启真实 Kafka。
+
+并发限流独立回归继续使用 `make k8s-test-rate-limiter`。
 
 - 使用 `kind-kind`、Kubernetes 1.22.17、Istio 1.13.5 和 `istio/proxyv2:1.13.5`，每轮使用独立测试命名空间。用例独立建规则、用户和记录标识。普通用例先证明两个插件已加载、规则可命中、正常请求可入账；故障用例再注入故障。用前置鉴权 fixture 放行已登记的测试 Bearer，无需返回 Key ID。使用真实 Istio 路由选择上游。仅在核对统计归属独立性时使用 `service_lookup` fixture。
 - 时段用例用测试专用时钟控制管理写入和网关流开始时间，统一用 UTC+08:00。通过 fixture 屏障控制响应、SSE 帧、Doris 回执和故障恢复顺序，按可观测状态有界轮询。需要证明“尚未发生”的断言在对应屏障保持关闭时检查，超时失败并保留诊断。
@@ -178,7 +213,9 @@ Start 的 quota_identity 仅包含 api_key_hash、user_id；upstream_cluster 由
 | TQ-C05 | 存储隔离 | 更新或删除 token 规则，同时保持一个已签发的新布局并发租约。 | token 操作不更改并发配置或租约；lease_id 可续约、释放。 |
 | TQ-C06 | 共用摘要、独立管理 | 同一摘要写入 conn-quota 和 token-quota，分别修改并列表查询。 | 各自列表及累计值隔离；并发含 port，token 拒绝 port；缺少并发共享规则不影响 token 创建。 |
 
-并发兼容用例复用[并发管理契约测试](../../../internal/counterservice/handler/config_contract_test.go)和[并发依赖故障测试](../../../internal/counterservice/handler/acquire_fail_open_test.go)的断言。加载及故障放行结果需记录已覆盖的故障阶段，并注明 Envoy 宿主故障等未覆盖边界。
+并发兼容用例复用[并发管理契约测试](../../../internal/counterservice/handler/config_contract_test.go)和[并发依赖故障测试](../../../internal/counterservice/handler/acquire_fail_open_test.go)的断言。
+
+加载及故障放行结果需记录已覆盖的故障阶段，并注明 Envoy 宿主故障等未覆盖边界。
 
 ### 新增管理验收
 

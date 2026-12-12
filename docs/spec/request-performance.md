@@ -1,6 +1,8 @@
 # 请求级 TTFT 与 TPOT
 
-性能指标只使用服务端上报的响应 token，不使用请求事件中的输入估算。Wasm 记录响应正文回调时间，Observer 解析 SSE 并提取首末有效生成内容的时间，Consumer 按原值入库。TTFT、TPOT 仅由 Doris 普通明细视图计算，不作为 Kafka 字段或实体表列保存。 [实现计划](plan/request-performance.md)
+TTFT 衡量从网关收到请求头到首次有效输出的耗时，TPOT 衡量平均每个输出 token 的耗时。计算时只使用服务端上报的响应 token 数，忽略请求事件中的输入估算。
+
+Wasm 记录响应正文回调时间。Observer 解析 SSE，提取首次和最后一次有效输出的时间，Consumer 将原值写入 Doris。查询明细视图时才计算 TTFT 和 TPOT，Kafka 消息和实体表中均不保存这两个计算结果。详见[实现计划](plan/request-performance.md)。
 
 ## 时间事实
 
@@ -29,7 +31,9 @@ ttft_ms = first_output_elapsed_us / 1000.0
 tpot_ms = (last_output_elapsed_us - first_output_elapsed_us) / 1000.0 / (output_tokens - 1)
 ```
 
-TTFT 只要求流式响应及可靠的首内容时间，不依赖 usage 或有效 End。TPOT 还要求首末时间有效、`terminal_observed=1`、`observation_status=complete`、usage 无冲突、`output_tokens_source=reported` 且 `output_tokens>1`。输入量未知、客户归属未知或 `usage_eligible=false` 本身不阻止 TPOT 计算。
+TTFT 只要求流式响应及可靠的首内容时间，不依赖 usage 或有效 End。TPOT 还要求首末时间有效、`terminal_observed=1`、`observation_status=complete`、usage 无冲突、`output_tokens_source=reported` 且 `output_tokens>1`。
+
+输入量未知、客户归属未知或 `usage_eligible=false` 本身不阻止 TPOT 计算。
 
 | 场景 | TTFT | TPOT |
 | --- | --- | --- |

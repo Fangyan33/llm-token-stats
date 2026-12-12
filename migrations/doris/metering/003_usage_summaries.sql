@@ -1,55 +1,55 @@
--- T+1 asynchronous summaries and refresh recovery for Apache Doris 4.1.3.
+-- 在 Apache Doris 4.1.3 中创建次日汇总视图和刷新恢复表。
 
--- BUILD DEFERRED: usage-worker refreshes ended dates and then their month.
+-- BUILD DEFERRED 表示创建时不计算数据。usage-worker 先刷新已结束的日期，再刷新对应月份。
 
 SET time_zone = 'Asia/Shanghai';
 
--- 请求诊断视图：按 北京时间 请求日期和观察 ID 合并开始与结果事件，派生模型、用量来源及统计资格。
+-- 请求诊断视图：按请求日期（北京时间）和观察 ID 合并开始与结果事件，派生模型、用量来源及统计资格。
 -- 保留未知归属和冲突标识，供请求诊断查询；资格判断不修改原始事件。
 CREATE VIEW IF NOT EXISTS metering.request_statistics (
-    request_date COMMENT '北京时间 请求日期，由 request_started_at_ms 换算，不由事件到达时间或 UUID 推导',
-    observation_id COMMENT 'Observer 为一次观察生成的规范 UUIDv4；内部主标识及 Kafka key',
-    logical_request_id COMMENT 'Wasm 按配置提取的客户端请求 ID；可空、可重复，不用于内部去重',
-    user_id COMMENT '按有序候选头提取的用户 ID；客户端上报的统计维度，未知为 NULL',
-    user_agent COMMENT '标准 User-Agent 请求头快照；未知为 NULL',
-    request_headers COMMENT '白名单请求头的小写名称与字符串值；无有效项为空 Map',
-    start_variants COMMENT '该观察的开始事件内容变体数；大于 1 表示冲突，不是调用次数',
-    usage_variants COMMENT '该观察的结果事件内容变体数；0 表示未观察结果，大于 1 表示冲突',
-    started_count COMMENT '该日期内同一观察的不同开始时间数量；大于 1 表示时间冲突',
-    identity_count COMMENT '该日期内同一观察的不同十七项归属与部署及用户快照数量；大于 1 表示冲突',
-    name_count COMMENT '同请求不同名称快照元组数量；大于 1 表示冲突',
-    customer_id COMMENT '与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID',
-    provider_id COMMENT '服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方',
-    api_key_id COMMENT '客户接口返回的稳定 API Key ID；未知为 NULL，绝不是原始 Bearer token',
-    service_id COMMENT '服务接口返回的服务 ID；未实现或失败为 NULL，不使用默认服务补值',
-    service_name COMMENT '请求发生时的服务名称快照；解析未知时为 NULL，不用最新名称覆盖历史',
-    provider_name COMMENT '请求发生时的供应商名称快照；解析未知时为 NULL，不用最新名称覆盖历史',
-    customer_name COMMENT '请求发生时的客户名称快照；解析未知时为 NULL，不用最新名称覆盖历史',
-    cluster_name COMMENT 'Observer 配置固定的集群名称，业务请求不能覆盖',
-    deployment_environment COMMENT 'Observer 固定部署环境：prd、stg 或 dev',
-    request_host COMMENT '规范入口 DNS 域名；转小写并去端口及末尾根点，非法输入为 NULL',
-    mapping_status COMMENT '服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited；空 URI 为未实现占位，配置 HTTP/HTTPS 可解析',
-    mapping_version COMMENT '成功服务解析快照的规范 SHA-256，绑定 Host、集群、环境及服务和供应商；未知为 NULL',
-    customer_mapping_status COMMENT '客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited；空 URI 为未实现占位，配置 HTTP/HTTPS 可解析',
-    customer_mapping_version COMMENT '成功客户解析快照的规范 SHA-256，绑定部署上下文、API Key ID 和客户；未知为 NULL',
-    identity_status COMMENT '客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定',
-    request_model COMMENT '请求正文中可靠提取的模型名或 ID；未取得或非法时为 NULL',
-    response_model COMMENT '响应上报的模型名或 ID，可能不同于请求模型；未取得或非法时为 NULL',
-    usage_eligible COMMENT '这条用量是否符合有效统计条件，可以作为统计候选？1 是、0 否；不表示可收费',
-    http_status COMMENT '网关可见的 HTTP 响应状态码；未知或开始事件为 NULL',
-    terminal_observed COMMENT '是否收到有效网关 End：1 是、0 否；为 0 时请求结束时间必须为 NULL',
-    input_tokens COMMENT '输入 token 总量；NULL 表示未知，0 表示服务报告的有效零值；子项不与父项重复相加',
-    output_tokens COMMENT '输出 token 总量；NULL 表示未知，0 表示服务报告的有效零值；子项不与父项重复相加',
-    input_tokens_source COMMENT '输入 token 总量的来源：reported 或 unknown；开始事件为 NULL，不实现估算',
-    output_tokens_source COMMENT '输出 token 总量的来源：reported 或 unknown；开始事件为 NULL，不实现估算',
-    cached_read_tokens COMMENT '输入中的缓存读取 token 子项；NULL 表示未知，0 表示服务报告的有效零值；子项不与父项重复相加',
-    cached_write_tokens COMMENT '输入中的缓存写入 token 子项；NULL 表示未知，0 表示服务报告的有效零值；子项不与父项重复相加',
-    reasoning_tokens COMMENT '输出中的推理 token 子项；NULL 表示未知，0 表示服务报告的有效零值；子项不与父项重复相加',
-    reported_total_tokens COMMENT '服务单独上报的总 token 数；NULL 表示未知，0 表示服务报告的有效零值；子项不与父项重复相加',
-    statistics_usage_eligible COMMENT '按当前质量口径重算的用量资格；不依赖客户身份，不修改原始事件',
-    has_conflict COMMENT '日期内请求变体、时间或归属冲突，或命中跨日期持久冲突标记时为 1；汇总 SQL 据此排除',
-    model COMMENT '统计模型维度，优先响应模型、其次请求模型；两者均缺失用空串表示未知',
-    usage_source COMMENT '统计用量来源分组：reported、unknown、missing、mixed；estimated_model 和 estimated_generic 为预留估算分类'
+    request_date COMMENT '请求开始日期。将 request_started_at_ms 换算为北京时间，忽略事件到达时间和 UUID',
+    observation_id COMMENT 'Observer 为本次观察生成的 UUIDv4，用于关联事件，也用作 Kafka key',
+    logical_request_id COMMENT 'Wasm 按配置读取的客户端请求 ID。允许缺失或重复，不参与内部去重',
+    user_id COMMENT '客户端上报的用户 ID。按配置顺序从候选请求头中提取，仅用于统计，未知时为 NULL',
+    user_agent COMMENT '请求到达时的 User-Agent，未知时为 NULL',
+    request_headers COMMENT '白名单内的请求头。键为小写头名，值为字符串。没有有效项时返回空 Map',
+    start_variants COMMENT '同一次观察中开始事件的不同版本数。大于 1 表示内容冲突，不能用作调用次数',
+    usage_variants COMMENT '同一次观察中结果事件的不同版本数。0 表示未观察到结果，大于 1 表示内容冲突',
+    started_count COMMENT '同一天内同一观察 ID 对应的不同开始时间数。大于 1 表示时间冲突',
+    identity_count COMMENT '同一天内同一观察 ID 对应的不同快照数。按归属、部署和用户信息等 17 项比较，大于 1 表示冲突',
+    name_count COMMENT '同一请求对应的不同名称组合数。大于 1 表示名称冲突',
+    customer_id COMMENT '与 api_key_id 在同一次查询中返回的客户 ID，未知时为 NULL。忽略客户端自报的 ID',
+    provider_id COMMENT '服务接口返回的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游',
+    api_key_id COMMENT '客户接口返回的稳定 API Key ID，未知时为 NULL。此字段不保存原始 Bearer token',
+    service_id COMMENT '服务接口返回的服务 ID。未配置查询或查询失败时为 NULL，不填默认值',
+    service_name COMMENT '请求发生时的服务名称，未知时为 NULL。后续更名不影响历史记录',
+    provider_name COMMENT '请求发生时的供应商名称，未知时为 NULL。后续更名不影响历史记录',
+    customer_name COMMENT '请求发生时的客户名称，未知时为 NULL。后续更名不影响历史记录',
+    cluster_name COMMENT 'Observer 配置中的集群名，业务请求无法覆盖',
+    deployment_environment COMMENT 'Observer 配置中的部署环境，取值为 prd、stg 或 dev',
+    request_host COMMENT '入口 DNS 域名。转为小写并去掉端口和末尾的点，格式无效时为 NULL',
+    mapping_status COMMENT '服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询',
+    mapping_version COMMENT '服务查询成功后，按 Host、集群、环境、服务和供应商信息计算的 SHA-256 摘要。未知时为 NULL',
+    customer_mapping_status COMMENT '客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询',
+    customer_mapping_version COMMENT '客户查询成功后，按部署环境信息、API Key ID 和客户信息计算的 SHA-256 摘要。未知时为 NULL',
+    identity_status COMMENT '客户信息完整且查询成功时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果',
+    request_model COMMENT '从请求正文提取的模型名或 ID，缺失或无效时为 NULL',
+    response_model COMMENT '服务在响应中返回的模型名或 ID，可能与请求模型不同。缺失或无效时为 NULL',
+    usage_eligible COMMENT '采集端的用量质量标记。1 表示通过检查，0 表示未通过。日、月汇总和计费各有独立的判断规则',
+    http_status COMMENT '网关看到的 HTTP 响应状态码。开始事件或状态码未知时为 NULL',
+    terminal_observed COMMENT '收到有效的网关 End 时为 1，否则为 0。值为 0 时请求结束时间必须为 NULL',
+    input_tokens COMMENT '输入 token 总数。已含缓存读写，请勿重复相加。NULL 表示未知，0 表示已知为零',
+    output_tokens COMMENT '输出 token 总数。已含推理用量，请勿重复相加。NULL 表示未知，0 表示已知为零',
+    input_tokens_source COMMENT '输入 token 来源取自结果事件，可为 reported 或 unknown。只有开始事件时为 NULL',
+    output_tokens_source COMMENT '输出 token 来源取自结果事件，可为 reported 或 unknown。只有开始事件时为 NULL',
+    cached_read_tokens COMMENT '缓存读取 token 数。已计入输入总数，请勿重复相加。NULL 表示未知，0 表示已知为零',
+    cached_write_tokens COMMENT '缓存写入 token 数。已计入输入总数，请勿重复相加。NULL 表示未知，0 表示已知为零',
+    reasoning_tokens COMMENT '推理 token 数。已计入输出总数，请勿重复相加。NULL 表示未知，0 表示已知为零',
+    reported_total_tokens COMMENT '服务单独上报的总 token 数。与输入、输出总数分开记录，请勿重复相加。NULL 表示未知，0 表示已知为零',
+    statistics_usage_eligible COMMENT '按当前质量规则重新检查结果事件，供请求诊断使用。客户身份未知不影响判断，原始事件保持不变',
+    has_conflict COMMENT '同一天内事件版本、时间或归属冲突，或已有跨日期冲突标记时为 1，否则为 0。此标记用于请求诊断',
+    model COMMENT '统计时优先使用响应模型，其次使用请求模型。两者均缺失时用空字符串表示未知',
+    usage_source COMMENT '按用量来源分组，可取 reported、unknown、missing 或 mixed。estimated_model 和 estimated_generic 为预留的估算类别'
 ) AS
 SELECT a.*,
        CASE WHEN a.start_variants > 1 OR a.usage_variants > 1
@@ -96,38 +96,38 @@ FROM (
 LEFT JOIN metering.request_conflict_ids c ON a.observation_id = c.observation_id;
 
 -- 日用量物化视图：按请求日期及九个维度汇总有效响应记录数与 token 用量。
--- 同一 ID 的名称固定，三个名称字段按 MAX 带出，不加入分组；全未知名称保持 NULL。
--- 由 usage-worker 仅刷新已结束日期；公共统计保留未知归属，客户及 API Key 报表需过滤对应未知 ID。
+-- 同一 ID 的名称固定，因此用 MAX 读取三个名称字段，不按名称分组。名称全部未知时返回 NULL。
+-- usage-worker 只刷新已结束的日期。整体统计包含归属未知的请求，客户和 API Key 报表需排除对应 ID 未知的记录。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
-    request_date COMMENT '北京时间请求日期',
-    cluster_name COMMENT 'Observer 配置固定的集群名称，业务请求不能覆盖',
-    deployment_environment COMMENT 'Observer 固定部署环境：prd、stg 或 dev',
-    user_id COMMENT '客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户',
-    customer_id COMMENT '客户统计维度；未知保持 NULL，客户报表需过滤未知归属',
-    provider_id COMMENT '供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求',
-    api_key_id COMMENT '稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属',
-    service_id COMMENT '服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求',
-    service_name COMMENT '分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL',
-    customer_name COMMENT '分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL',
-    provider_name COMMENT '分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL',
+    request_date COMMENT '按北京时间计算的请求日期',
+    cluster_name COMMENT 'Observer 配置中的集群名，业务请求无法覆盖',
+    deployment_environment COMMENT 'Observer 配置中的部署环境，取值为 prd、stg 或 dev',
+    user_id COMMENT '客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求',
+    customer_id COMMENT '客户 ID。未知时为 NULL，生成客户报表时需排除这些记录',
+    provider_id COMMENT '供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量',
+    api_key_id COMMENT '稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录',
+    service_id COMMENT '服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量',
+    service_name COMMENT '分组内的服务名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
+    customer_name COMMENT '分组内的供应商名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
+    provider_name COMMENT '分组内的客户名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
     model COMMENT '响应模型，缺失为 NULL',
     usage_source COMMENT '响应输入和输出 token 的来源，当前契约为 reported',
     usage_record_count COMMENT '参与汇总的有效响应记录数',
-    input_tokens COMMENT '有效统计候选的输入 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
-    output_tokens COMMENT '有效统计候选的输出 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
-    total_tokens COMMENT '有效统计候选的输入加输出 token 总量之和；全部未知保持 NULL，不包含子项重复相加',
-    cached_read_tokens COMMENT '有效统计候选的输入中的缓存读取 token 子项之和；无已知贡献保持 NULL，已知零保持 0',
-    cached_write_tokens COMMENT '有效统计候选的输入中的缓存写入 token 子项之和；无已知贡献保持 NULL，已知零保持 0',
-    reasoning_tokens COMMENT '有效统计候选的输出中的推理 token 子项之和；无已知贡献保持 NULL，已知零保持 0',
-    reported_total_tokens COMMENT '有效统计候选的服务单独上报的总 token 数之和；无已知贡献保持 NULL，已知零保持 0',
-    cached_read_known_requests COMMENT '该分组有效统计候选中 输入中的缓存读取 token 子项非 NULL 的请求数',
-    cached_write_known_requests COMMENT '该分组有效统计候选中 输入中的缓存写入 token 子项非 NULL 的请求数',
-    reasoning_known_requests COMMENT '该分组有效统计候选中 输出中的推理 token 子项非 NULL 的请求数',
-    reported_total_known_requests COMMENT '该分组有效统计候选中 服务单独上报的总 token 数非 NULL 的请求数'
+    input_tokens COMMENT '分组内有效响应的输入 token 总数之和。全部未知时为 NULL，已知为零时保留 0',
+    output_tokens COMMENT '分组内有效响应的输出 token 总数之和。全部未知时为 NULL，已知为零时保留 0',
+    total_tokens COMMENT '分组内有效响应的输入和输出 token 数之和。全部未知时为 NULL，缓存和推理等子项不重复累加',
+    cached_read_tokens COMMENT '分组内有效响应的缓存读取 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    cached_write_tokens COMMENT '分组内有效响应的缓存写入 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    reasoning_tokens COMMENT '分组内有效响应的推理 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    reported_total_tokens COMMENT '分组内有效响应的服务单独上报的总 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    cached_read_known_requests COMMENT '分组内缓存读取 token 数有值的有效请求数，包含上报值为 0 的请求',
+    cached_write_known_requests COMMENT '分组内缓存写入 token 数有值的有效请求数，包含上报值为 0 的请求',
+    reasoning_known_requests COMMENT '分组内推理 token 数有值的有效请求数，包含上报值为 0 的请求',
+    reported_total_known_requests COMMENT '分组内服务单独上报的总 token 数有值的有效请求数，包含上报值为 0 的请求'
 )
 BUILD DEFERRED
 REFRESH AUTO ON MANUAL
-COMMENT '日用量异步物化视图；含未知归属，按已结束日期手动刷新'
+COMMENT '按天汇总有效用量，保留归属未知的记录。仅手动刷新已结束的日期'
 PARTITION BY (request_date)
 DISTRIBUTED BY HASH(customer_id, api_key_id, service_id) BUCKETS 8
 PROPERTIES (
@@ -154,38 +154,38 @@ FROM metering.usage_effective
 GROUP BY request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, response_model, input_tokens_source;
 
 -- 月用量嵌套物化视图：直接按自然月及相同九个维度累加日物化视图的指标，不重新扫描原始事件。
--- 三个名称字段继续按 MAX 带出，与日统计使用相同口径，不加入分组。
+-- 与日统计一样，用 MAX 读取三个名称字段，不按名称分组。
 -- 由 usage-worker 在相关日统计成功后刷新，当前月累计到昨日；全未知用量保持 NULL，已知零保持 0。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
-    request_month COMMENT '统计月对应的 北京时间 自然月首日',
-    cluster_name COMMENT 'Observer 配置固定的集群名称，业务请求不能覆盖',
-    deployment_environment COMMENT 'Observer 固定部署环境：prd、stg 或 dev',
-    user_id COMMENT '客户端用户 ID 统计维度；未知保持 NULL，整体统计保留未知用户',
-    customer_id COMMENT '客户统计维度；未知保持 NULL，客户报表需过滤未知归属',
-    provider_id COMMENT '供应商统计维度；未知保持 NULL，已知供应商统计包含客户未知请求',
-    api_key_id COMMENT '稳定 API Key 统计维度；未知保持 NULL，API Key 报表需过滤未知归属',
-    service_id COMMENT '服务统计维度；未知保持 NULL，已知服务统计包含客户未知请求',
-    service_name COMMENT '分组内服务名称快照；同一服务 ID 名称固定，取 MAX，未知为 NULL',
-    customer_name COMMENT '分组内客户名称快照；同一客户 ID 名称固定，取 MAX，未知为 NULL',
-    provider_name COMMENT '分组内供应商名称快照；同一供应商 ID 名称固定，取 MAX，未知为 NULL',
+    request_month COMMENT '统计月份的第一天，按北京时间计算',
+    cluster_name COMMENT 'Observer 配置中的集群名，业务请求无法覆盖',
+    deployment_environment COMMENT 'Observer 配置中的部署环境，取值为 prd、stg 或 dev',
+    user_id COMMENT '客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求',
+    customer_id COMMENT '客户 ID。未知时为 NULL，生成客户报表时需排除这些记录',
+    provider_id COMMENT '供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量',
+    api_key_id COMMENT '稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录',
+    service_id COMMENT '服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量',
+    service_name COMMENT '分组内的服务名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
+    customer_name COMMENT '分组内的供应商名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
+    provider_name COMMENT '分组内的客户名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
     model COMMENT '响应模型，缺失为 NULL',
     usage_source COMMENT '响应输入和输出 token 的来源，当前契约为 reported',
     usage_record_count COMMENT '参与汇总的有效响应记录数',
-    input_tokens COMMENT '有效统计候选的输入 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
-    output_tokens COMMENT '有效统计候选的输出 token 总量之和；无已知贡献保持 NULL，已知零保持 0',
-    total_tokens COMMENT '有效统计候选的输入加输出 token 总量之和；全部未知保持 NULL，不包含子项重复相加',
-    cached_read_tokens COMMENT '有效统计候选的输入中的缓存读取 token 子项之和；无已知贡献保持 NULL，已知零保持 0',
-    cached_write_tokens COMMENT '有效统计候选的输入中的缓存写入 token 子项之和；无已知贡献保持 NULL，已知零保持 0',
-    reasoning_tokens COMMENT '有效统计候选的输出中的推理 token 子项之和；无已知贡献保持 NULL，已知零保持 0',
-    reported_total_tokens COMMENT '有效统计候选的服务单独上报的总 token 数之和；无已知贡献保持 NULL，已知零保持 0',
-    cached_read_known_requests COMMENT '该分组有效统计候选中 输入中的缓存读取 token 子项非 NULL 的请求数',
-    cached_write_known_requests COMMENT '该分组有效统计候选中 输入中的缓存写入 token 子项非 NULL 的请求数',
-    reasoning_known_requests COMMENT '该分组有效统计候选中 输出中的推理 token 子项非 NULL 的请求数',
-    reported_total_known_requests COMMENT '该分组有效统计候选中 服务单独上报的总 token 数非 NULL 的请求数'
+    input_tokens COMMENT '分组内有效响应的输入 token 总数之和。全部未知时为 NULL，已知为零时保留 0',
+    output_tokens COMMENT '分组内有效响应的输出 token 总数之和。全部未知时为 NULL，已知为零时保留 0',
+    total_tokens COMMENT '分组内有效响应的输入和输出 token 数之和。全部未知时为 NULL，缓存和推理等子项不重复累加',
+    cached_read_tokens COMMENT '分组内有效响应的缓存读取 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    cached_write_tokens COMMENT '分组内有效响应的缓存写入 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    reasoning_tokens COMMENT '分组内有效响应的推理 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    reported_total_tokens COMMENT '分组内有效响应的服务单独上报的总 token 数之和。全部未知时为 NULL，已知为零时保留 0',
+    cached_read_known_requests COMMENT '分组内缓存读取 token 数有值的有效请求数，包含上报值为 0 的请求',
+    cached_write_known_requests COMMENT '分组内缓存写入 token 数有值的有效请求数，包含上报值为 0 的请求',
+    reasoning_known_requests COMMENT '分组内推理 token 数有值的有效请求数，包含上报值为 0 的请求',
+    reported_total_known_requests COMMENT '分组内服务单独上报的总 token 数有值的有效请求数，包含上报值为 0 的请求'
 )
 BUILD DEFERRED
 REFRESH AUTO ON MANUAL
-COMMENT '月用量嵌套异步物化视图；直接累加已确认日统计'
+COMMENT '按自然月累加已确认的日汇总结果'
 PARTITION BY (request_month)
 DISTRIBUTED BY HASH(customer_id, api_key_id, service_id) BUCKETS 8
 PROPERTIES (
@@ -211,36 +211,36 @@ FROM metering.usage_daily_mv
 GROUP BY DATE_TRUNC(request_date, 'month'), cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source;
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_runs (
-    period_type VARCHAR(8) NOT NULL COMMENT '统计期类型 DAY 或 MONTH',
-    period_start DATE NOT NULL COMMENT '北京时间 统计期起点',
-    refresh_id VARCHAR(36) NOT NULL COMMENT '本次刷新 UUID',
-    status VARCHAR(16) NOT NULL COMMENT 'PENDING、RUNNING、SUCCEEDED、FAILED 或 UNCERTAIN',
-    record_json STRING NOT NULL COMMENT '任务输入摘要、分区、Doris 任务 ID 及恢复信息，不含正文或密钥',
-    updated_at DATETIME(3) NOT NULL COMMENT '北京时间 最近状态变更时间'
+    period_type VARCHAR(8) NOT NULL COMMENT '统计周期，DAY 表示日，MONTH 表示月',
+    period_start DATE NOT NULL COMMENT '统计周期的开始日期（北京时间）',
+    refresh_id VARCHAR(36) NOT NULL COMMENT '本次刷新任务的唯一标识（UUID）',
+    status VARCHAR(16) NOT NULL COMMENT '刷新任务状态，可取 PENDING、RUNNING、SUCCEEDED、FAILED 或 UNCERTAIN',
+    record_json STRING NOT NULL COMMENT '恢复任务所需的输入摘要、分区、Doris 任务 ID 等信息，不含正文或密钥',
+    updated_at DATETIME(3) NOT NULL COMMENT '最近一次状态变更的时间（北京时间）'
 )
 UNIQUE KEY(period_type, period_start, refresh_id)
-COMMENT '物化视图刷新任务审计与恢复'
+COMMENT '保存物化视图刷新记录，供审计和中断后恢复使用'
 DISTRIBUTED BY HASH(period_type) BUCKETS 4
 PROPERTIES ("enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_inputs (
-    stat_date DATE NOT NULL COMMENT '北京时间 请求日期',
-    refresh_id VARCHAR(36) NOT NULL COMMENT '捕获通知的日刷新 UUID',
-    notification_id CHAR(64) NOT NULL COMMENT '精确捕获的不可变通知 ID'
+    stat_date DATE NOT NULL COMMENT '需要刷新的请求日期（北京时间）',
+    refresh_id VARCHAR(36) NOT NULL COMMENT '将此通知纳入计算的日刷新任务 UUID',
+    notification_id CHAR(64) NOT NULL COMMENT '本次日刷新读取的通知 ID，记录后保持不变'
 )
 UNIQUE KEY(stat_date, refresh_id, notification_id)
-COMMENT '物化视图日刷新输入集合；成功任务才确认这些通知'
+COMMENT '记录每次日刷新读取的通知。任务成功后才将这些通知标为已处理'
 DISTRIBUTED BY HASH(stat_date) BUCKETS 4
 PROPERTIES ("enable_unique_key_merge_on_write" = "true");
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_state (
-    period_type VARCHAR(8) NOT NULL COMMENT '统计期类型 DAY 或 MONTH',
-    period_start DATE NOT NULL COMMENT '北京时间 统计期起点',
-    status VARCHAR(16) NOT NULL COMMENT 'PENDING、RUNNING、UNCERTAIN、FAILED、SUCCEEDED、GAP 或 EXPIRED',
-    record_json STRING NOT NULL COMMENT '最新成功版本、覆盖、活动任务及月依赖的日版本集合',
-    updated_at DATETIME(3) NOT NULL COMMENT '北京时间 最近状态变更时间'
+    period_type VARCHAR(8) NOT NULL COMMENT '统计周期，DAY 表示日，MONTH 表示月',
+    period_start DATE NOT NULL COMMENT '统计周期的开始日期（北京时间）',
+    status VARCHAR(16) NOT NULL COMMENT '统计周期的刷新状态，可取 PENDING、RUNNING、UNCERTAIN、FAILED、SUCCEEDED、GAP 或 EXPIRED',
+    record_json STRING NOT NULL COMMENT '记录最近成功的版本、已统计范围、当前任务及月汇总依赖的各日版本',
+    updated_at DATETIME(3) NOT NULL COMMENT '最近一次状态变更的时间（北京时间）'
 )
 UNIQUE KEY(period_type, period_start)
-COMMENT '日月物化视图覆盖与最近成功状态'
+COMMENT '记录日汇总和月汇总已覆盖的日期及最近一次成功刷新的状态'
 DISTRIBUTED BY HASH(period_type) BUCKETS 4
 PROPERTIES ("enable_unique_key_merge_on_write" = "true");

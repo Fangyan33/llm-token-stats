@@ -1,12 +1,14 @@
 # LLM 请求用量计量与统计设计
 
-> 历史资料。保留当时的设计、命令和结果，当前入口见[功能规格](../spec/README.md)。
+> 本文已归档。下文的命令、默认值和验证结果对应当时的版本。当前行为请查阅[功能规格](../spec/README.md)。
 
-> 当前资格口径：客户身份未知不再单独否决 `usage_eligible`；`identity_invalid` 保留为归属诊断。客户/API Key 统计仍过滤未知归属。本文涉及旧资格判定的历史描述以此为准；日/月异步物化视图及每日任务见[汇总说明](../spec/daily-monthly-summary-design.md)，生产验收待完成。
+> 现行规则允许将客户身份未知的请求纳入有效用量统计。仅凭 `identity_invalid` 不会将 `usage_eligible` 置为 false。客户和 API Key 报表仍需过滤归属未知的记录。日/月异步物化视图和每日任务见[汇总说明](../spec/daily-monthly-summary-design.md)，生产验收待完成。
 
-状态：评审稿｜修订日期：2026-10-15。目标环境为 **Istio 1.13.5、Kubernetes 1.22**。本文不代表已部署或已通过性能验收。
+状态：评审稿｜修订日期：2026-10-15。目标环境为 **Istio 1.13.5、Kubernetes 1.22**。本文未确认部署状态和性能验收结果。
 
-当前归属接口已实现并以未实现占位运行：Wasm 临时发送入口 authority 与 Authorization: Bearer token，Observer 固定集群/环境并调用服务/客户 resolver；合法输入的四项 ID 和版本为 null，两类状态为 lookup_not_implemented，原始 usage 保留，identity_status=invalid、usage_eligible=false。真实 HTTP、第三方鉴权和网络缓存未实现；应用维度及 PG 归属读取均已删除。 采集/Consumer 已实现，tokenizer、真实 Auth、汇总 Worker 和门户仍待独立工作包，测试边界以运行说明为准。
+评审时已定义归属接口，但尚未接入真实查询。Wasm 临时发送入口 authority 与 Authorization: Bearer token，Observer 固定集群/环境并调用服务/客户 resolver；合法输入的四项 ID 和版本为 null，两类状态为 lookup_not_implemented，原始 usage 保留，identity_status=invalid、usage_eligible=false。
+
+真实 HTTP、第三方鉴权和网络缓存未实现；应用维度及 PG 归属读取均已删除。 采集/Consumer 已实现，tokenizer、真实 Auth、汇总 Worker 和门户仍待独立工作包，测试边界以运行说明为准。
 
 ## 1. 目标与已确认边界
 
@@ -108,7 +110,11 @@ flowchart LR
 
 **入口过滤为强制约束**：默认不采集；必须同时满足全局启用、规则显式启用、HTTP 方法和精确路径匹配。当前规则使用 `route_name: "*"` 忽略路由名，采集所有到达该观察位置的 `POST /v1/chat/completions`，不要求路由属性或 metadata；自定义路径须显式登记。插件按请求头阶段可见路径去掉查询串后精确匹配，不额外解码或模糊匹配；路径重写顺序须实测固定。事件路由名记录真实 Envoy HTTP 路由名，不可读时为 `unknown`，仅用于诊断；适配器来自规则，服务/供应商来自 Observer 接口，精确路由规则保留兼容。Observer / Consumer 按 service_id 白名单接纳，不以路由名判断身份一致性或选择价格。客户/API Key、service_id/provider_id 和集群/环境快照承担归属；实际后端、供应商与价格版本需要独立字段，不能从路由名推导。规则、诊断路由和配置版本在请求内不变。
 
-未命中的指标 GET、健康检查、模型列表、OPTIONS 等请求不生成计量 ID、不读取或改写正文、不申请观察额度、不建立旁路流、不添加计量响应头、不产生 Kafka 计量事件，仅增加本地固定原因计数。采集开关不控制鉴权，也不能由客户端 Header 控制。命中的失败响应和断流仍尝试记录可观察事件，未知 usage 不补零。完整率的独立分母和 Kafka 容量基数必须限定为同路由、方法、路径及观察位置的目标请求，不能用全网关流量。配置、回调和验收以[采集开发方案第 2.3 节](../spec/gateway-collection.md#23-入口采集过滤强制约束)为准。
+未命中的指标 GET、健康检查、模型列表、OPTIONS 等请求不生成计量 ID、不读取或改写正文、不申请观察额度、不建立旁路流、不添加计量响应头、不产生 Kafka 计量事件，仅增加本地固定原因计数。采集开关不控制鉴权，也不能由客户端 Header 控制。
+
+命中的失败响应和断流仍尝试记录可观察事件，未知 usage 不补零。完整率的独立分母和 Kafka 容量基数必须限定为同路由、方法、路径及观察位置的目标请求，不能用全网关流量。
+
+配置、回调和验收以[采集开发方案第 2.3 节](../spec/gateway-collection.md#23-入口采集过滤强制约束)为准。
 
 | 位置 | 职责 |
 | --- | --- |
@@ -122,9 +128,13 @@ flowchart LR
 | Observer 内 producer | 将编码后的计量事件提交到 SQLite，后台按配置直写 Doris 或发送 Kafka，正文片段仅临时处理 |
 | Doris Consumer | 独立消费 Kafka，校验与规范化事件、计算内容摘要、写入 Doris 并在确认后提交 offset；不负责归档或重新估算 |
 
-Wasm 不做重型 tokenizer 运算，不缓存完整长响应。除对目标流式请求设置 `stream_options.include_usage=true`、在及时取得 Observer ID 时添加计量查询 ID 响应头外，不修改其他业务字段或响应正文，也不发送本地错误来代替业务响应。Observer 不承担转发业务、代替模型生成、管理重试或传播取消。
+Wasm 不做重型 tokenizer 运算，不缓存完整长响应。除对目标流式请求设置 `stream_options.include_usage=true`、在及时取得 Observer ID 时添加计量查询 ID 响应头外，不修改其他业务字段或响应正文，也不发送本地错误来代替业务响应。
 
-采集只读取指定 Authorization: Bearer，不枚举头集合，不使用身份 metadata 或伪造 ID 补值。原 token 仅临时通过受保护观察链路交给客户 resolver，处理后清理，绝不落库/日志；当前占位不会发往第三方。鉴权与上游凭据策略独立，见[Auth 职责](../spec/api-key-auth.md)。
+Observer 不承担转发业务、代替模型生成、管理重试或传播取消。
+
+采集只读取指定 Authorization: Bearer，不枚举头集合，不使用身份 metadata 或伪造 ID 补值。原 token 仅临时通过受保护观察链路交给客户 resolver，处理后清理，绝不落库/日志；当前占位不会发往第三方。
+
+鉴权与上游凭据策略独立，见[Auth 职责](../spec/api-key-auth.md)。
 
 一期插件只作用于需统计的业务路由。Observer 的上报路由必须排除，避免插件观察自己的上报而形成递归。
 
@@ -146,9 +156,13 @@ Wasm 不做重型 tokenizer 运算，不缓存完整长响应。除对目标流�
 
 ### 3.4 请求结束后的上下文生命周期
 
-固定 Proxy-Wasm ABI 的 http_call、grpc_stream 和 grpc_send 会经 root_context() 调用，标准异步 hostcall 由 root 持有，不直接随单个业务请求 context 销毁。因此在请求结束时提交异步终态有底层依据，不需要等待统计确认来延长业务请求。[固定 ABI 实现][15]
+固定 Proxy-Wasm ABI 的 http_call、grpc_stream 和 grpc_send 会经 root_context() 调用，标准异步 hostcall 由 root 持有，不直接随单个业务请求 context 销毁。
 
-Root/VM 销毁仍会取消其调用；SDK 回调也不能访问已失效的业务请求对象。实现需按本地流 token 保存有界上报状态，并关联 ACK 返回的计量请求 ID，验证 SDK 回调映射、请求结束、插件重载及 root 生命周期。异步提交不代表可靠送达，不能宣称在 onLog 调用发送后最终计量必达。[固定 Wasm 实现][13]
+因此在请求结束时提交异步终态有底层依据，不需要等待统计确认来延长业务请求。[固定 ABI 实现][15]
+
+Root/VM 销毁仍会取消其调用；SDK 回调也不能访问已失效的业务请求对象。实现需按本地流 token 保存有界上报状态，并关联 ACK 返回的计量请求 ID，验证 SDK 回调映射、请求结束、插件重载及 root 生命周期。
+
+异步提交不代表可靠送达，不能宣称在 onLog 调用发送后最终计量必达。[固定 Wasm 实现][13]
 
 Root/ACK/结束消息生命周期已有本地实现与合成验证，生产热更新和长期资源门槛仍待验收，具体证据见运行说明。结束消息丢失时，Observer 只能记录已观察的部分用量或缺失状态，不能制造正常完成状态。Observer 内可以有有限的活跃请求解析状态，但不能形成故障恢复队列。
 
@@ -158,7 +172,11 @@ Root/ACK/结束消息生命周期已有本地实现与合成验证，生产热�
 
 fail_open 不能覆盖所有安装错误：该版本说明 on_start/on_configure 失败可能导致 xDS 配置被拒绝，初始启动时也可能无法启动代理。因此不把“插件失败放行”宣传为任意发布或资源故障都无风险。
 
-Wasm 随 Observer 镜像发布，由其独立 HTTP 下载端口提供固定文件；网关使用 EnvoyFilter 原生 `code.remote`、HTTP 集群和文件 SHA-256 加载，无需构建定制网关镜像。下载只发生在插件加载时，首次加载有下载等待；单次超时 5 秒、额外重试 0 次。只保留当前版本，下载失败允许暂时缺少采集，恢复后显式重新加载；回退先恢复匹配的 Observer 镜像再恢复网关配置。仍需验证 ABI、配置和初始化，通过单独测试网关及少量业务路由灰度。Istio 1.13.5 的 WasmPlugin 转换代码未给 PluginConfig 设置 FailOpen，因此选择 EnvoyFilter 显式配置，不照搬新版 WasmPlugin 的 failStrategy 字段。[固定 Istio 转换实现][16]
+Wasm 随 Observer 镜像发布，由其独立 HTTP 下载端口提供固定文件；网关使用 EnvoyFilter 原生 `code.remote`、HTTP 集群和文件 SHA-256 加载，无需构建定制网关镜像。
+
+下载只发生在插件加载时，首次加载有下载等待；单次超时 5 秒、额外重试 0 次。只保留当前版本，下载失败允许暂时缺少采集，恢复后显式重新加载；回退先恢复匹配的 Observer 镜像再恢复网关配置。
+
+仍需验证 ABI、配置和初始化，通过单独测试网关及少量业务路由灰度。Istio 1.13.5 的 WasmPlugin 转换代码未给 PluginConfig 设置 FailOpen，因此选择 EnvoyFilter 显式配置，不照搬新版 WasmPlugin 的 failStrategy 字段。[固定 Istio 转换实现][16]
 
 “不影响业务”在本方案中的可验收含义是：不新增业务转发节点、不修改业务内容/路由、不等待 Observer/Kafka、不因旁路故障主动拒绝请求。Wasm 回调本身在 Envoy 工作线程上运行，复制、序列化及发送会使用 CPU/内存，不能承诺零时延或零资源风险。必须压测并设置硬上限。
 
@@ -172,7 +190,9 @@ Wasm 随 Observer 镜像发布，由其独立 HTTP 下载端口提供固定文�
 
 ### 3.7 Observer 部署与投递
 
-Observer 以 StatefulSet 部署，由 Service 接收采集流量。每个副本独占一个 ReadWriteOnce PVC，默认申请 20 GiB。Pod 重建时挂回原卷，后台继续投递已提交到 SQLite 的事件。Kafka 模式使用原生 producer 写 topic，需配置相应的认证与写权限，并能访问 bootstrap 及 broker 返回的 advertised.listeners 地址。[Kafka producer 配置][4]
+Observer 以 StatefulSet 部署，由 Service 接收采集流量。每个副本独占一个 ReadWriteOnce PVC，默认申请 20 GiB。Pod 重建时挂回原卷，后台继续投递已提交到 SQLite 的事件。
+
+Kafka 模式使用原生 producer 写 topic，需配置相应的认证与写权限，并能访问 bootstrap 及 broker 返回的 advertised.listeners 地址。[Kafka producer 配置][4]
 
 业务请求和采集帧 ACK 均不等待 SQLite、Kafka 或 Doris。业务没有新代理一跳，资源仍需为旁路正文吞吐、活跃解析状态和 tokenizer 计算单独测算。
 
@@ -189,7 +209,11 @@ Doris Consumer 是与 Observer 分开部署的 Go Deployment，不在业务请�
 | `request_started` | Observer 收到有效 Start 后立即尝试发送 | 请求 ID、固定归属快照/解析状态、网关观察到的开始时间；不含原始密钥或用量 token |
 | `usage_observed` | Observer 收到有效 End、核对片段并定稿时发送；无法继续观察而触发超时或断流定稿时也尽力发送一次 | **用量和网关终态合并在同一条记录中**：输入/输出 token 及来源、完整性、`terminal_observed`、可取得的结束时间、HTTP 结果和已知尝试数 |
 
-不再单独发送 `request_finished`。本文的“请求 ID”统一指 `observation_id`；两个 Kafka 事件的 `event_id` 分别为 `<observation_id>:start` 与 `<observation_id>:usage`，对应 `request_started` 与 `usage_observed`。gRPC `End` 是观察消息，`request_finished_at_ms` 是结果事件字段，均不是第三种 Kafka 事件。即使用量未知，该事件仍可记录可观察的终态或缺失原因。每个请求至多有一条定稿结果；Kafka 重放可能产生物理重复，由消费者按事件 ID 去重。
+不再单独发送 `request_finished`。本文的“请求 ID”统一指 `observation_id`；两个 Kafka 事件的 `event_id` 分别为 `<observation_id>:start` 与 `<observation_id>:usage`，对应 `request_started` 与 `usage_observed`。
+
+gRPC `End` 是观察消息，`request_finished_at_ms` 是结果事件字段，均不是第三种 Kafka 事件。即使用量未知，该事件仍可记录可观察的终态或缺失原因。
+
+每个请求至多有一条定稿结果；Kafka 重放可能产生物理重复，由消费者按事件 ID 去重。
 
 ### 4.1 流式请求的时间线
 
@@ -225,9 +249,13 @@ Observer 在正文仍可见时完成计量；有效服务上报优先，缺失�
 
 Wasm 只在有界内存中发送观察片段。片段丢失、Observer 活跃解析状态丢失、入口队列已满、SQLite 提交失败或提交前进程退出，都可能造成漏采。请求和响应正文仅供临时解析。恢复从编码后的事件成功提交到本副本 SQLite 事务开始。
 
-Kafka 模式使用 `acks=all`。收到成功确认后，Observer 删除对应的本地记录。断连、超时或结果未知时，Observer 保留原记录，按带抖动的指数退避重新投递。若 broker 已写入但确认丢失，重试可能产生物理重复。事件进入 Kafka 后，Consumer 可在 topic 的保留窗口内重放，并在 Doris 确认可见后提交 offset。
+Kafka 模式使用 `acks=all`。收到成功确认后，Observer 删除对应的本地记录。断连、超时或结果未知时，Observer 保留原记录，按带抖动的指数退避重新投递。若 broker 已写入但确认丢失，重试可能产生物理重复。
 
-直写模式按批次投递。Doris 不可用时，已提交事件留在原卷。恢复后 Observer 先查冻结批次的完成凭据，已确认的批次直接回收，尚未完成的批次按冻结内容重试。每副本串行处理，一批持续失败会阻塞该副本后续批次。容量已满时保留原积压，新事件可能漏采。[攒批、确认与恢复](../collection-components.md#observer-直写-doris)
+事件进入 Kafka 后，Consumer 可在 topic 的保留窗口内重放，并在 Doris 确认可见后提交 offset。
+
+直写模式按批次投递。Doris 不可用时，已提交事件留在原卷。恢复后 Observer 先查冻结批次的完成凭据，已确认的批次直接回收，尚未完成的批次按冻结内容重试。每副本串行处理，一批持续失败会阻塞该副本后续批次。容量已满时保留原积压，新事件可能漏采。
+
+[攒批、确认与恢复](../collection-components.md#observer-直写-doris)
 
 ## 6. 用量归一化与估算
 
@@ -282,7 +310,13 @@ LiteLLM 的计数工具及部分流式聚合路径可作为分词兜底参考，
 | 归属准备 | 用户正常消耗、平台重试/故障消耗、待核对；一期不扣款 |
 | 扩展 | `measurement_unit`、多模态扩展项及平台元数据引用 |
 
-`observation_id` 是 Observer 生成的内部 UUIDv4，用于 Kafka 分区、事件关联、去重和冲突检测；不编码时间，统计日期从 `request_started_at_ms` 计算。`logical_request_id` 由 Wasm 按 `logical_request_id_headers` 顺序从客户端请求头提取，可空、可重复，不回填内部 ID；`x_request_id` 保留网关可见的 `X-Request-Id`。采集插件不再注入 `X-Metering-Request-Id` 响应头。Kafka 事件采用唯一的 `schema_version=1` 契约；`usage_eligible` 仅表示有效用量统计候选，不表示收费资格。完整字段定义和类型以[采集开发方案第 6、7 节](../spec/gateway-collection.md#6-kafka-事件与发送)为准。
+`observation_id` 是 Observer 生成的内部 UUIDv4，用于 Kafka 分区、事件关联、去重和冲突检测；不编码时间，统计日期从 `request_started_at_ms` 计算。
+
+`logical_request_id` 由 Wasm 按 `logical_request_id_headers` 顺序从客户端请求头提取，可空、可重复，不回填内部 ID；`x_request_id` 保留网关可见的 `X-Request-Id`。
+
+采集插件不再注入 `X-Metering-Request-Id` 响应头。Kafka 事件采用唯一的 `schema_version=1` 契约；`usage_eligible` 仅表示有效用量统计候选，不表示收费资格。
+
+完整字段定义和类型以[采集开发方案第 6、7 节](../spec/gateway-collection.md#6-kafka-事件与发送)为准。
 
 每个观察结果不可变，不设置业务用量修订号、历史结果替换接口或后续补查任务。`schema_version` 和一期后续估算器版本只解释原记录结构及算法。
 
@@ -290,7 +324,9 @@ LiteLLM 的计数工具及部分流式聚合路径可作为分词兜底参考，
 
 消费者落库成功但提交消费位置失败后，可能重复读取事件。重放保持 event_id 和原内容不变，不能因为去掉事后变更功能就去掉幂等处理。
 
-一期使用一个原始事件 topic `llm-metering-events`，按 `observation_id` 选择分区；当前仅 Doris Consumer 消费并落库。一期 usage-worker 从 Doris 去重后的请求投影刷新日汇总，再从已发布日汇总刷新月汇总；归档不纳入一期。开始和结果事件分别按 event_id 去重，token 只累计去重后的结果事件。
+一期使用一个原始事件 topic `llm-metering-events`，按 `observation_id` 选择分区；当前仅 Doris Consumer 消费并落库。
+
+一期 usage-worker 从 Doris 去重后的请求投影刷新日汇总，再从已发布日汇总刷新月汇总；归档不纳入一期。开始和结果事件分别按 event_id 去重，token 只累计去重后的结果事件。
 
 同一 `event_id`、相同内容视为重复；同一 `event_id`、不同内容为事件冲突。同一 UUIDv4 的开始/结果时间或身份快照不一致属于请求冲突；两类冲突均跨日期隔离报警，不覆盖或重复相加。归一化结果也应在重放时确定一致。
 
@@ -298,13 +334,19 @@ Kafka 事务或 producer 去重不自动保证外部 Doris 写入恰好一次，
 
 ### 7.3 Doris 与汇总
 
-在线以类型化列保存事件，保留规范事件 JSON 供冲突核验；请求/观察视图基于类型化列关联，不在常规查询中反复解析 JSON，产品在线窗口为一年（365 个 UTC 日期），按请求开始日分区。Doris Unique Key 包含请求日期、请求 ID、事件 ID 与内容摘要：同内容重放落在同一键，不同内容保留为冲突变体。
+在线以类型化列保存事件，保留规范事件 JSON 供冲突核验；请求/观察视图基于类型化列关联，不在常规查询中反复解析 JSON，产品在线窗口为一年（365 个 UTC 日期），按请求开始日分区。
+
+Doris Unique Key 包含请求日期、请求 ID、事件 ID 与内容摘要：同内容重放落在同一键，不同内容保留为冲突变体。
 
 Doris Unique Key 的 Merge-on-Write 用于同内容重放幂等，不承载多版本业务用量；事件与请求冲突仍需跨在线分区按 UUID 检测，并长期保留冲突标记。分区、分桶和请求关联的查询性能须在目标集群压测。[Doris Unique Key][8]
 
-日/月统计采用 usage_daily_mv 与 usage_monthly_mv 异步物化视图：日统计从去重、隔离冲突后的请求投影生成，月统计嵌套累加日统计；按集群、环境、客户、API Key、服务、供应商、模型、用量来源和用户 ID 聚合。日统计只计算已结束日期，迟到事件和冲突通知触发历史修正，零行结果也清除旧分组。原始、日、月统一保留前 12 个完整自然月加当月。服务和供应商统计包含客户未知但服务归属已知的有效用量，客户报表过滤未知客户。一个逻辑请求计一次。
+日/月统计采用 usage_daily_mv 与 usage_monthly_mv 异步物化视图：日统计从去重、隔离冲突后的请求投影生成，月统计嵌套累加日统计；按集群、环境、客户、API Key、服务、供应商、模型、用量来源和用户 ID 聚合。
 
-不将重放事件直接接到求和物化视图；冲突到达后也必须能撤销或重算受影响汇总。一期汇总工作包在 Doris 保存独立通知、刷新状态与输入版本，使用临时分区完整批次发布；日发布版本变化触发月重算，查询按前后状态版本校验。每分钟调度并不保证端到端 60 秒可见，刷新性能仍以可见目标验收；规模压测不达标时引入小时中间结果优化扫描。表结构、字段、NULL/零值、迟到处理、发布状态与验收见[日/月汇总设计](../spec/daily-monthly-summary-design.md)。
+日统计只计算已结束日期，迟到事件和冲突通知触发历史修正，零行结果也清除旧分组。原始、日、月统一保留前 12 个完整自然月加当月。服务和供应商统计包含客户未知但服务归属已知的有效用量，客户报表过滤未知客户。一个逻辑请求计一次。
+
+不将重放事件直接接到求和物化视图；冲突到达后也必须能撤销或重算受影响汇总。一期汇总工作包在 Doris 保存独立通知、刷新状态与输入版本，使用临时分区完整批次发布；日发布版本变化触发月重算，查询按前后状态版本校验。
+
+每分钟调度并不保证端到端 60 秒可见，刷新性能仍以可见目标验收；规模压测不达标时引入小时中间结果优化扫描。表结构、字段、NULL/零值、迟到处理、发布状态与验收见[日/月汇总设计](../spec/daily-monthly-summary-design.md)。
 
 三个口径分开：
 
@@ -329,7 +371,9 @@ Doris Unique Key 的 Merge-on-Write 用于同内容重放幂等，不承载多�
 
 显示数据水位、更新时间和异常时段。首次事件因消费延迟较晚入库时，统计正常刷新，但已定稿用量不被后续服务查询结果替换。两年汇总中超过一年的部分没有完整请求明细可下钻，明确展示保留期边界。
 
-客户查询服务从登录身份注入 `customer_id`，只返回该客户且无冲突的请求；无 usage 事件时展示“未观察到用量”，token 保持未知，不显示 0。插件返回了计量 ID 不保证旁路事件已入库；暂未查到与采集丢失不能仅凭查询结果区分。具体字段和 SQL 见 [网关请求采集开发实现方案](../spec/gateway-collection.md)。
+客户查询服务从登录身份注入 `customer_id`，只返回该客户且无冲突的请求；无 usage 事件时展示“未观察到用量”，token 保持未知，不显示 0。插件返回了计量 ID 不保证旁路事件已入库；暂未查到与采集丢失不能仅凭查询结果区分。
+
+具体字段和 SQL 见 [网关请求采集开发实现方案](../spec/gateway-collection.md)。
 
 ## 9. 故障行为
 
@@ -338,7 +382,7 @@ Doris Unique Key 的 Merge-on-Write 用于同内容重放幂等，不承载多�
 | API Key 无效、吊销或越权 | ext_authz 返回 401/403，不进入 A | 不进入 Wasm 采集；使用独立鉴权指标统计 |
 | 真实 Auth 超时或不可用（独立待实施方案） | 返回 503 | 不进入采集；Auth 记录具体内部错误，对外只返回固定错误码 |
 | 真实 Auth 数据源故障但其有效缓存可用（待实施） | 按缓存结果继续鉴权 | 鉴权允许的请求照常进入采集；缓存不得超出原 TTL |
-| 客户查询未实现/失败或 Bearer 输入非法 | 按独立鉴权结果继续 | 标 `identity_status=invalid`、`usage_eligible=false` 并记录解析状态，保留已观察用量，不采信客户端自报 ID |
+| 客户查询未实现/失败或 Bearer 输入非法 | 按独立鉴权结果继续 | 标 `identity_status=invalid`、`usage_eligible=false` 并记录解析状态，保留已观察用量，不采信客户端自行上报 ID |
 | Observer 不可用/变慢 | 原路径继续，不等待旁路 | Wasm 超限或超时会放弃受影响的观察片段；已提交到 SQLite 的事件留在原卷 |
 | Wasm 可被 fail_open 处理的运行故障 | 绕过插件，原链路继续 | 本次或后续观察缺失 |
 | Wasm 配置/初始化错误 | 可能导致配置拒绝或启动失败 | 不能用 fail_open 掩盖，必须发布前验证 |
@@ -450,7 +494,9 @@ Kafka 按 72 小时保留并配足磁盘，避免更小的字节上限提前清�
 5. 接入 tokenizer、资源限制、消费者幂等、日/月汇总及独立网关/鉴权指标对照。
 6. 按少量网关和业务路由灰度，测鉴权、CPU/内存、首包与流式延迟后扩展。
 
-已于 2026-10-15 在本地 kind Kubernetes 1.22.17 / Istio 1.13.5 验证 Observer 两副本、原始网关镜像的 HTTP Wasm 下载、真实 XDS 过滤器顺序、强制 mTLS 下的 gRPC 及合成 JSON/SSE 入库，证据见[验证记录](../verification/gateway-collection-verification.md)。私有镜像差异、真实 Auth、生产网络/负载、长期流控及完整 G0–G5 仍需验证。不得直接复制未经实际版本验证的新版本 Istio/Envoy 字段。
+已于 2026-10-15 在本地 kind Kubernetes 1.22.17 / Istio 1.13.5 验证 Observer 两副本、原始网关镜像的 HTTP Wasm 下载、真实 XDS 过滤器顺序、强制 mTLS 下的 gRPC 及合成 JSON/SSE 入库，证据见[验证记录](../verification/gateway-collection-verification.md)。
+
+私有镜像差异、真实 Auth、生产网络/负载、长期流控及完整 G0–G5 仍需验证。不得直接复制未经实际版本验证的新版本 Istio/Envoy 字段。
 
 网关单点观察不能完整测量隐藏重试；如业务仍要求 A 的逐尝试用量，需另确认 A 侧已有 Envoy 的观察位置及关联信息，不擅自改变业务链路实现该目标。
 

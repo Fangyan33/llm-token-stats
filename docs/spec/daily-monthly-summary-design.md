@@ -1,6 +1,8 @@
 # 日/月用量物化视图
 
-日/月统计使用 Doris 4.1.3 异步物化视图，独立 Go `usage-worker` 每天执行一轮。统计按北京时间请求开始日期归属，当天只采集原始事件，日统计 T+1 生成。月视图嵌套读取日视图，当前月累计到昨日。统计 HTTP API 尚未实现。 [实现计划](plan/daily-monthly-summary-design.md)
+请求按**北京时间的开始日期**归入日汇总。例如，请求在 23:59 开始、次日 00:01 结束，仍计入开始当天。当天只采集原始事件，次日生成日汇总（T+1）。当月汇总累计到昨天。
+
+`usage-worker` 是独立的 Go 程序，每天刷新一次 Doris 4.1.3 异步物化视图。它先更新日视图，再从日视图计算月汇总。统计 HTTP API 尚未实现。刷新顺序和恢复逻辑见[实现计划](plan/daily-monthly-summary-design.md)。
 
 项目固定使用 `Asia/Shanghai`，不依赖主机或查询客户端的默认时区。Unix 毫秒时间戳保持标准数值，不加 8 小时；Consumer 在写入前生成北京时间的 `request_date`，SQL 会话和 Stream Load 同步使用该时区，`DATETIME(3)` 审计时间也按北京时间写入。无需在查询时逐行转换日期。
 
@@ -29,11 +31,15 @@ flowchart LR
 
 日视图直接读取 `usage_effective`。每条输入和输出 token 均有值的响应贡献一条记录，按持久冲突标记排除冲突。请求开始事件只用于请求诊断。
 
-两层物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id 九个维度。服务、供应商、API Key 等报表从相同基础粒度再次 GROUP BY；不混存重复的总计行。
+两层物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id 九个维度。
+
+服务、供应商、API Key 等报表从相同基础粒度再次 GROUP BY；不混存重复的总计行。
 
 未知客户、服务或供应商保留 NULL。客户/API Key 报表要求对应 ID 已知；服务/供应商报表按已知服务/供应商 ID 查询，包含客户未知但归属服务已知的请求。
 
-两层物化视图同时提供 `service_name`、`customer_name`、`provider_name`。同一 ID 的名称不可修改，日视图从请求快照取 `MAX`，月视图从日结果取 `MAX`；名称不加入汇总键，九个维度及有效用量记录的统计口径保持一致。全未知名称保持 NULL，Worker 的月/日对账同时校验名称与指标。
+两层物化视图同时提供 `service_name`、`customer_name`、`provider_name`。同一 ID 的名称不可修改，日视图从请求快照取 `MAX`，月视图从日结果取 `MAX`；名称不加入汇总键，九个维度及有效用量记录的统计口径保持一致。
+
+全未知名称保持 NULL，Worker 的月/日对账同时校验名称与指标。
 
 ## 用量资格和指标
 

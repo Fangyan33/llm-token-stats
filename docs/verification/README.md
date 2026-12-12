@@ -1,13 +1,15 @@
 # 验证记录
 
-本目录按功能和场景记录已执行的检查。日期对应当时的实现及环境。仓库不包含 `.tmp/` 本地日志，记录中的路径用于在原执行环境查找证据。
+这里按场景收录已经执行过的检查。阅读时请先核对测试日期、版本和环境。单项测试通过只说明该场景符合预期，完整回归和生产验收需分别查看报告结论。
+
+报告中的 `.tmp/` 路径指向执行测试的机器，仓库不包含这些本地日志。
 
 ## 网关、事件与发布
 
 - [采集链路历次验证](gateway-collection-verification.md)、[大上下文响应采集](gateway-response-collection-verification.md)、[观察时长](observation-duration-verification.md)
 - [ECDS 故障与恢复](envoyfilter-ecds-verification.md)、[请求标识](request-id-verification.md)、[请求头](request-header-verification.md)、[请求模型](request-model-verification.md)
 - [请求输入估算正式事件](request-body-token-event-verification.md)、[请求输入估算原型](request-body-token-prototype-verification.md)、[TTFT 和 TPOT](request-performance-verification.md)
-
+- [API Key 请求头配置](api-key-header-verification.md)、[Observer 断流后的网关故障与修复](observer-stream-disconnect.md)
 - [限流合仓验证](rate-limiter-reorganization-verification.md)、[用户 Token 配额](user-token-quota-verification.md)
 
 ## 数据库与汇总

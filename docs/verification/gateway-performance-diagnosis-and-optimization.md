@@ -1,6 +1,6 @@
 # 网关 QPS 与 RSS 诊断及优化建议
 
-日期：2026-11-11。基于 200 QPS 混合上下文对照、原生 Go 微基准、实际 TinyGo/Wasm 隔离实验和真实 Envoy 的诊断构建。当前阶段仅做诊断和方案，未修改生产采集实现。
+2026-11-11 的诊断聚焦两个问题：网关为何达不到 200 QPS，以及启用采集后 RSS 为何增加。下文结合混合上下文对照测试、原生 Go 微基准、TinyGo/Wasm 隔离实验和真实 Envoy 诊断构建分析原因。本轮只提出优化建议，未修改生产采集代码。
 
 后续实现与复测见 [2026-11-12 优化验证](gateway-performance-optimization-verification.md)。本文保留诊断时的源码与实验状态。
 
@@ -18,7 +18,9 @@
 
 ## QPS 为什么下降、在哪里排队
 
-Envoy 1.22.7 的连接固定在一个 Worker 上，由该 Worker 执行过滤和转发。过滤回调返回 Continue 之前的工作会推迟同一事件循环继续处理网络事件。[Envoy 线程模型](https://www.envoyproxy.io/docs/envoy/v1.22.7/intro/arch_overview/intro/threading_model)
+Envoy 1.22.7 的连接固定在一个 Worker 上，由该 Worker 执行过滤和转发。过滤回调返回 Continue 之前的工作会推迟同一事件循环继续处理网络事件。
+
+[Envoy 线程模型](https://www.envoyproxy.io/docs/envoy/v1.22.7/intro/arch_overview/intro/threading_model)
 
 当前业务回调没有主动等待 Kafka/Doris，也不暂停或改写请求正文。主要同步路径为：
 
@@ -57,9 +59,13 @@ ACK 或结束确认超时
 
 ### 不应把本地下降幅度直接外推生产
 
-原对照两组各发起 72000 个请求，无插件实际稳定接收 130.074 QPS，启用后 56.970 QPS。仅 Envoy 的累计 CPU 时间为 919.35 与 1203.66 秒，而 fixture 实际接收字节从约 133.73 GB 降至 79.92 GB。这说明启用组在处理更少业务正文的情况下仍消耗了更多网关 CPU，存在明显额外成本。
+原对照两组各发起 72000 个请求，无插件实际稳定接收 130.074 QPS，启用后 56.970 QPS。仅 Envoy 的累计 CPU 时间为 919.35 与 1203.66 秒，而 fixture 实际接收字节从约 133.73 GB 降至 79.92 GB。
 
-同时，无插件基线本身已达不到 200 QPS；负载、fixture、Observer、Kafka、网关及既有环境共享 8 vCPU。Observer 在启用组另消耗约 302 秒 CPU。现有数据没有逐 Worker CPU 火焰图和回调耗时直方图，不能断言所有核始终满载，也不能把 130→57 当作生产必然下降比例。应按 Worker 检查连接分布、回调耗时和 ACK RTT，而不只看 Pod 总 CPU。
+这说明启用组在处理更少业务正文的情况下仍消耗了更多网关 CPU，存在明显额外成本。
+
+同时，无插件基线本身已达不到 200 QPS；负载、fixture、Observer、Kafka、网关及既有环境共享 8 vCPU。Observer 在启用组另消耗约 302 秒 CPU。
+
+现有数据没有逐 Worker CPU 火焰图和回调耗时直方图，不能断言所有核始终满载，也不能把 130→57 当作生产必然下降比例。应按 Worker 检查连接分布、回调耗时和 ACK RTT，而不只看 Pod 总 CPU。
 
 ## 已量化的编码与 ACK 放大
 
@@ -74,9 +80,13 @@ ACK 或结束确认超时
 | 编码 100 B 响应分片及外层消息 | 768 B | 10 | 0.551 µs |
 | 编码 16 KiB 响应分片及外层消息 | 73776 B | 9 | 17.230 µs |
 
-128 个 Capture ACK 的实际报文为 7171 B，解码的临时分配约为报文大小的 30.8 倍。编码基准不包含 SDK 读取响应缓冲和 Envoy native 发送复制，不能当作完整分片处理成本。原生 Go 的对象布局、GC、编译器和 Wasm 不同，表中 B/op 及 ns/op 不直接等于 Wasm RSS 或线上耗时。
+128 个 Capture ACK 的实际报文为 7171 B，解码的临时分配约为报文大小的 30.8 倍。编码基准不包含 SDK 读取响应缓冲和 Envoy native 发送复制，不能当作完整分片处理成本。
 
-Observer ACK 构造中，128 个 ACK 的累积 `proto.Size(a)` 计算从重复扫描变成增量计长的原型，约 0.440 ms 降至 0.022 ms，组件级约 19.8 倍。每一步计算长度均验证与 `proto.Size` 一致；原型没有合入生产代码。此收益只针对该构造场景，不是整个 Observer 或网关的加速倍数。
+原生 Go 的对象布局、GC、编译器和 Wasm 不同，表中 B/op 及 ns/op 不直接等于 Wasm RSS 或线上耗时。
+
+Observer ACK 构造中，128 个 ACK 的累积 `proto.Size(a)` 计算从重复扫描变成增量计长的原型，约 0.440 ms 降至 0.022 ms，组件级约 19.8 倍。
+
+每一步计算长度均验证与 `proto.Size` 一致；原型没有合入生产代码。此收益只针对该构造场景，不是整个 Observer 或网关的加速倍数。
 
 本轮 fixture 每响应生成 128 个内容事件。在理想 200 QPS 稳态下约为 25600 个内容事件/秒；实际 Envoy 回调数还受合包、分片影响，不能直接等同事件数。当前逐正文分片产生 Capture ACK，又在 Worker 解码这些确认，会持续制造额外小对象和 hostcall。
 
@@ -90,7 +100,9 @@ Observer ACK 构造中，128 个 ACK 的累积 `proto.Size(a)` 计算从重复�
 
 ### 隔离实验排除了“ACK 解码器本身必然漏到几百 MiB”
 
-使用同一 TinyGo 编译目标和实际 codec，在 wazero 中进行 2048 次、每次 128 个 ACK 的实验，并测试复用缓冲、新建 SDK 缓冲和嵌套 hostcall。嵌套路径确实调用 SDK `GetGrpcReceiveBuffer`，host 再回调 `proxy_on_memory_allocate` 分配缓冲。
+使用同一 TinyGo 编译目标和实际 codec，在 wazero 中进行 2048 次、每次 128 个 ACK 的实验，并测试复用缓冲、新建 SDK 缓冲和嵌套 hostcall。
+
+嵌套路径确实调用 SDK `GetGrpcReceiveBuffer`，host 再回调 `proxy_on_memory_allocate` 分配缓冲。
 
 新建缓冲的累计分配约 393 MiB；普通路径线性内存约 0.5 MiB，嵌套路径约 1 MiB，GC 正常回收。此结果证明高分配与不可回收泄漏不是同一个概念。实验没有复现完整 Envoy、SDK 上下文、观察状态和真实回调序列，不能据此排除完整路径中的引用保留问题。
 
@@ -108,9 +120,11 @@ Observer ACK 构造中，128 个 ACK 的累积 `proto.Size(a)` 计算从重复�
 
 每个 Worker 的 HeapSys 约 252 MiB。GC 回收约 651 MiB 对象占用，堆容量未收缩，RSS 也未下降。RSS 还包含 native 分配器保留、VM 及其他状态；其前后小幅变化包含诊断与 profiler 开销，不单独归因 GC。
 
-GC 后每个 Worker 仍保留约 48–73 MiB 堆。SDK 在各 Worker 只有当前诊断 HTTP 请求、一个 plugin context，业务观察已清空，不能归因于大量业务 HTTP context 仍未删除。但这些对象具体挂在哪个根上、属于必要缓存、仍被引用的临时对象还是 GC 误保留，尚未定位；单轮数据也不足以认定无限增长的泄漏。
+GC 后每个 Worker 仍保留约 48–73 MiB 堆。SDK 在各 Worker 只有当前诊断 HTTP 请求、一个 plugin context，业务观察已清空，不能归因于大量业务 HTTP context 仍未删除。
 
-完整容量对照中另观察到 8 块各 512 MiB 的大匿名映射、native heap 缓存，以及逻辑观察/在途记录归零后 RSS 仍约 3819 MiB。最大时间对齐增量为 2926.918 MiB。两轮负载时长和构建不同，不能把诊断副本的总 RSS 减去原基线当作新的容量结论。
+但这些对象具体挂在哪个根上、属于必要缓存、仍被引用的临时对象还是 GC 误保留，尚未定位；单轮数据也不足以认定无限增长的泄漏。
+
+完整容量对照中另观察到 8 块各 512 MiB 的大匿名映射、native heap 缓存，以及逻辑观察/在途记录归零后 RSS 仍约 3819 MiB。按时间对齐后的最大增量为 2926.918 MiB。两轮负载时长和构建不同，不能把诊断副本的总 RSS 减去原基线当作新的容量结论。
 
 因此，内存问题至少有两层：运行期堆扩容后的高水位保留，以及真实回调路径中 GC 后仍保留的对象。Pod SharedData 的 256 MiB 在途额度没有覆盖这两层，也没有覆盖 native 缓存。这是当前预算模型与实际 RSS 之间的确定缺口。
 
@@ -148,7 +162,9 @@ GC 后每个 Worker 仍保留约 48–73 MiB 堆。SDK 在各 Worker 只有当�
 
 按实际 Worker 数规划每个 VM 的高水位及 native 余量，固定缓冲、临时分配、观察状态和在途 native 状态都应纳入设计。逻辑字节计算仍需 RSS 对照验证；在尚有未归因保留对象时，不能承诺优化后一定 ≤2 GiB。
 
-验收前先获得有效的无插件基线。本地基线不足 200 QPS 时，先诊断负载端、fixture、连接分布和网关资源争用；较低 QPS 的实验仅用于归因，不替代正式 200 QPS 标准。最终仍执行同分布、同协议和 Worker 数的 60 秒预热、300 秒稳态、排空与全量 Doris 核验，分别报告 CPU、实际吞吐、业务错误、采集完整率和 RSS 增量。
+验收前先获得有效的无插件基线。本地基线不足 200 QPS 时，先诊断负载端、fixture、连接分布和网关资源争用；较低 QPS 的实验仅用于归因，不替代正式 200 QPS 标准。
+
+最终仍执行同分布、同协议和 Worker 数的 60 秒预热、300 秒稳态、排空与全量 Doris 核验，分别报告 CPU、实际吞吐、业务错误、采集完整率和 RSS 增量。
 
 ## 证据与范围
 
@@ -158,4 +174,6 @@ GC 后每个 Worker 仍保留约 48–73 MiB 堆。SDK 在各 Worker 只有当�
 - 真实 Envoy 诊断环境（`.tmp/gateway-performance-audit/envoy-heap/5853fd2ad7d4/diagnostic-environment.json`）、负载结果（`.tmp/gateway-performance-audit/envoy-heap/5853fd2ad7d4/result.json`）。
 - GC 前后与微基准汇总（`.tmp/gateway-performance-audit/diagnostic-summary.json`）、Worker 堆日志（`.tmp/gateway-performance-audit/envoy-heap/5853fd2ad7d4/llm-token-stats-capacity-heap-probe-5853fd2ad7d4.log`）。
 
-诊断代码、临时 SDK 副本和 Wasm 均保存在忽略的 `.tmp/gateway-performance-audit/`，未替换发布构建。没有修改生产网关或生产采集源码，未提交或推送代码。GC 控制请求在负载结束后执行，不能把它们用于压低容量验收的 RSS。仅清理了诊断自建容器，保留既有 kind 与 buildkit。
+诊断代码、临时 SDK 副本和 Wasm 均保存在忽略的 `.tmp/gateway-performance-audit/`，未替换发布构建。没有修改生产网关或生产采集源码，未提交或推送代码。
+
+GC 控制请求在负载结束后执行，不能把它们用于压低容量验收的 RSS。仅清理了诊断自建容器，保留既有 kind 与 buildkit。

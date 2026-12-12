@@ -1,8 +1,8 @@
 # 采集组件本地验证记录
 
-日期：2026-10-13。实现见[计划](../archive/implementation/gateway-collection-implementation.md)，使用方法与未验收门槛见[运行说明](../collection-components.md)。本记录是公开固定 Envoy 的本地合成验证，不代表私有集群或生产容量验收。
+从 2026-10-13 起，本报告按日期记录各轮本地验证。首轮使用指定版本的公开 Envoy 镜像和合成请求，未验证私有集群或生产容量。早期实现见[计划](../archive/implementation/gateway-collection-implementation.md)，运行步骤和待验收项见[运行说明](../collection-components.md)。
 
-本文按日期保留历史证据，各节使用当时的代码、环境和验收口径。当前行为见[网关采集](../spec/gateway-collection.md)和[归属查询](../spec/identity-lookup.md)。
+每节结论只适用于当时的代码、环境和验收标准。当前行为见[网关采集](../spec/gateway-collection.md)和[归属查询](../spec/identity-lookup.md)。
 
 ## 工具与产物
 
@@ -32,9 +32,13 @@
 
 ## 发现与处理
 
-原请求头 Pause 在 ext_authz 恢复路径中延迟正文回调到超时，正常 SSE 返回 422。用户确认请求头 Continue、正文有界 Pause/改写后修复。慢上传异步 Resume 后尾片可能不完整经过 Wasm，保守取消观察并保持 unknown；不推测完整正文。固定 franz-go 的 RecordRetries(0) 阻止首次发送，使用 1 表示仅首次尝试；发送不确定时不补发。
+原请求头 Pause 在 ext_authz 恢复路径中延迟正文回调到超时，正常 SSE 返回 422。用户确认请求头 Continue、正文有界 Pause/改写后修复。
 
-最终测试停止发压后，Wasm 的 active_streams、inflight_bytes、inflight_messages、active_rewrites、rewrite_reserved_bytes 均为 0；Observer active_streams/parser_reserved_bytes、Producer pending_events 均为 0；Consumer 完成初始水位审计后 `/readyz` 返回 200。该证据证明本次合成测试状态释放，不代表长期 GC/RSS 或热更新存活代数已达标。
+慢上传异步 Resume 后尾片可能不完整经过 Wasm，保守取消观察并保持 unknown；不推测完整正文。固定 franz-go 的 RecordRetries(0) 阻止首次发送，使用 1 表示仅首次尝试；发送不确定时不补发。
+
+最终测试停止发压后，Wasm 的 active_streams、inflight_bytes、inflight_messages、active_rewrites、rewrite_reserved_bytes 均为 0；Observer active_streams/parser_reserved_bytes、Producer pending_events 均为 0；Consumer 完成初始水位审计后 `/readyz` 返回 200。
+
+该证据证明本次合成测试状态释放，不代表长期 GC/RSS 或热更新存活代数已达标。
 
 ## 剩余验收
 
@@ -65,7 +69,9 @@ docker build --network=host \
   -f deploy/observer/Dockerfile -t metering-observer:wasm-download-test .
 ```
 
-Wasm SHA-256 为 `a15b181ff3e59385e64aa2ba0e3d3df72be0d84e21a4b12137d37dcc24f7316b`；工具版本与构建文件摘要由本次 `make manifest` 更新至 `dist/collection-manifest.json`。单版本服务不承诺旧网关重启仍取得旧文件，也不承诺下载失败后自动恢复采集。本节是当时公开 Envoy 的静态配置验证；本地真实 Istio 控制面与网格 mTLS 的后续结果见下一节，私有镜像、热更新、生产容量及完整 G0–G5 仍未完成。
+Wasm SHA-256 为 `a15b181ff3e59385e64aa2ba0e3d3df72be0d84e21a4b12137d37dcc24f7316b`；工具版本与构建文件摘要由本次 `make manifest` 更新至 `dist/collection-manifest.json`。
+
+单版本服务不承诺旧网关重启仍取得旧文件，也不承诺下载失败后自动恢复采集。本节是当时公开 Envoy 的静态配置验证；本地真实 Istio 控制面与网格 mTLS 的后续结果见下一节，私有镜像、热更新、生产容量及完整 G0–G5 仍未完成。
 
 
 ## 2026-10-15 本地 Kubernetes / Istio 首次手工验证（历史记录）
@@ -100,15 +106,27 @@ Wasm SHA-256 为 `a15b181ff3e59385e64aa2ba0e3d3df72be0d84e21a4b12137d37dcc24f731
 | sse | `3f4f9bae-f63b-44c0-9873-9785cd304851` | known |
 | unknown | `3d51d592-d5f8-42b5-a097-e8ce2931b42d` | unknown |
 
-本次 Wasm SHA-256 为 `c67679d6d16ca029a70fd42d6565b67530295131a2ea9925e4e7dd9fe46e34e2`。Observer 本地验证镜像为 `metering-observer:wasm-k8s-verify`，镜像 ID 为 `sha256:503fa9db35238385240266fb4581e37c1c38136b78a45b6279c008d80a43fbea`（本地镜像 ID，不是已推送的仓库 digest）。服务镜像通过 `kind load docker-image` 导入节点，没有推送到外部仓库。
+本次 Wasm SHA-256 为 `c67679d6d16ca029a70fd42d6565b67530295131a2ea9925e4e7dd9fe46e34e2`。
 
-首次手工验证的清单、config_dump、匹配检查和请求结果保存在已忽略的 `.tmp/k8s-wasm-verify/`。该批临时资源由后续自动用例替换，新的执行及清理方式见[测试用例](../collection-testing.md#kubernetes-端到端测试)。`istioctl analyze` 没有 Warning/Error，仅健康端口命名的 IST0118 Info；这些探针与服务访问均正常。合成鉴权和模型不能代替真实 Auth/模型验证，生产网络与安全策略、性能/容量、崩溃恢复、热更新和完整 G0–G5 仍需另验。
+Observer 本地验证镜像为 `metering-observer:wasm-k8s-verify`，镜像 ID 为 `sha256:503fa9db35238385240266fb4581e37c1c38136b78a45b6279c008d80a43fbea`（本地镜像 ID，不是已推送的仓库 digest）。
+
+服务镜像通过 `kind load docker-image` 导入节点，没有推送到外部仓库。
+
+首次手工验证的清单、config_dump、匹配检查和请求结果保存在已忽略的 `.tmp/k8s-wasm-verify/`。该批临时资源由后续自动用例替换，新的执行及清理方式见[测试用例](../collection-testing.md#kubernetes-端到端测试)。
+
+`istioctl analyze` 没有 Warning/Error，仅健康端口命名的 IST0118 Info；这些探针与服务访问均正常。合成鉴权和模型不能代替真实 Auth/模型验证，生产网络与安全策略、性能/容量、崩溃恢复、热更新和完整 G0–G5 仍需另验。
 
 ## 2026-10-15 自动用例 K8S-WASM-001：独立 Kubernetes Consumer
 
-将上述实际部署整理为[可重复测试用例](../collection-testing.md#kubernetes-端到端测试)，提供 `make k8s-test`、`make k8s-clean` 和独立清理脚本。Kubernetes 运行 Observer 两副本、Consumer、fixture 和原始 Istio 测试网关；只有 Kafka、Doris 复用本地 Compose。每次创建独立的 `llm-metering-k8s-<run-id>` topic / 消费组，3 分区、24 小时保留期，Compose Consumer 不参与消费。
+将上述实际部署整理为[可重复测试用例](../collection-testing.md#kubernetes-端到端测试)，提供 `make k8s-test`、`make k8s-clean` 和独立清理脚本。
 
-服务入口原先拒绝所有非默认 topic，现改为校验合法 Kafka 名称；生产样例仍使用 `llm-metering-events`，Observer / Consumer 配置必须一致。没有事件协议或数据库迁移变更。kind 出口经过 SNAT，不能用 broker 所见 HOST 识别 Pod；通过实际停止 / 恢复 Kubernetes Consumer 核验消费组归属。空分区允许没有 committed offset，不将其误判为消费失败。
+Kubernetes 运行 Observer 两副本、Consumer、fixture 和原始 Istio 测试网关；只有 Kafka、Doris 复用本地 Compose。
+
+每次创建独立的 `llm-metering-k8s-<run-id>` topic / 消费组，3 分区、24 小时保留期，Compose Consumer 不参与消费。
+
+服务入口原先拒绝所有非默认 topic，现改为校验合法 Kafka 名称；生产样例仍使用 `llm-metering-events`，Observer / Consumer 配置必须一致。没有事件协议或数据库迁移变更。
+
+kind 出口经过 SNAT，不能用 broker 所见 HOST 识别 Pod；通过实际停止 / 恢复 Kubernetes Consumer 核验消费组归属。空分区允许没有 committed offset，不将其误判为消费失败。
 
 | 检查 | 实际结果 |
 | --- | --- |
@@ -123,9 +141,13 @@ Wasm SHA-256 为 `a15b181ff3e59385e64aa2ba0e3d3df72be0d84e21a4b12137d37dcc24f731
 | `make build wasm` | Observer / Consumer / fixture、TinyGo Wasm 及 ABI 检查通过 |
 | `GOFLAGS='-count=1' make local-test` | 全部通过，279.547 秒，包含四类原生 Wasm 下载故障与恢复 |
 
-首次完整自动运行 ID 为 `4ba5854f8b82`；结果在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/4ba5854f8b82/result.json`。清理前后核对保存在 `.tmp/k8s-cleanup-check.json`，本次清理没有删除共享数据库内的测试历史。
+首次完整自动运行 ID 为 `4ba5854f8b82`；结果在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/4ba5854f8b82/result.json`。
 
-清理后 `make k8s-test` 再次完整通过，运行 ID 为 `5e2726078a5b`，结果保存在对应目录。该次资源保留在 `metering-wasm-verify`；当前 Consumer Pod 为 `metering-consumer-f5c49bc7d-zc44s`，UID 为 `f6f69c36-143d-441f-b5b6-4be478fe35d0`。5 个 Pod 均 Ready、重启为 0；原网关 UID / 重启次数保持不变。
+清理前后核对保存在 `.tmp/k8s-cleanup-check.json`，本次清理没有删除共享数据库内的测试历史。
+
+清理后 `make k8s-test` 再次完整通过，运行 ID 为 `5e2726078a5b`，结果保存在对应目录。该次资源保留在 `metering-wasm-verify`；当前 Consumer Pod 为 `metering-consumer-f5c49bc7d-zc44s`，UID 为 `f6f69c36-143d-441f-b5b6-4be478fe35d0`。
+
+5 个 Pod 均 Ready、重启为 0；原网关 UID / 重启次数保持不变。
 
 | 场景 | logical_request_id | 用量 |
 | --- | --- | --- |
@@ -137,7 +159,9 @@ Wasm 摘要仍为 `c67679d6d16ca029a70fd42d6565b67530295131a2ea9925e4e7dd9fe46e3
 
 ## 2026-10-15 入口仅按 POST 与精确路径过滤
 
-新增 `route_name: "*"`：全局及规则启用时，任意路由名或路由属性缺失的 `POST /v1/chat/completions` 均进入有界采集流程，其它方法与路径忽略。路径去掉查询串后精确比较，尾斜杠、子路径和不同路径不命中。事件沿用配置规则名 `*`；service_id / adapter_id 仍取自配置。Observer / Consumer 精确接纳 `*` 与服务组合，同时保留旧 `llm-chat` 登记，事件结构及数据库迁移不变。
+新增 `route_name: "*"`：全局及规则启用时，任意路由名或路由属性缺失的 `POST /v1/chat/completions` 均进入有界采集流程，其它方法与路径忽略。路径去掉查询串后精确比较，尾斜杠、子路径和不同路径不命中。
+
+事件沿用配置规则名 `*`；service_id / adapter_id 仍取自配置。Observer / Consumer 精确接纳 `*` 与服务组合，同时保留旧 `llm-chat` 登记，事件结构及数据库迁移不变。
 
 | 检查 | 实际结果 |
 | --- | --- |
@@ -150,7 +174,9 @@ Wasm 摘要仍为 `c67679d6d16ca029a70fd42d6565b67530295131a2ea9925e4e7dd9fe46e3
 | 独立 Consumer | Kubernetes Consumer 消费组提交 6 条事件；缩容至 0 时 Empty / 0 成员，恢复至 1 时 Stable / 1 成员且位点保持，未复用 Compose Consumer |
 | 原网关 | `istio-system` 原网关 Pod 名称、UID 和重启次数保持不变 |
 
-Kubernetes 运行 ID 为 `b67af2b4169c`；正例、反例、已激活配置、消费位点与镜像版本保存在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/b67af2b4169c/`。镜像版本按当前 Git commit 解析为 `84028685dbf8`；Wasm SHA-256 为 `e82dba1f86e859e6af8a68430d738be5468ec8e6cbde088ec51c5a63ad86404e`，`make manifest` 已更新本地产物清单。
+Kubernetes 运行 ID 为 `b67af2b4169c`；正例、反例、已激活配置、消费位点与镜像版本保存在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/b67af2b4169c/`。
+
+镜像版本按当前 Git commit 解析为 `84028685dbf8`；Wasm SHA-256 为 `e82dba1f86e859e6af8a68430d738be5468ec8e6cbde088ec51c5a63ad86404e`，`make manifest` 已更新本地产物清单。
 
 | 场景 | logical_request_id | 用量 |
 | --- | --- | --- |
@@ -162,9 +188,15 @@ Kubernetes 运行 ID 为 `b67af2b4169c`；正例、反例、已激活配置、�
 
 ## 2026-10-15 route_name 作为辅助诊断字段
 
-本节为当时的实现与验收结果；上一节记录通配入口的最初版本。入口继续仅按 `POST` 与去掉查询串后的精确路径 `/v1/chat/completions` 筛选，配置 `route_name: "*"` 仅控制选择。事件记录请求头阶段实际可读的 Envoy 路由名，缺失、无效或超长时用 `unknown`；计量 metadata 不冒充实际路由。路由快照在请求内不变，不参与客户归属、服务接纳、稳定身份比较或价格选择。
+本节为当时的实现与验收结果；上一节记录通配入口的最初版本。入口继续仅按 `POST` 与去掉查询串后的精确路径 `/v1/chat/completions` 筛选，配置 `route_name: "*"` 仅控制选择。
 
-Observer / Consumer 改用 `accepted_service_ids`，兼容旧 `accepted_routes` 中的 service_id，新旧清单不能同时配置。新身份摘要排除 route_name；006 migration、Consumer 跨日期冲突查询和启动 / 周期审计统一从九个类型化身份字段比较新旧记录，不直接比较不同版本的旧摘要，不回填原始事件或自动清除持久冲突标记。同一 event_id 的不同内容仍保留冲突。已有部署先暂停旧 Consumer、执行 006，再升级 Consumer / Observer 和 Wasm；本地共享 Doris 已应用 006。
+事件记录请求头阶段实际可读的 Envoy 路由名，缺失、无效或超长时用 `unknown`；计量 metadata 不冒充实际路由。路由快照在请求内不变，不参与客户归属、服务接纳、稳定身份比较或价格选择。
+
+Observer / Consumer 改用 `accepted_service_ids`，兼容旧 `accepted_routes` 中的 service_id，新旧清单不能同时配置。
+
+新身份摘要排除 route_name；006 migration、Consumer 跨日期冲突查询和启动 / 周期审计统一从九个类型化身份字段比较新旧记录，不直接比较不同版本的旧摘要，不回填原始事件或自动清除持久冲突标记。同一 event_id 的不同内容仍保留冲突。
+
+已有部署先暂停旧 Consumer、执行 006，再升级 Consumer / Observer 和 Wasm；本地共享 Doris 已应用 006。
 
 | 检查 | 实际结果 |
 | --- | --- |
@@ -176,11 +208,17 @@ Observer / Consumer 改用 `accepted_service_ids`，兼容旧 `accepted_routes` 
 | Kubernetes 数据 | JSON / SSE 均 known，输入 10、输出 4；缺 usage 保持 unknown、NULL / NULL。三个请求各两条事件；当前请求头阶段路由属性未读到，均记录 unknown。八个忽略请求 selected 计数不变、Doris 事件为 0 |
 | Kubernetes Consumer 归属 | 独立 topic/group `llm-metering-k8s-03888bc89ca7`，提交事件合计 6；缩容后 Empty / 0 成员，恢复后 Stable / 1 成员。最终 5 个 Pod 全就绪、0 次重启；原 istio-system 网关未改变 |
 
-本次测试镜像版本为 `84028685dbf8`；Wasm SHA-256 为 `c63cf60efb6bd07c29a4e45676acac1f913179fb872a9d49fa19a75e75434636`。Kubernetes 证据保存在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/03888bc89ca7/result.json`，资源保留供检查，清理使用 `make k8s-clean`。本节证明本地合成链路，生产 G0–G5 仍须独立验收。
+本次测试镜像版本为 `84028685dbf8`；Wasm SHA-256 为 `c63cf60efb6bd07c29a4e45676acac1f913179fb872a9d49fa19a75e75434636`。
+
+Kubernetes 证据保存在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/03888bc89ca7/result.json`，资源保留供检查，清理使用 `make k8s-clean`。本节证明本地合成链路，生产 G0–G5 仍须独立验收。
 
 ## 2026-10-16 Host / Bearer 归属接口与唯一事件模型
 
-本节为当前契约的实现及本地验收结果，对应[实现计划](../archive/implementation/host-service-provider-implementation.md)的 P0–P7。删除应用字段、静态服务上报和身份元数据读取，不保留旧消息/配置兼容分支。Wasm 只临时发送入口 authority 和指定 Authorization: Bearer token；Observer 固定集群/环境，调用两个类型明确的 resolver。当前合法输入均立即返回 lookup_not_implemented，不连接 PG、不构造第三方 HTTP 客户端，不做缓存、重试或假成功归属；URI 空/非空均不启用网络调用。
+本节为当前契约的实现及本地验收结果，对应[实现计划](../archive/implementation/host-service-provider-implementation.md)的 P0–P7。
+
+删除应用字段、静态服务上报和身份元数据读取，不保留旧消息/配置兼容分支。Wasm 只临时发送入口 authority 和指定 Authorization: Bearer token；Observer 固定集群/环境，调用两个类型明确的 resolver。
+
+当前合法输入均立即返回 lookup_not_implemented，不连接 PG、不构造第三方 HTTP 客户端，不做缓存、重试或假成功归属；URI 空/非空均不启用网络调用。
 
 | 验证 | 实际结果 |
 | --- | --- |
@@ -210,13 +248,17 @@ Kubernetes 运行 ID：`cb5990b85930`。镜像由当前工作区构建，tag 按
 | sse | `936912c8-0b44-431a-8123-8102c2a96cc1` | known，10 / 4 |
 | unknown | `676405bb-7bc0-45ea-826e-39629cfe66db` | unknown，None / None |
 
-本地诊断在 `.tmp/identity-final-make-test.log`、`.tmp/identity-final-local-test.log`、`.tmp/identity-k8s-final-test.log`；Kubernetes 结构化证据在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/cb5990b85930/`，清理核对在 `.tmp/identity-k8s-cleanup-check.json`。这些目录不提交，不含原始密钥；本文保留必要摘要及请求 ID。
+本地诊断在 `.tmp/identity-final-make-test.log`、`.tmp/identity-final-local-test.log`、`.tmp/identity-k8s-final-test.log`；Kubernetes 结构化证据在 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/cb5990b85930/`，清理核对在 `.tmp/identity-k8s-cleanup-check.json`。
 
-本节只验收当前接口占位、采集模型和本地合成链路。真实第三方请求/响应、鉴权、异步执行/缓存及外部联调尚未实现；真实 Auth、汇总 Worker、查询 API、生产容量与完整 G0–G5 仍须各自实施及验收。
+这些目录不提交，不含原始密钥；本文保留必要摘要及请求 ID。
+
+该轮只验证了接口的占位实现、采集模型和本地合成请求链路。真实第三方请求/响应、鉴权、异步执行/缓存及外部联调尚未实现；真实 Auth、汇总 Worker、查询 API、生产容量与完整 G0–G5 仍须各自实施及验收。
 
 ## 2026-10-16 Doris 字段注释与表职责文档
 
-当前模型补齐 12 张实体表的表用途注释和 211 个字段注释，以及 7 个逻辑视图的 299 个字段注释。[数据库表与字段文档](../doris-database-schema.md)为每个对象单列作用、写入者、读取者、粒度、键、关系、保留及实现状态；未来 Worker 与查询能力明确标记未实现。001/002/004/005/006 包含新注释，007 仅同步已有当前模型的元数据；本地和 Kubernetes 初始化链纳入 007，使用 utf8mb4 保留中文注释。
+当前模型补齐 12 张实体表的表用途注释和 211 个字段注释，以及 7 个逻辑视图的 299 个字段注释。[数据库表与字段文档](../doris-database-schema.md)为每个对象单列作用、写入者、读取者、粒度、键、关系、保留及实现状态；未来 Worker 与查询能力明确标记未实现。
+
+001/002/004/005/006 包含新注释，007 仅同步已有当前模型的元数据；本地和 Kubernetes 初始化链纳入 007，使用 utf8mb4 保留中文注释。
 
 | 检查 | 实际结果 |
 | --- | --- |
@@ -234,7 +276,11 @@ Kubernetes 运行 ID：`cb5990b85930`。镜像由当前工作区构建，tag 按
 
 ## 2026-10-19：HTTPS 归属查询、环境枚举与名称快照
 
-本次实现 [归属接口计划](../archive/implementation/host-service-provider-implementation.md) 的 HTTP 与名称增量。配置非空 HTTPS URI 后，以 `x-remote-data` 独立凭据调用两个 POST JSON 接口；空 URI 保持 `lookup_not_implemented`。环境统一为 `prd/stg/dev`，不增加旧枚举别名。三个名称为 UTF-8、最多 512 字节，与 ID 一同冻结为请求快照；失败侧显式为 null。
+本次实现 [归属接口计划](../archive/implementation/host-service-provider-implementation.md) 的 HTTP 与名称增量。
+
+配置非空 HTTPS URI 后，以 `x-remote-data` 独立凭据调用两个 POST JSON 接口；空 URI 保持 `lookup_not_implemented`。环境统一为 `prd/stg/dev`，不增加旧枚举别名。
+
+三个名称为 UTF-8、最多 512 字节，与 ID 一同冻结为请求快照；失败侧显式为 null。
 
 ### 实现与故障边界
 
@@ -259,15 +305,23 @@ Kubernetes 运行 ID：`cb5990b85930`。镜像由当前工作区构建，tag 按
 | `make k8s-clean` | 删除本次 metering-wasm-verify 命名空间及专属 topic/group `llm-metering-k8s-f2bafd6156ee`，保留共享 Compose、数据卷和 Doris 验证记录 |
 | 文档与迁移 | 007/008 可由生成器重现，实际开发库元数据与数据库字典一致，`git diff --check` 通过 |
 
-Kubernetes 诊断保存在本地忽略目录 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/f2bafd6156ee/`；结果为 passed。镜像 tag 为 `57094905bbc8`，Observer 镜像 ID 为 `sha256:bb1ded7da02b5d2af1710d69719cdef659f20cf0b15f8aa81326a95343715f38`，Consumer 为 `sha256:314ee7aea818588849500d22693aa4238d51cbeafb52ffe8f1c4d9c0ccc96d43`。
+Kubernetes 诊断保存在本地忽略目录 `.tmp/k8s-collection/kind-kind/metering-wasm-verify/f2bafd6156ee/`；结果为 passed。
 
-本地正常配置的两个 URI 仍为空，保持未知归属；已知名称链路通过合成 HTTPS 目录验证。尚未提供真实第三方地址、凭据和生产配额；上述结果不代表真实目录数据、生产 TLS/权限/容量或完整 G0–G5 已验收。真实 Auth、usage-worker 和统计 HTTP API 仍不在本次交付范围。名称历史与 365 个 UTC 请求日期的明细共用保留期，日/月汇总不额外保存名称历史。
+镜像 tag 为 `57094905bbc8`，Observer 镜像 ID 为 `sha256:bb1ded7da02b5d2af1710d69719cdef659f20cf0b15f8aa81326a95343715f38`，Consumer 为 `sha256:314ee7aea818588849500d22693aa4238d51cbeafb52ffe8f1c4d9c0ccc96d43`。
+
+本地正常配置的两个 URI 仍为空，保持未知归属；已知名称链路通过合成 HTTPS 目录验证。尚未提供真实第三方地址、凭据和生产配额；上述结果不代表真实目录数据、生产 TLS/权限/容量或完整 G0–G5 已验收。
+
+真实 Auth、usage-worker 和统计 HTTP API 仍不在本次交付范围。名称历史与 365 个 UTC 请求日期的明细共用保留期，日/月汇总不额外保存名称历史。
 
 ## 2026-10-19：HTTP 兼容、运行镜像 CA 与取消收尾修复
 
-本次在既有实现上同时支持 HTTP 和 HTTPS。HTTP 不读取 ca_file；HTTPS 继续校验证书和主机名，并使用 Observer 运行镜像内的系统 CA bundle 及可选附加 CA。两种协议均保留 x-remote-data 认证、大小限制和独立限速，不使用环境代理、不跟随重定向、不自动重试或降级。
+本次在既有实现上同时支持 HTTP 和 HTTPS。HTTP 不读取 ca_file；HTTPS 继续校验证书和主机名，并使用 Observer 运行镜像内的系统 CA bundle 及可选附加 CA。
 
-已接纳查询从取得并发额度时开始使用独立共享截止时间，观察流取消或超时不重置该时间。协调器收集两侧独立结果，截止时保留已提交的成功侧，仅未返回侧为 lookup_timeout；迟到结果不改写冻结快照。底层任务退出后才释放并发额度，客户任务返回后清理其 token。退出路径只定稿一次；End ACK 失败或超时仍保留已校验的 End 和请求结束时间。
+两种协议均保留 x-remote-data 认证、大小限制和独立限速，不使用环境代理、不跟随重定向、不自动重试或降级。
+
+已接纳查询从取得并发额度时开始使用独立共享截止时间，观察流取消或超时不重置该时间。协调器收集两侧独立结果，截止时保留已提交的成功侧，仅尚未返回结果的接口为 lookup_timeout；迟到结果不改写冻结快照。
+
+底层任务退出后才释放并发额度，客户任务返回后清理其 token。退出路径只定稿一次；End ACK 失败或超时仍保留已校验的 End 和请求结束时间。
 
 | 验证 | 本次结果与边界 |
 | --- | --- |
@@ -285,9 +339,13 @@ Kubernetes 诊断保存在本地忽略目录 `.tmp/k8s-collection/kind-kind/mete
 
 ## 2026-10-20：Wasm Host 白名单与下游准入简化
 
-采集范围统一由 Wasm 顶层 accepted_request_hosts 决定，支持精确 DNS 域名、*.example.com 与 *。后缀通配包含任意层级子域名，不含根域名；* 仅接纳合法 DNS Host。请求只读取 :authority，转小写并去端口与末尾点，不使用转发头。名单缺省或为空时不采集；最多 1024 项，且整体配置受 64 KiB 上限约束，Go 运行时和 Python 发布校验均验证边界、非法规则及规范化后的重复项。
+采集范围统一由 Wasm 顶层 accepted_request_hosts 决定，支持精确 DNS 域名、*.example.com 与 *。后缀通配包含任意层级子域名，不含根域名；* 仅接纳合法 DNS Host。
 
-Host 无效或未匹配时，在提取凭据、分配正文改写资源及建立观察流之前直接透传。指标仅使用 requests_ignored_invalid_host 与 requests_ignored_host 固定原因，不增加域名标签。Observer / Consumer 已移除服务 ID 和 Host 白名单，保留配置版本、协议与字段状态一致性校验；历史空 Host/invalid_host 诊断契约继续有效。
+请求只读取 :authority，转小写并去端口与末尾点，不使用转发头。名单缺省或为空时不采集；最多 1024 项，且整体配置受 64 KiB 上限约束，Go 运行时和 Python 发布校验均验证边界、非法规则及规范化后的重复项。
+
+Host 无效或未匹配时，在提取凭据、分配正文改写资源及建立观察流之前直接透传。指标仅使用 requests_ignored_invalid_host 与 requests_ignored_host 固定原因，不增加域名标签。
+
+Observer / Consumer 已移除服务 ID 和 Host 白名单，保留配置版本、协议与字段状态一致性校验；历史空 Host/invalid_host 诊断契约继续有效。
 
 | 验证 | 本次结果与边界 |
 | --- | --- |
@@ -299,13 +357,19 @@ Host 无效或未匹配时，在提取凭据、分配正文改写资源及建立
 | Host 用例复测 | 修正测试预期后，go test -count=1 -tags=integration -v ./tests/integration -run '^TestWasmHostAllowlist$' 通过，48.554 秒；生产实现未因该测试失败而修改。未匹配的流式请求保留 fixture 原有 422 响应，普通 JSON 请求保留 200，二者正文摘要均不变；精确域名和多级子域名产生两类事件，未匹配及非法 Host 无采集事件 |
 | 渲染与分发 | 本地渲染配置已加载 Host 名单，Observer / Consumer 运行配置无名单字段；分发包和 Kubernetes 配置生成测试通过；Kubernetes 联调渲染登记 wasm-verify.local。本次未重新生成完整离线镜像包或部署生产 |
 
-本地 Wasm SHA-256：68348666ff79b37dbefc1e924eb86ee9041faf55a5543f66cceace74b4fa3ed2。联调保留原 Kafka/Doris 数据卷，使用 metering_development，不改 Kafka 事件或 Doris 表结构。历史验证段落中的服务白名单描述仅表示当时行为，当前以本节及组件运行说明为准；生产 G0–G5、容量和真实第三方仍未验收。
+本地 Wasm SHA-256：68348666ff79b37dbefc1e924eb86ee9041faf55a5543f66cceace74b4fa3ed2。联调保留原 Kafka/Doris 数据卷，使用 metering_development，不改 Kafka 事件或 Doris 表结构。
+
+历史验证段落中的服务白名单描述仅表示当时行为，当前以本节及组件运行说明为准；生产 G0–G5、容量和真实第三方仍未验收。
 
 ## 2026-10-20：离线目标 Host 参数与非 ASCII 准入修复
 
-离线打包新增必填、可重复的 --accepted-request-host。参数完整替换示例 Host 名单，校验并规范化后写入每个目标 Pod 的关闭态与启用态 EnvoyFilter，同时保存到 manifest.json 和包内 README。省略、空值、非法/重复模式或超限均拒绝打包；校验在集群发现、镜像构建及导出之前执行。显式 * 仍受合法 DNS Host 限制。README 与组件说明已同步必填参数和 Shell 通配符引号示例。
+离线打包新增必填、可重复的 --accepted-request-host。参数完整替换示例 Host 名单，校验并规范化后写入每个目标 Pod 的关闭态与启用态 EnvoyFilter，同时保存到 manifest.json 和包内 README。
 
-请求 authority 在共享 Normalize 中先验证 ASCII，再执行端口处理和小写转换，避免 Kelvin 符号 K 被折叠成 k 后通过准入。Python 模式规范化同样在小写转换前验证原始输入为 ASCII，避免打包 CLI 直接调用规范化函数时绕过校验。ASCII 大小写、合法端口、末尾根点及已编码 Punycode 的既有行为保留。
+省略、空值、非法/重复模式或超限均拒绝打包；校验在集群发现、镜像构建及导出之前执行。显式 * 仍受合法 DNS Host 限制。README 与组件说明已同步必填参数和 Shell 通配符引号示例。
+
+请求 authority 在共享 Normalize 中先验证 ASCII，再执行端口处理和小写转换，避免 Kelvin 符号 K 被折叠成 k 后通过准入。Python 模式规范化同样在小写转换前验证原始输入为 ASCII，避免打包 CLI 直接调用规范化函数时绕过校验。
+
+ASCII 大小写、合法端口、末尾根点及已编码 Punycode 的既有行为保留。
 
 | 验证 | 本次结果与边界 |
 | --- | --- |
@@ -315,13 +379,19 @@ Host 无效或未匹配时，在提取凭据、分配正文改写资源及建立
 | 构建与 ABI | make build wasm 通过；Observer、Consumer、fixture 与 TinyGo Wasm 构建成功，ABI/gRPC hostcall 校验通过，无 socket imports |
 | 完整本地集成 | GOFLAGS=-count=1 make local-test 全部通过，437.568 秒；包含 JSON/SSE、未知用量、确认丢失、Kafka 黑洞、正文边界/超时、重平衡/重放、凭据保护、Host 筛选与透传、HTTP/HTTPS 名称快照、冲突隔离及 Wasm 下载故障恢复 |
 
-本次 Wasm SHA-256：033c8e48f5b13893124d02854b6f5d81262fb1fc3816c4c51ad218e2f9a8eec9。本地栈已加载该产物，保留已有 Kafka/Doris 数据卷。打包回归验证了清单实际渲染和包元数据逻辑，镜像导出阶段使用合成测试 archive；本次未重新导出完整离线镜像包，也未部署生产。需要按目标环境显式传入 Host 名单重新生成包；原有 G0–G5 生产验收边界不变。
+本次 Wasm SHA-256：033c8e48f5b13893124d02854b6f5d81262fb1fc3816c4c51ad218e2f9a8eec9。本地栈已加载该产物，保留已有 Kafka/Doris 数据卷。
+
+打包回归验证了清单实际渲染和包元数据逻辑，镜像导出阶段使用合成测试 archive；本次未重新导出完整离线镜像包，也未部署生产。需要按目标环境显式传入 Host 名单重新生成包；原有 G0–G5 生产验收边界不变。
 
 ## 2026-10-21：归属 API 响应包装、业务错误码与消息日志
 
-两个归属接口的 HTTP 200 响应统一使用 responseCode、responseMsg、success、data。成功为字符串 "000000" 与 success=true，data 内沿用既有 ID/名称；unauthenticated、forbidden、not_found、ambiguous_mapping 使用 HTTP 200、success=false，data 可以为 null 或缺省。HTTP 400、429、5xx 保留原处理，不兼容旧扁平成功响应。Kafka 事件、名称快照和 Doris 结构未变。
+两个归属接口的 HTTP 200 响应统一使用 responseCode、responseMsg、success、data。成功为字符串 "000000" 与 success=true，data 内沿用既有 ID/名称；unauthenticated、forbidden、not_found、ambiguous_mapping 使用 HTTP 200、success=false，data 可以为 null 或缺省。
 
-每次 HTTP 适配器查询在完成归属字段校验后输出一条 identity_lookup_response 日志；成功 INFO、失败 WARN，记录查询类型、HTTP 状态、业务码、远端成功标志、responseMsg 和最终分类。消息不参与归属判断；当前凭据与客户 token 先脱敏，再按 UTF-8 边界限制为 1024 字节并转义控制字符。无有效包装时仅记录固定诊断，不打印原始异常、URL、请求体、data 或完整响应。
+HTTP 400、429、5xx 保留原处理，不兼容旧扁平成功响应。Kafka 事件、名称快照和 Doris 结构未变。
+
+每次 HTTP 适配器查询在完成归属字段校验后输出一条 identity_lookup_response 日志；成功 INFO、失败 WARN，记录查询类型、HTTP 状态、业务码、远端成功标志、responseMsg 和最终分类。
+
+消息不参与归属判断；当前凭据与客户 token 先脱敏，再按 UTF-8 边界限制为 1024 字节并转义控制字符。无有效包装时仅记录固定诊断，不打印原始异常、URL、请求体、data 或完整响应。
 
 | 验证 | 本次结果与边界 |
 | --- | --- |
@@ -334,11 +404,15 @@ Host 无效或未匹配时，在提取凭据、分配正文改写资源及建立
 | 新包装名称入库 | TestHTTPNamesThroughKafkaToDoris/http 与 /https 均通过，共 64.21 秒；三个名称在 Kafka、Doris 独立列、event_json 及查询视图一致，旧请求保留旧名称，responseCode/responseMsg 包装及合成凭据未进入事件；实际日志包含两类查询的成功 responseMsg |
 | 验证收尾 | 监督脚本已停止临时 Consumer；只读核对临时组产生 24 个起点，原组仍无起点记录，未重置原组位点。原组恢复问题仍未解决，默认配置的完整联调不能据此宣称恢复 |
 
-本次成功验证使用临时独立消费组 identity-envelope-validation-20261021，从 Kafka 当前保留起点消费到同一当前开发库；配置、日志与监督脚本仅写入 /tmp，未修改仓库内运行配置，原消费组位点保持不变。原组的恢复元数据问题独立于本次 API 契约，未在本次工作中修复；既有 Kafka/Doris 数据卷保留。真实第三方目录及生产 G0–G5 未验收。
+本次成功验证使用临时独立消费组 identity-envelope-validation-20261021，从 Kafka 当前保留起点消费到同一当前开发库；配置、日志与监督脚本仅写入 /tmp，未修改仓库内运行配置，原消费组位点保持不变。
+
+原组的恢复元数据问题独立于本次 API 契约，未在本次工作中修复；既有 Kafka/Doris 数据卷保留。真实第三方目录及生产 G0–G5 未验收。
 
 ## 2026-10-21：日志背压与归属查询解耦
 
-归属日志改为进程级有界队列：两个接口共享 256 条待写容量和单个后台写入协程。resolver 仅完成脱敏、截断、序列化及非阻塞入队，不等待 stderr；队列满时丢弃新日志，Observer /metrics 的 metering_lookup_logs_dropped_total 累计队列满丢失数。后台只持有已处理日志文本和输出目标，不持有原始响应、token 或查询对象。进程退出不等待日志排空；正常成功和失败日志格式保持不变。
+归属日志改为进程级有界队列：两个接口共享 256 条待写容量和单个后台写入协程。resolver 仅完成脱敏、截断、序列化及非阻塞入队，不等待 stderr；队列满时丢弃新日志，Observer /metrics 的 metering_lookup_logs_dropped_total 累计队列满丢失数。
+
+后台只持有已处理日志文本和输出目标，不持有原始响应、token 或查询对象。进程退出不等待日志排空；正常成功和失败日志格式保持不变。
 
 | 验证 | 本次结果与边界 |
 | --- | --- |
@@ -352,9 +426,15 @@ Host 无效或未匹配时，在提取凭据、分配正文改写资源及建立
 
 ## 2026-10-21：归属 API 数值字符串错误码修订
 
-当前契约替代此前英文业务码：成功仍为 HTTP 200 / "000000" / success=true；无结果或多条结果均为 HTTP 200 / "650013" / success=false，统一映射 lookup_invalid_response，不能依据该码或消息推断 unknown_host/unknown_api_key。第三方参数校验失败为 HTTP 200 / "100001" / success=false，映射 lookup_unavailable。认证失败改为 HTTP 401 / "401" / success=false；合法包装中的 Unauthorized 消息也进入既有脱敏、非阻塞日志队列。旧英文码、数字类型业务码和 HTTP 200 / "401" 不作为有效兼容格式。
+当前契约替代此前英文业务码：成功仍为 HTTP 200 / "000000" / success=true；无结果或多条结果均为 HTTP 200 / "650013" / success=false，统一映射 lookup_invalid_response，不能依据该码或消息推断 unknown_host/unknown_api_key。
 
-HTTP 401 始终按访问故障分类；只有满足 JSON 类型、严格字段、控制值及大小约束的认证响应才记录动态字段。错误正文畸形、类型不符、读取失败或超限时仅保留固定诊断，不回显正文。查询预算、256 条日志队列及丢失计数保持原行为。Kafka/Doris 结构和事件枚举不变；失败侧 ID/名称/版本为 null，成功侧快照保留。
+第三方参数校验失败为 HTTP 200 / "100001" / success=false，映射 lookup_unavailable。认证失败改为 HTTP 401 / "401" / success=false；合法包装中的 Unauthorized 消息也进入既有脱敏、非阻塞日志队列。
+
+旧英文码、数字类型业务码和 HTTP 200 / "401" 不作为有效兼容格式。
+
+HTTP 401 始终按访问故障分类；只有满足 JSON 类型、严格字段、控制值及大小约束的认证响应才记录动态字段。错误正文畸形、类型不符、读取失败或超限时仅保留固定诊断，不回显正文。查询预算、256 条日志队列及丢失计数保持原行为。
+
+Kafka/Doris 结构和事件枚举不变；失败侧 ID/名称/版本为 null，成功侧快照保留。
 
 | 验证 | 本次结果与边界 |
 | --- | --- |
@@ -369,9 +449,13 @@ HTTP 401 始终按访问故障分类；只有满足 JSON 类型、严格字段�
 
 ## 2026-10-22：归属查询结果缓存
 
-Observer 的服务与客户查询分别增加实例内 LRU 成功缓存，默认每类 10000 条、TTL 30 分钟；仅瞬时故障时额外沿用旧值最多 15 分钟，同条目失败后 5 秒内不重查。缓存命中和并发查询合并先于远端并发/速率额度检查，部分命中不被另一侧过载清除。服务键包含规范 Host、集群和环境；客户键使用进程随机密钥的 HMAC-SHA256，不保存原始 token 或响应消息。实例重启清空缓存，独立配置可关闭任一接口的缓存和查询合并。
+Observer 的服务与客户查询分别增加实例内 LRU 成功缓存，默认每类 10000 条、TTL 30 分钟。只有出现瞬时故障时，才允许继续使用旧值，最长再用 15 分钟，同条目失败后 5 秒内不重查。
 
-内部错误区分允许回退的网络/超时/5xx/有效 429/本地额度不足，以及必须作废旧值的 401/403、100001/650013、非法响应或其他明确错误。迟到成功不写缓存；迟到明确错误可撤销旧条目，已冻结事件保持不变。HTTP 日志仍仅由实际调用产生，沿用有界非阻塞队列；缓存命中、合并等待、旧值回退、失败、容量淘汰及条目数提供两类固定指标，不引入 Host 或摘要标签。Kafka/Doris 的字段、摘要与事件枚举保持既有契约。
+缓存命中和并发查询合并先于远端并发/速率额度检查，部分命中不被另一侧过载清除。服务键包含规范 Host、集群和环境；客户键使用进程随机密钥的 HMAC-SHA256，不保存原始 token 或响应消息。实例重启清空缓存，独立配置可关闭任一接口的缓存和查询合并。
+
+内部错误区分允许回退的网络/超时/5xx/有效 429/本地额度不足，以及必须作废旧值的 401/403、100001/650013、非法响应或其他明确错误。迟到成功不写缓存；迟到明确错误可撤销旧条目，已冻结事件保持不变。
+
+HTTP 日志仍仅由实际调用产生，沿用有界非阻塞队列；缓存命中、合并等待、旧值回退、失败、容量淘汰及条目数提供两类固定指标，不引入 Host 或摘要标签。Kafka/Doris 的字段、摘要与事件枚举保持既有契约。
 
 | 验证 | 本次结果与边界 |
 | --- | --- |
@@ -383,13 +467,19 @@ Observer 的服务与客户查询分别增加实例内 LRU 成功缓存，默认
 | HTTP/HTTPS 缓存入库 | TestCachedHTTPNamesThroughKafkaToDoris 的 HTTP、HTTPS 均通过；每种协议 5 次观察请求各调用服务/客户接口 3 次（首次、成功刷新、失败刷新），验证新鲜命中、刷新与旧值回退。三个名称在两类事件、Kafka 原消息、Doris 独立列/event_json 及视图中一致，历史旧名称保留；关闭缓存的原名称用例也通过 |
 | 配置与文档 | 本地/生产示例、Compose、Kubernetes 与离线打包配置测试通过；归属实现说明、组件说明、Kafka 指南及 Doris 字典/生成器同步缓存语义。9 份 JSON 文档示例均可解析，git diff --check 通过 |
 
-本地原 Consumer 的 readyz 返回 503，本次未修复或重置其消费组。完整集成使用临时独立组 identity-cache-validation-20261022（临时健康端口 19994，flush_interval_ms=1000）写入既有 metering_development，结束后监督脚本已停止临时 Consumer，保留原组位点、恢复元数据及运行配置。只重载本地 Observer 与 Envoy 以使用新构建；联调继续保留现有 Kafka/Doris 数据卷。诊断日志为 /tmp/identity-cache-local-test.log、/tmp/identity-cache-validation-consumer.log 及 /tmp/llm-cache-make-test.log。Wasm SHA-256 为 62b26402c0f6eff9efb6b95625cbb0e1350657f09d690d465b70d2c1b55dcc3e。
+本地原 Consumer 的 readyz 返回 503，本次未修复或重置其消费组。完整集成使用临时独立组 identity-cache-validation-20261022（临时健康端口 19994，flush_interval_ms=1000）写入既有 metering_development，结束后监督脚本已停止临时 Consumer，保留原组位点、恢复元数据及运行配置。
+
+只重载本地 Observer 与 Envoy 以使用新构建；联调继续保留现有 Kafka/Doris 数据卷。诊断日志为 /tmp/identity-cache-local-test.log、/tmp/identity-cache-validation-consumer.log 及 /tmp/llm-cache-make-test.log。
+
+Wasm SHA-256 为 62b26402c0f6eff9efb6b95625cbb0e1350657f09d690d465b70d2c1b55dcc3e。
 
 本次采用合成第三方目录，不代表真实第三方数据、生产容量或 G0–G5 已验收。缓存会使名称与归属变更在正常情况下最多延迟约 30 分钟，持续瞬时故障时最多约 45 分钟反映到新请求；历史请求保持既有冻结快照。
 
 ## 2026-10-23：认证响应头即时撤销缓存
 
-两个归属接口收到 HTTP 401/403 响应头后，立即向协调器确认不可回退的 lookup_unavailable，撤销旧缓存以及同键尚未冻结的候选。401 正文仍在原查询任务与原截止时间内读取，仅用于既有脱敏日志；正文阻塞、读取失败或随后取消不能将已确认的认证失败改为可沿用旧值的超时。403 保持固定诊断。通知不提前释放查询额度或清理仍在使用的客户 token，不新增正文读取任务。
+两个归属接口收到 HTTP 401/403 响应头后，立即向协调器确认不可回退的 lookup_unavailable，撤销旧缓存以及同键尚未冻结的候选。401 正文仍在原查询任务与原截止时间内读取，仅用于既有脱敏日志；正文阻塞、读取失败或随后取消不能将已确认的认证失败改为可沿用旧值的超时。403 保持固定诊断。
+
+通知不提前释放查询额度或清理仍在使用的客户 token，不新增正文读取任务。
 
 撤销同时覆盖新鲜命中、重查冷却期、共享查询等待者，以及条目已被 LRU 淘汰或过期后仍被请求持有的候选。待冻结候选通过有界生命周期的共享状态接收撤销；已冻结事件保持不变，另一侧成功结果保留，后续新请求仍可重新查询，不增加失败负缓存。同一实际查询的失败指标仅计一次。
 
@@ -404,7 +494,11 @@ Observer 的服务与客户查询分别增加实例内 LRU 成功缓存，默认
 | 完整本地集成 | GOFLAGS='-count=1 -p=1' make local-test 未通过，600.199 秒触发测试总超时；此前出现业务网关 403、Doris SQL i/o timeout 及事件可见性超时。超时栈在等待 SQL 入库，不是目录夹具清理阻塞；上述专项通过不能代替完整联调验收 |
 | 文档与清理 | 归属实现说明、组件说明和 Kafka 指南已同步响应头撤销与诊断正文边界；gofmt 与 git diff --check 通过。两次临时 Consumer 均已停止，原组位点、恢复元数据及仓库运行配置未修改 |
 
-联调复用临时独立组 identity-cache-validation-20261022、健康端口 19994 和当前开发库 metering_development。原 Consumer 的 readyz 仍为 503，本次未修复该问题或重置其位点；本地 Observer 已重载新构建，保留现有 Kafka/Doris 数据卷。全量检查日志为 /tmp/identity-auth-header-make-test-serial.log，构建日志为 /tmp/identity-auth-header-build.log，完整联调失败日志为 /tmp/identity-auth-header-local-test.log，专项成功日志为 /tmp/identity-auth-header-focused-test.log。本次使用合成第三方目录，未验收真实第三方或生产 G0–G5。
+联调复用临时独立组 identity-cache-validation-20261022、健康端口 19994 和当前开发库 metering_development。
+
+原 Consumer 的 readyz 仍为 503，本次未修复该问题或重置其位点；本地 Observer 已重载新构建，保留现有 Kafka/Doris 数据卷。全量检查日志为 /tmp/identity-auth-header-make-test-serial.log，构建日志为 /tmp/identity-auth-header-build.log，完整联调失败日志为 /tmp/identity-auth-header-local-test.log，专项成功日志为 /tmp/identity-auth-header-focused-test.log。
+
+本次使用合成第三方目录，未验收真实第三方或生产 G0–G5。
 
 
 ## 2026-10-26：运行时网关名称与独立分发包

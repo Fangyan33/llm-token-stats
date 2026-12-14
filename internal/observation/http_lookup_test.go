@@ -62,7 +62,7 @@ func TestHTTPBusinessErrorsPreserveOtherIdentity(t *testing.T) {
 					if e.MappingStatus != want || e.ServiceID != nil || e.ServiceName != nil || e.ProviderID != nil || e.ProviderName != nil || e.MappingVersion != nil || e.CustomerMappingStatus != "mapped" || e.CustomerID == nil || *e.CustomerName != "客户" || e.CustomerMappingVersion == nil || e.IdentityStatus != "known" {
 						t.Fatal("service failure erased customer or retained partial service")
 					}
-				} else if e.CustomerMappingStatus != want || e.ApiKeyID != nil || e.CustomerID != nil || e.CustomerName != nil || e.CustomerMappingVersion != nil || e.MappingStatus != "mapped" || e.ServiceID == nil || *e.ServiceName != "服务" || *e.ProviderName != "供应商" || e.MappingVersion == nil || e.IdentityStatus != "invalid" {
+				} else if e.CustomerMappingStatus != want || e.ApiKeyID == nil || *e.ApiKeyID != events.Hash([]byte("synthetic-business-token")) || e.CustomerID != nil || e.CustomerName != nil || e.CustomerMappingVersion != nil || e.MappingStatus != "mapped" || e.ServiceID == nil || *e.ServiceName != "服务" || *e.ProviderName != "供应商" || e.MappingVersion == nil || e.IdentityStatus != "invalid" {
 					t.Fatal("customer failure erased service or retained partial customer")
 				}
 				raw, err := events.Canonical(&e)

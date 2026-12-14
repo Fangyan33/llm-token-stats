@@ -271,7 +271,9 @@ func mappingValid(e *Event) bool {
 		if e.ApiKeyID == nil || e.CustomerID == nil || e.CustomerMappingVersion == nil || e.CustomerName == nil {
 			return false
 		}
-	} else if e.ApiKeyID != nil || e.CustomerID != nil || e.CustomerMappingVersion != nil || e.CustomerName != nil {
+	} else if e.CustomerID != nil || e.CustomerMappingVersion != nil || e.CustomerName != nil {
+		return false
+	} else if e.ApiKeyID != nil && (e.CustomerMappingStatus == "invalid_api_key" || !credentials.ValidAPIKeyHash(*e.ApiKeyID)) {
 		return false
 	}
 	return true

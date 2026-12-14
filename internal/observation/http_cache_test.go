@@ -220,7 +220,7 @@ func TestSlowUnauthorizedBodyCannotUseStaleIdentity(t *testing.T) {
 					if e.MappingStatus != "lookup_unavailable" || e.ServiceID != nil || e.ProviderID != nil || e.ServiceName != nil || e.ProviderName != nil || e.MappingVersion != nil || e.CustomerMappingStatus != "mapped" || e.CustomerName == nil {
 						t.Fatalf("slow 401 changed service/customer: %s / %s", e.MappingStatus, e.CustomerMappingStatus)
 					}
-				} else if e.CustomerMappingStatus != "lookup_unavailable" || e.ApiKeyID != nil || e.CustomerID != nil || e.CustomerName != nil || e.CustomerMappingVersion != nil || e.IdentityStatus != "invalid" || e.MappingStatus != "mapped" || e.ServiceName == nil {
+				} else if e.CustomerMappingStatus != "lookup_unavailable" || e.ApiKeyID == nil || *e.ApiKeyID != events.Hash([]byte("synthetic-key")) || e.CustomerID != nil || e.CustomerName != nil || e.CustomerMappingVersion != nil || e.IdentityStatus != "invalid" || e.MappingStatus != "mapped" || e.ServiceName == nil {
 					t.Fatalf("slow 401 changed service/customer: %s / %s", e.MappingStatus, e.CustomerMappingStatus)
 				}
 			}

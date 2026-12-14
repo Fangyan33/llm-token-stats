@@ -64,18 +64,26 @@ func TestBearerPrivacyAndInvalidInputs(t *testing.T) {
 		eventually(t, func() bool {
 			return db.QueryRow("SELECT COUNT(*) FROM metering_development.events_raw WHERE x_request_id=?", want.id).Scan(&count) == nil && count == 2
 		})
-		rows, err := db.Query("SELECT event_json,COALESCE(request_host,'NULL') FROM metering_development.events_raw WHERE x_request_id=?", want.id)
+		rows, err := db.Query("SELECT event_json,COALESCE(request_host,'NULL'),api_key_id FROM metering_development.events_raw WHERE x_request_id=?", want.id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for rows.Next() {
 			var raw, host string
-			if rows.Scan(&raw, &host) != nil {
+			var keyID *string
+			if rows.Scan(&raw, &host, &keyID) != nil {
 				t.Fatal("read event")
 			}
 			var e events.Event
-			if json.Unmarshal([]byte(raw), &e) != nil || host != want.host || e.MappingStatus != want.serviceStatus || e.CustomerMappingStatus != want.customerStatus || e.IdentityStatus != "invalid" || e.UsageEligible != (e.EventType == "usage_observed") || e.ApiKeyID != nil || e.CustomerID != nil || e.ServiceID != nil || e.ProviderID != nil {
+			if json.Unmarshal([]byte(raw), &e) != nil || host != want.host || e.MappingStatus != want.serviceStatus || e.CustomerMappingStatus != want.customerStatus || e.IdentityStatus != "invalid" || e.UsageEligible != (e.EventType == "usage_observed") || e.CustomerID != nil || e.ServiceID != nil || e.ProviderID != nil {
 				t.Fatal("invalid or fabricated attribution")
+			}
+			if want.customerStatus == "invalid_api_key" {
+				if e.ApiKeyID != nil || keyID != nil {
+					t.Fatal("invalid credential hashed")
+				}
+			} else if e.ApiKeyID == nil || keyID == nil || *keyID != *e.ApiKeyID || *e.ApiKeyID != events.Hash([]byte(token)) {
+				t.Fatal("wrong Bearer token digest")
 			}
 			if strings.Contains(raw, token) || strings.Contains(raw, `"api_key"`) {
 				t.Fatal("credential escaped the observation channel")

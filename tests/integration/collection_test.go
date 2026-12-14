@@ -144,7 +144,7 @@ func TestCollectionEndToEnd(t *testing.T) {
 			if event.GatewayInstanceID != os.Getenv("METERING_TEST_NAMESPACE")+"/llm-token-stats-e2e-gateway" {
 				t.Fatalf("runtime gateway identity = %q", event.GatewayInstanceID)
 			}
-			if event.MappingStatus != "lookup_not_implemented" || event.CustomerMappingStatus != "lookup_not_implemented" || event.IdentityStatus != "invalid" || event.ServiceID != nil || event.ProviderID != nil || event.ApiKeyID != nil || event.CustomerID != nil || strings.Contains(raw, "synthetic-sentinel-key") {
+			if event.MappingStatus != "lookup_not_implemented" || event.CustomerMappingStatus != "lookup_not_implemented" || event.IdentityStatus != "invalid" || event.ServiceID != nil || event.ProviderID != nil || event.ApiKeyID == nil || *event.ApiKeyID != "1aa374ac18d36c5ca545318b4bc3e355403daa1eb2025f3caa4163affc36f86c" || event.CustomerID != nil || strings.Contains(raw, "synthetic-sentinel-key") {
 				t.Fatal("unsafe or fabricated mapping")
 			}
 			wantObservation, wantOutcome, wantEligible := "complete", "response_complete", 1

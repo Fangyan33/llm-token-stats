@@ -2,7 +2,9 @@
 
 本文面向订阅计量事件的应用开发者，描述[网关采集规格](spec/gateway-collection.md)对应的当前 **schema_version=1 契约**。既有链路的历史验证见[验证记录](verification/gateway-collection-verification.md)；本次请求标识变更的验证边界见[请求标识验证记录](verification/request-id-verification.md)，历史结果不作为本次数据库链路已通过的证据。生产 Broker、认证权限及完整 G0–G5 尚需在实际环境验收。
 
-本页描述唯一有效事件模型：应用维度已删除，归属由 Observer 的服务/客户接口解析。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Doris 直写或 Kafka 链路写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。
+升级 Kafka 链路时先升级 Consumer，再升级 Observer。旧版 Consumer 会将带有 `api_key_id` 且客户查询未成功的事件判为非法。历史事件不回填，同一密钥的旧接口 ID 和新摘要会分组统计。
+
+本页描述唯一有效事件模型：应用维度已删除，归属由 Observer 的服务/客户接口解析。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Doris 直写或 Kafka 链路写入 Doris 独立列及 event_json。占位或失败侧的查询结果为 null，独立计算的密钥摘要仍保留，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。
 
 Observer 默认对两个接口分别缓存完整成功结果 30 分钟；仅瞬时故障时额外沿用旧值最多 15 分钟，每条目失败后 5 秒内不重查。认证失败、业务码 100001/650013 或非法响应作废旧值。缓存命中及旧值回退沿用 mapped 和完整 ID/名称，事件字段不变；缓存来源通过 Observer 指标观察。名称是本次观察使用的归属快照，可能来自缓存，默认变更延迟最多约 30 分钟，持续瞬时故障时最多约 45 分钟；不保证是第三方此刻的最新值，也不改写历史。配置及边界见[归属结果缓存](spec/identity-lookup.md#410-归属结果缓存)。
 
@@ -73,8 +75,8 @@ UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事�
 | `mapping_status` / `customer_mapping_status` | 字符串 / 否 | 两类查询各自的固定状态；成功为 mapped，空 URI 为 lookup_not_implemented，非法输入为 invalid_host/invalid_api_key，HTTP 故障按归属接口契约分类。 |
 | `mapping_version` / `customer_mapping_version` | 字符串 / 是 | 成功结果的规范 SHA-256 摘要；未知时为 null。 |
 | `service_id` | 字符串 / 是 | Observer 按 request_host + 固定集群/环境查询服务；占位或失败为 null，不填默认服务。 |
-| `api_key_id` | 字符串 / 是 | 客户查询接口返回的稳定 API Key ID，不是原始 token；未实现或失败时为 null。 |
-| `customer_id` | 字符串 / 是 | 与 api_key_id 同次查询得到的客户快照，二者成对成功；不从身份元数据补值。 |
+| `api_key_id` | 字符串 / 是 | 有效密钥的 SHA-256 摘要（64 位小写十六进制），缺失或非法时为 null。历史事件可能为客户接口返回的 ID。 |
+| `customer_id` | 字符串 / 是 | 客户查询返回的 ID。查询未配置或失败时为 null，仍保留有效密钥的摘要。 |
 | `service_name` | 字符串 / 是 | 请求发生时的服务名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |
 | `provider_name` | 字符串 / 是 | 请求发生时的供应商名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |
 | `customer_name` | 字符串 / 是 | 请求发生时的客户名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |
@@ -159,9 +161,9 @@ UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事�
   "provider_id": "provider-a",
   "mapping_version": "e475bfa24c9f16841c8cb11f66586faf008e144eddc1fa7ff3595bae6999905b",
   "mapping_status": "mapped",
-  "api_key_id": "key-42",
+  "api_key_id": "a0334cf4c66799ae9ebda97581ec20e837c8d79c0fd761f90266b6a8c03921df",
   "customer_id": "customer-7",
-  "customer_mapping_version": "1713a45606930ab59d794cd8ddd92eff6ce2df588201f4df1ec8bf5354748081",
+  "customer_mapping_version": "5d7d0b3d6d47a540b6a6dda55a6d2ebae7bc68e76e0b8d12516f736cc43fcf30",
   "customer_mapping_status": "mapped",
   "identity_status": "known",
   "request_started_at_ms": 1789862400000,

@@ -182,6 +182,13 @@ class CollectionContractsTest(unittest.TestCase):
         event.update(api_key_id=None, customer_id=None, customer_name=None, customer_mapping_version=None, customer_mapping_status="lookup_not_implemented", identity_status="invalid", usage_eligible=False, anomaly_codes=["identity_invalid"])
         contracts.validate_event(event)
 
+        event["api_key_id"] = "a" * 64
+        contracts.validate_event(event)
+        for status, key in (("invalid_api_key", "a" * 64), ("lookup_timeout", "legacy-id")):
+            event.update(customer_mapping_status=status, api_key_id=key)
+            with self.assertRaises(contracts.ContractError):
+                contracts.validate_event(event)
+
     def test_optional_client_id_and_header_configuration(self):
         for value in (None, 'Client-Request:Mixed_Case.42', 'a' * 128):
             event = copy.deepcopy(self.event)

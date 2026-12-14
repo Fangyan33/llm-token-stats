@@ -90,8 +90,16 @@ func TestIdentityLookupSnapshotsAndCredentialLifetime(t *testing.T) {
 			if bytes.Contains(b, []byte("sentinel")) || bytes.Contains(b, []byte(`"api_key"`)) {
 				t.Fatal("credential persisted")
 			}
+			const digest = "1aa374ac18d36c5ca545318b4bc3e355403daa1eb2025f3caa4163affc36f86c"
+			if mode == "invalid_key" {
+				if e.ApiKeyID != nil {
+					t.Fatal("invalid credential hashed")
+				}
+			} else if e.ApiKeyID == nil || *e.ApiKeyID != digest {
+				t.Fatal("missing or wrong credential digest")
+			}
 			if mode == "unimplemented" {
-				if e.MappingStatus != "lookup_not_implemented" || e.CustomerMappingStatus != "lookup_not_implemented" || e.ServiceID != nil || e.ProviderID != nil || e.ApiKeyID != nil || e.CustomerID != nil {
+				if e.MappingStatus != "lookup_not_implemented" || e.CustomerMappingStatus != "lookup_not_implemented" || e.ServiceID != nil || e.ProviderID != nil || e.CustomerID != nil {
 					t.Fatal("stub manufactured identity")
 				}
 				return
@@ -105,7 +113,7 @@ func TestIdentityLookupSnapshotsAndCredentialLifetime(t *testing.T) {
 			if (e.IdentityStatus == "known") != (mode != "invalid_key" && mode != "customer_failure" && mode != "partial_customer") {
 				t.Fatal("customer failure isolation")
 			}
-			if mode == "mapped" && (e.MappingVersion == nil || e.CustomerMappingVersion == nil || len(*e.MappingVersion) != 64) {
+			if mode == "mapped" && (e.MappingVersion == nil || e.CustomerMappingVersion == nil || *e.CustomerMappingVersion != events.Tuple([]any{1, "cluster-a", "stg", digest, "customer-a"}) || len(*e.MappingVersion) != 64) {
 				t.Fatal("missing result version")
 			}
 		})

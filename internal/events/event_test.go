@@ -125,6 +125,26 @@ func TestMappingInvariantsAndSecretRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacy := *base
+	legacy.ApiKeyID = Ptr("legacy-key-id")
+	if !mappingValid(&legacy) {
+		t.Fatal("legacy mapped API key ID rejected")
+	}
+	unmapped := *base
+	unmapped.CustomerID, unmapped.CustomerName, unmapped.CustomerMappingVersion = nil, nil, nil
+	unmapped.CustomerMappingStatus = "lookup_timeout"
+	if !mappingValid(&unmapped) {
+		t.Fatal("valid digest rejected on customer timeout")
+	}
+	unmapped.ApiKeyID = legacy.ApiKeyID
+	if mappingValid(&unmapped) {
+		t.Fatal("non-digest accepted without mapped customer")
+	}
+	unmapped.ApiKeyID = base.ApiKeyID
+	unmapped.CustomerMappingStatus = "invalid_api_key"
+	if mappingValid(&unmapped) {
+		t.Fatal("digest accepted for invalid key")
+	}
 	unknown := *base
 	unknown.ServiceID, unknown.ProviderID, unknown.MappingVersion = nil, nil, nil
 	unknown.ServiceName, unknown.ProviderName = nil, nil

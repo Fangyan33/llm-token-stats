@@ -112,7 +112,7 @@ func TestCustomerTokenAndNames(t *testing.T) {
 	defer srv.Close()
 	resolver := customerRemote{&remote{uri: srv.URL, credential: "independent-credential", client: srv.Client()}}
 	got, err := resolver.Resolve(context.Background(), key)
-	if err != nil || got.CustomerName != "客户 A" || string(key) != `AbC-_.~+/=synthetic` {
+	if err != nil || got.APIKeyID != "" || got.CustomerName != "客户 A" || string(key) != `AbC-_.~+/=synthetic` {
 		t.Fatalf("customer result: %v", err)
 	}
 	if ValidName(strings.Repeat("中", 171)) || !ValidName(strings.Repeat("中", 170)+"ab") {

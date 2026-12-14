@@ -73,6 +73,9 @@ func (s *Server) resolveQueries(ctx context.Context, st *pb.Start, finished func
 	s.initLookups()
 	e := s.emptySnapshot(st, "lookup_timeout")
 	token := st.ApiKey
+	if credentials.ValidToken(token) {
+		e.ApiKeyID = events.Ptr(credentials.HashAPIKey(token))
+	}
 	st.ApiKey, st.RequestAuthority = nil, ""
 	if s.lookupInitErr != nil {
 		clear(token)
@@ -96,7 +99,7 @@ func (s *Server) resolveQueries(ctx context.Context, st *pb.Start, finished func
 		request := identitylookup.ServiceLookupRequest{RequestHost: *e.RequestHost, ClusterName: e.ClusterName, DeploymentEnvironment: e.DeploymentEnvironment}
 		service = state.services.probe(request, now)
 	}
-	if credentials.ValidToken(token) {
+	if e.ApiKeyID != nil {
 		customer = state.customers.probe(state.customerKey(token), now)
 	}
 	newService, newCustomer := service.needsWorker(), customer.needsWorker()
@@ -241,9 +244,9 @@ collect:
 		e.CustomerMappingStatus = r.status
 		if r.status == "mapped" {
 			v := r.value
-			e.ApiKeyID, e.CustomerID, e.CustomerName = events.Ptr(v.APIKeyID), events.Ptr(v.CustomerID), events.Ptr(v.CustomerName)
+			e.CustomerID, e.CustomerName = events.Ptr(v.CustomerID), events.Ptr(v.CustomerName)
 			e.IdentityStatus = "known"
-			e.CustomerMappingVersion = events.Ptr(events.Tuple([]any{1, e.ClusterName, e.DeploymentEnvironment, v.APIKeyID, v.CustomerID}))
+			e.CustomerMappingVersion = events.Ptr(events.Tuple([]any{1, e.ClusterName, e.DeploymentEnvironment, *e.ApiKeyID, v.CustomerID}))
 		}
 	}
 	state.mu.Unlock()
@@ -258,5 +261,5 @@ func validService(v identitylookup.ServiceIdentity) bool {
 }
 
 func validCustomer(v identitylookup.CustomerIdentity) bool {
-	return identitylookup.ValidID(v.APIKeyID) && identitylookup.ValidID(v.CustomerID) && identitylookup.ValidName(v.CustomerName)
+	return identitylookup.ValidID(v.CustomerID) && identitylookup.ValidName(v.CustomerName)
 }

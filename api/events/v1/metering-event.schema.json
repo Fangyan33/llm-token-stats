@@ -288,6 +288,7 @@
       ]
     },
     "api_key_id": {
+      "description": "有效请求密钥的 SHA-256 小写十六进制摘要，独立于客户查询结果。缺失或非法时为 null。兼容历史客户接口 ID。",
       "type": [
         "string",
         "null"

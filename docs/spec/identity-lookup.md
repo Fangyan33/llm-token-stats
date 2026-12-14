@@ -3,7 +3,7 @@
 状态：已实现。真实第三方接口仍需按部署环境联调。 [实现计划](plan/identity-lookup.md)
 
 - 服务查询使用规范 Host、Observer 配置中的集群和环境，返回服务与供应商的 ID 和名称。
-- 客户查询使用临时 Bearer token，返回客户和稳定 API Key ID。原始凭据不进入事件、数据库或日志。
+- Observer 对 `api_key_header` 选出的有效 token 原始字节计算 SHA-256，将 64 位小写十六进制摘要写入 `api_key_id`。客户查询使用同一 token 获取客户 ID 和名称。原始凭据不进入事件、数据库或日志。
 - 两个查询有界执行。ID、名称和版本按观察冻结，在开始与结果事件中保持一致，经直写或 Kafka 链路保存。未知一侧保留诊断及空字段。
 
 接口对接、缓存及响应映射如下。配置和上线见[组件运行说明](../collection-components.md#归属-api-配置与名称查询)。
@@ -24,7 +24,7 @@ api_key 来源已确认，由两个 Wasm 各自的 `api_key_header` 有序数组
 - api_key 最大长度初始为 4096 字节，协同校验请求头、wire、Start 帧和总内存上限。解析不修改业务原 Authorization；鉴权服务继续决定业务访问，统计归属解析不代替鉴权。
 - 检查现有 ext_authz 与 Wasm 的顺序以及头改写行为，保证 Wasm 能读取配置的实际 API key 请求头；若上游鉴权会删除它，需要调整集成以保留该受保护输入，不能悄悄改用其他来源。
 - Wasm → Observer 的原始 token 只通过验证过的网格 mTLS/TLS 临时传输，不写入 Kafka、Doris、日志、指标、追踪、错误或磁盘，不打印 Start/wire 消息全文。成功、失败及取消均及时释放引用，可控缓冲尽力清零，不承诺运行时全部副本可擦除。
-- 空 URI 时使用占位实现，不发起远端调用。客户查询未实现或失败时，api_key_id/customer_id 为 null，identity_status=invalid，保留原始 usage 和已知服务/供应商。身份未知单独记录，事件用量质量仍按采集结果判定。
+- 空 URI 时使用占位实现，不发起远端调用。客户查询未实现或失败时，有效 token 的 api_key_id 仍保留，customer_id、customer_name 和 customer_mapping_version 为 null，identity_status=invalid，保留原始 usage 和已知服务/供应商。身份未知单独记录，事件用量质量仍按采集结果判定。
 
 ## 4.4 Observer 配置与以后接入的边界
 
@@ -159,7 +159,6 @@ HTTP 200 响应：
   "responseMsg": "请求处理成功",
   "success": true,
   "data": {
-    "api_key_id": "key-a",
     "customer_id": "customer-a",
     "customer_name": "客户 A"
   }
@@ -168,11 +167,11 @@ HTTP 200 响应：
 
 | data 字段 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
-| api_key_id | string | 是 | 稳定 API Key ID，非空、合法 UTF-8，最多 128 字节；不是原始 token 或其普通哈希 |
+| api_key_id | string | 否 | 兼容旧接口，Observer 忽略此值 |
 | customer_id | string | 是 | 所属客户的稳定 ID，非空、合法 UTF-8，最多 128 字节 |
 | customer_name | string | 是 | 客户展示名称，非空、合法 UTF-8，最多 512 字节 |
 
-请求和成功响应的上述字段均不接受 null、数字或数组；两项 ID 及客户名称必须同时有效。JSON 字符串按正常规则转义，长度和字符限制针对解码后的 token，不能截断、修剪或改变原文。Observer 不得以 api_key_id、摘要或残留身份元数据代替查询输入。
+必填字段均不接受 null、数字或数组。客户 ID 和客户名称必须同时有效。JSON 字符串按正常规则转义，长度和字符限制针对解码后的 token，不能截断、修剪或改变原文。Observer 不得以 api_key_id、摘要或残留身份元数据代替查询输入。
 
 已停用、过期或吊销的密钥，只要仍能确定归属，就返回上述 HTTP 200 结果；该结果不表示允许业务访问，业务权限由独立鉴权决定。未查询到客户归属或查询出多条归属均返回 HTTP 200、responseCode="650013"、success=false，data 缺省或为 null；第三方入参校验失败返回 HTTP 200、responseCode="100001"、success=false。其他内部故障仍按 HTTP 5xx 处理。查询不返回密钥状态、业务授权或部分归属，不承诺目录已删除记录的历史恢复能力。
 
@@ -237,7 +236,7 @@ HTTP 适配器按以下规则分类；空 URI 占位仍直接返回 lookup_not_i
 - HTTP 400 + invalid_request、429 + rate_limited 保留原错误体匹配规则。旧 HTTP 404/409、普通 404 页面、其余状态与错误体不匹配或其他未约定响应（包括其他 2xx、3xx）为 lookup_invalid_response。
 - 本地预算不足为 lookup_overloaded；当前实现不排队、不自动重试。lookup_not_implemented 仅表示内部占位，HTTP 501 按 5xx 故障处理。
 
-两类查询独立保留成功结果。无法从缓存或远端取得有效结果的一侧，其 ID、名称和版本均为 null；成功结果的 mapping_version/customer_mapping_version 仍由 Observer 计算。两个事件共用冻结快照，不使用迟到结果重写历史事件。Kafka/Doris 保留原事件状态枚举，历史 unknown_host/unknown_api_key 仍可读取，但当前远端适配器不再根据错误码生成这两个状态。
+两类查询独立保留成功结果。无法从缓存或远端取得有效结果的一侧，该侧查询的 ID、名称和版本均为 null，独立计算的 api_key_id 不受影响；成功结果的 mapping_version/customer_mapping_version 仍由 Observer 计算。两个事件共用冻结快照，不使用迟到结果重写历史事件。Kafka/Doris 保留原事件状态枚举，历史 unknown_host/unknown_api_key 仍可读取，但当前远端适配器不再根据错误码生成这两个状态。
 
 ## 4.9 responseMsg 日志
 

@@ -28,7 +28,7 @@ flowchart LR
 
 ext_authz → 采集 Wasm → 可选限流 Wasm → router。先匹配 enabled、POST、精确路径和 accepted_request_hosts，再分配观察和读取必要头。route_name 为 * 时忽略路由名；实际路由名仅诊断，不参与身份键。去掉查询串后按原始可见路径精确匹配，不额外解码或规范化。未命中时不读取凭据、不分配观察、不产生占位事件。
 
-Host 从入口 authority 规范化，只接受合法 ASCII DNS 域名，不使用转发头。临时 token 按 `api_key_header` 有序候选提取，`Authorization` 去掉 Bearer 前缀，其他头使用原值，最多 4096 字节。Observer 根据 cluster_name、deployment_environment、Host 查询服务和供应商，根据 token 查询客户及 API Key ID。归属查询独立、有界，结果冻结为两类事件的相同 ID、名称及版本快照，不回写历史事件。归属未知保留 identity_invalid 诊断，不单独否决有效 usage。
+Host 从入口 authority 规范化，只接受合法 ASCII DNS 域名，不使用转发头。临时 token 按 `api_key_header` 有序候选提取，`Authorization` 去掉 Bearer 前缀，其他头使用原值，最多 4096 字节。Observer 根据 cluster_name、deployment_environment、Host 查询服务和供应商，根据 token 查询客户，并独立将 token 的 SHA-256 小写十六进制摘要写入 api_key_id。无有效 token 时该字段为 null。归属查询独立、有界，结果冻结为两类事件的相同 ID、名称及版本快照，不回写历史事件。归属未知保留 identity_invalid 诊断，不单独否决有效 usage。
 
 ### 2.2 请求标识及时间
 

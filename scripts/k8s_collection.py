@@ -138,7 +138,7 @@ def cluster_configs(topic, group, database="metering_development"):
     return observer, consumer, credentials
 
 
-def validate_events(results, rows, gateway_instance_id, producer_ids, topic):
+def validate_events(results, rows, gateway_instance_id, producer_ids, topic, api_key_id):
     for result in results:
         matches = [row for row in rows if row[0] == result['logical_request_id']]
         require(len(matches) == 2 and {row[1] for row in matches} == {'request_started', 'usage_observed'},
@@ -148,7 +148,7 @@ def validate_events(results, rows, gateway_instance_id, producer_ids, topic):
         require(len({row[11] for row in matches}) == 1
                 and matches[0][11] in ('synthetic-model-route', 'unknown'),
                 '事件必须记录真实 HTTP 路由名或 unknown，且请求内保持不变')
-        require(all(row[12:16] == ['NULL'] * 4 and row[16:18] == ['lookup_not_implemented'] * 2
+        require(all(row[12:16] == ['NULL', 'NULL', api_key_id, 'NULL'] and row[16:18] == ['lookup_not_implemented'] * 2
                     and row[19:21] == ['stg', 'wasm-verify.local'] and row[21:23] == ['NULL'] * 2
                     for row in matches), '占位归属、上下文或版本错误')
         usage = next(row for row in matches if row[1] == 'usage_observed')
@@ -525,7 +525,8 @@ class Harness:
             return rows if len(rows) >= 6 else None
         rows = wait_for('Kubernetes Consumer 写入 Doris', events, 90)
         producers = {p['metadata']['uid'] for p in self.pods('llm-token-stats-observer-spool')}
-        validate_events(results, rows, gateway_instance_id or self.gateway_instance_id, producers, self.topic)
+        validate_events(results, rows, gateway_instance_id or self.gateway_instance_id, producers, self.topic,
+                        hashlib.sha256(self.credential.encode()).hexdigest())
         require(all(row[18] == self.args.kind_cluster for row in rows), '集群配置未固定')
         raw = self.sql('SELECT event_json FROM metering.events_raw WHERE logical_request_id IN (' + ids + ');')
         require(self.credential not in raw and '"api_key"' not in raw, '事件包含原始凭证')

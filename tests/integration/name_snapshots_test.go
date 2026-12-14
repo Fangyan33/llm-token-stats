@@ -229,11 +229,11 @@ func testNamesThroughKafkaToDoris(t *testing.T, secure, cached bool) {
 				t.Fatal(err)
 			}
 			var event events.Event
-			if json.Unmarshal([]byte(raw), &event) != nil || a != "服务"+want || b != "供应商"+want || event.ServiceName == nil || *event.ServiceName != a || event.ProviderName == nil || *event.ProviderName != b || strings.Contains(raw, token) || strings.Contains(raw, credential) {
+			if json.Unmarshal([]byte(raw), &event) != nil || event.ApiKeyID == nil || *event.ApiKeyID != events.Hash([]byte(token)) || a != "服务"+want || b != "供应商"+want || event.ServiceName == nil || *event.ServiceName != a || event.ProviderName == nil || *event.ProviderName != b || strings.Contains(raw, token) || strings.Contains(raw, credential) {
 				t.Fatal("name snapshot persistence")
 			}
 			if cached && i == len(ids)-1 {
-				if c.Valid || event.CustomerName != nil || event.CustomerID != nil || event.ApiKeyID != nil || event.CustomerMappingVersion != nil || event.CustomerMappingStatus != "lookup_unavailable" || event.IdentityStatus != "invalid" || event.MappingStatus != "mapped" || event.UsageEligible != (event.EventType == "usage_observed") {
+				if c.Valid || event.CustomerName != nil || event.CustomerID != nil || event.CustomerMappingVersion != nil || event.CustomerMappingStatus != "lookup_unavailable" || event.IdentityStatus != "invalid" || event.MappingStatus != "mapped" || event.UsageEligible != (event.EventType == "usage_observed") {
 					t.Fatal("slow 401 preserved old customer attribution in Kafka/Doris")
 				}
 			} else if !c.Valid || c.String != "客户"+want || event.CustomerName == nil || *event.CustomerName != c.String {

@@ -23,7 +23,7 @@ type ServiceIdentity struct {
 }
 
 type CustomerIdentity struct {
-	APIKeyID     string `json:"api_key_id"`
+	APIKeyID     string `json:"api_key_id,omitempty"` // Optional legacy response field, ignored for attribution.
 	CustomerID   string `json:"customer_id"`
 	CustomerName string `json:"customer_name"`
 }

@@ -316,7 +316,8 @@ func (r customerRemote) Resolve(ctx context.Context, token []byte) (result Custo
 	err = r.post(ctx, struct {
 		APIKey string `json:"api_key"`
 	}{key}, &result, &record)
-	if err == nil && (!ValidID(result.APIKeyID) || !ValidID(result.CustomerID) || !ValidName(result.CustomerName)) {
+	result.APIKeyID = "" // Discard legacy directory IDs before caching the customer.
+	if err == nil && (!ValidID(result.CustomerID) || !ValidName(result.CustomerName)) {
 		err = failure("lookup_invalid_response")
 	}
 	if err != nil {

@@ -51,7 +51,7 @@ SSE 采用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件�
 | --- | --- |
 | 前置鉴权、限流 Wasm | 前置鉴权负责访问授权。限流 Wasm 从所选 API key 原文计算摘要，按 `user_id_header` 提取用户身份并读取 Envoy 的 `cluster_name`，向 token 检查发送摘要及请求上下文。 |
 | Counter Service | 管理规则。解析 Envoy cluster 得到 `namespace/name`，选择规则并检查 Redis。并发检查使用同一解析规则，并将端口计入并发池。 |
-| 采集 Wasm、Observer | 采集 Wasm 在请求头阶段把计算出的摘要和同一个 Envoy cluster 随观察开始帧发送。Observer 解出 Service，保存身份与请求开始时间，结算时读取最新配置定位窗口。统计字段 `api_key_id` 继续使用 `customer_lookup` 返回的稳定 ID，`service_lookup` 继续为统计事件提供归属。 |
+| 采集 Wasm、Observer | 采集 Wasm 在请求头阶段把计算出的摘要和同一个 Envoy cluster 随观察开始帧发送。Observer 解出 Service，保存身份与请求开始时间，结算时读取最新配置定位窗口。统计字段 `api_key_id` 由 Observer 对同一有效密钥独立计算 SHA-256，未启用配额时也会写入，`service_lookup` 继续为统计事件提供归属。 |
 | Redis | 提供当前规则、用户窗口已用量和全局观察去重。Observer 拿到已定稿用量后单笔异步结算。 |
 | Doris 写入端、补扣执行器 | 两种模式均在已有批次回执可见后异步补扣。Doris 保留原统计结构、统计事件和批次回执。补扣任务与结果只在进程内处理，失败通过 Prometheus 计数。Observer 直写部署无需 Kafka。 |
 

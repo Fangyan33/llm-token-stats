@@ -123,8 +123,8 @@ flowchart TD
 | service_name | VARCHAR(512) | 是 | 未声明 | — | 请求发生时的服务名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | provider_name | VARCHAR(512) | 是 | 未声明 | — | 请求发生时的供应商名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | customer_name | VARCHAR(512) | 是 | 未声明 | — | 请求发生时的客户名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
-| api_key_id | VARCHAR(128) | 是 | 未声明 | — | 客户接口返回的稳定 API Key ID；未知为 NULL，绝不是原始 Bearer token |
-| customer_id | VARCHAR(128) | 是 | 未声明 | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
+| api_key_id | VARCHAR(128) | 是 | 未声明 | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
+| customer_id | VARCHAR(128) | 是 | 未声明 | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
 | provider_id | VARCHAR(128) | 是 | 未声明 | — | 服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方 |
 | identity_status | VARCHAR(16) | 否 | 未声明 | — | 客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定 |
 | identity_hash | CHAR(64) | 否 | 未声明 | — | 固定十七项归属与部署及用户快照元组的规范 SHA-256，不含原始密钥或诊断路由 |
@@ -532,8 +532,8 @@ flowchart TD
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | customer_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的客户名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
-| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 客户接口返回的稳定 API Key ID；未知为 NULL，绝不是原始 Bearer token |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
 | provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方 |
 | identity_status | VARCHAR(16) | 否 | —（派生） | — | 客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定 |
 | request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期 |
@@ -602,7 +602,7 @@ flowchart TD
 | usage_variants | BIGINT | 否 | —（派生） | — | 该观察的结果事件内容变体数；0 表示未观察结果，大于 1 表示冲突 |
 | request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期 |
 | x_request_id | VARCHAR(128) | 是 | —（派生） | — | 网关可见的 X-Request-Id，仅辅助关联；可空、可重复，不用于授权或去重 |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
 | service_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务 ID；未实现或失败为 NULL，不使用默认服务补值 |
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
@@ -674,8 +674,8 @@ flowchart TD
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | customer_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的客户名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
-| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 客户接口返回的稳定 API Key ID；未知为 NULL，绝不是原始 Bearer token |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
 | provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方 |
 | identity_status | VARCHAR(16) | 否 | —（派生） | — | 客户归属状态：known 或 invalid；仅完整客户解析成功为 known，不表示鉴权判定 |
 | request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关观察到请求头的 Unix 毫秒时间；决定 北京时间 统计日期 |
@@ -744,9 +744,9 @@ flowchart TD
 | started_count | BIGINT | 否 | —（派生） | — | 该日期内同一观察的不同开始时间数量；大于 1 表示时间冲突 |
 | identity_count | BIGINT | 否 | —（派生） | — | 该日期内同一观察的不同十七项归属与部署及用户快照数量；大于 1 表示冲突 |
 | name_count | BIGINT | 否 | —（派生） | — | 同请求不同名称快照元组数量；大于 1 表示冲突 |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 与 api_key_id 同次成功解析得到的客户 ID；未知为 NULL，不采信客户端自报 ID |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
 | provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务所属供应商 ID；未知为 NULL，不代表隐藏的实际执行方 |
-| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 客户接口返回的稳定 API Key ID；未知为 NULL，绝不是原始 Bearer token |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
 | service_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务 ID；未实现或失败为 NULL，不使用默认服务补值 |
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称快照；解析未知时为 NULL，不用最新名称覆盖历史 |

@@ -149,25 +149,25 @@ class KubernetesCollectionTests(unittest.TestCase):
                 ['request', 'usage_observed', 'logical', 'unknown', 'NULL', 'NULL',
                  'complete', '0', 'gateway-test/gateway-pod', 'observer-pod-uid', 'test-topic', 'synthetic-model-route']]
         for row in rows:
-            row.extend(['NULL'] * 4 + ['lookup_not_implemented'] * 2 + ['kind','stg','wasm-verify.local','NULL','NULL','gateway-visible-id'])
+            row.extend(['NULL', 'NULL', 'a' * 64, 'NULL'] + ['lookup_not_implemented'] * 2 + ['kind','stg','wasm-verify.local','NULL','NULL','gateway-visible-id'])
         checked = copy.deepcopy(results)
-        k8s.validate_events(checked, rows, 'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic')
+        k8s.validate_events(checked, rows, 'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic', 'a' * 64)
         self.assertEqual(checked[0]['x_request_id'], 'gateway-visible-id')
         self.assertEqual(checked[0]['logical_request_id'], 'request')
         missing = copy.deepcopy(rows)
         for row in missing:
             row[11] = 'unknown'
-        k8s.validate_events(copy.deepcopy(results), missing, 'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic')
+        k8s.validate_events(copy.deepcopy(results), missing, 'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic', 'a' * 64)
         known = copy.deepcopy(rows)
         known[1][3:6] = ['known', '10', '4']
         known[1][7] = '1'
         k8s.validate_events([{'scenario': 'json', 'logical_request_id': 'request'}], known,
-                            'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic')
-        for column, value in ((9, 'compose-observer'), (10, 'llm-metering-events'), (4, '0'), (11, '*'), (11, 'llm-chat')):
+                            'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic', 'a' * 64)
+        for column, value in ((14, 'NULL'), (9, 'compose-observer'), (10, 'llm-metering-events'), (4, '0'), (11, '*'), (11, 'llm-chat')):
             invalid = copy.deepcopy(rows)
             invalid[1][column] = value
             with self.assertRaises(RuntimeError):
-                k8s.validate_events(copy.deepcopy(results), invalid, 'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic')
+                k8s.validate_events(copy.deepcopy(results), invalid, 'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic', 'a' * 64)
 
     def test_entire_e2e_runs_in_namespace_without_host_dependencies(self):
         integration = k8s.k8s_integration

@@ -29,7 +29,7 @@ func TestResponseEnvelopes(t *testing.T) {
 			id, name := "s", "服务"
 			if kind == "customer" {
 				data = `{"api_key_id":"k","customer_id":"c","customer_name":"客户"}`
-				id, name = "k", "客户"
+				id, name = "c", "客户"
 			}
 			good := lookupSuccessJSON(data)
 			cases := []struct{ name, body, want string }{
@@ -83,6 +83,9 @@ func TestResponseEnvelopes(t *testing.T) {
 				cases = append(cases,
 					struct{ name, body, want string }{code + "_true", `{"responseCode":"` + code + `","success":true}`, "lookup_invalid_response"},
 					struct{ name, body, want string }{code + "_with_data", `{"responseCode":"` + code + `","success":false,"data":` + data + `}`, "lookup_invalid_response"})
+			}
+			if kind == "customer" {
+				cases = append(cases, struct{ name, body, want string }{"without_key_id", lookupSuccessJSON(`{"customer_id":"c","customer_name":"客户"}`), ""})
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {

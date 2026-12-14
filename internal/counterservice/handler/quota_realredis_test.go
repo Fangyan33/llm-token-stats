@@ -43,8 +43,6 @@ func TestQuotaManagementRealRedis(t *testing.T) {
 		client.Close()
 	})
 	store := quota.NewStore(client.Rdb(), prefix)
-	stateKey := prefix + "tq:v2:{tq}:state"
-	require.NoError(t, client.Rdb().Set(ctx, stateKey, "ready", 0).Err())
 	mux := http.NewServeMux()
 	conn := NewConfigHandler(client)
 	for _, path := range []string{"/conn-quota", "/conn-quotas", "/conn-quota/usage"} {
@@ -121,9 +119,9 @@ func TestQuotaManagementRealRedis(t *testing.T) {
 		}
 		call(t, "GET", "/conn-quotas?cursor=0&limit=100", nil, 200)
 	})
+	query := "/token-quota?" + url.Values{"service": {service}, "api_key_hash": {hash}}.Encode()
 	t.Run("ResetLateSettlementAndLatestRule", func(t *testing.T) {
 		call(t, "PUT", "/token-quota", tokenBody(true, 50), 200)
-		query := "/token-quota?" + url.Values{"service": {service}, "api_key_hash": {hash}}.Encode()
 		require.NotContains(t, call(t, "GET", query, nil, 200), "revision")
 		require.Equal(t, "applied", settle(t, "original", "alice", now, 10))
 		require.Equal(t, "already_applied", settle(t, "original", "alice", now, 10))
@@ -176,9 +174,11 @@ func TestQuotaManagementRealRedis(t *testing.T) {
 		page := call(t, "GET", "/token-quotas?cursor=0&limit=100", nil, 200)
 		require.Contains(t, page, "configs")
 		require.Contains(t, page, "cursor")
-		require.NoError(t, client.Rdb().Set(ctx, stateKey, "rebuilding", 0).Err())
+		ruleKey := prefix + "tq:v2:{tq}:rule:" + q.Digest(service, hash)
+		require.NoError(t, client.Rdb().Set(ctx, ruleKey, "invalid-json", 0).Err())
+		call(t, "GET", query, nil, 503)
 		call(t, "POST", q.CheckPath, q.CheckRequest{APIKeyHash: hash, UserID: "alice", UpstreamCluster: "outbound|8000||vllm-mock.default.svc.cluster.local", StartedMS: now}, 503)
-		require.NoError(t, client.Rdb().Set(ctx, stateKey, "ready", 0).Err())
+		call(t, "PUT", "/token-quota", tokenBody(true, math.MaxInt64), 200)
 		require.Equal(t, json.Number("2"), usage(t, "alice")["used_tokens"])
 	})
 }

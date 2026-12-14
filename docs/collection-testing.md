@@ -491,7 +491,7 @@ kubectl --context kind-kind delete namespaces llm-token-stats-api-key-e2e llm-to
 
 ### Token 管理接口与重置专项
 
-`coexistence --quota-management-only` 冷启动两插件，运行配额定向用例；完整 `coexistence` 中也保留 `token_quota_management_reset`。定向用例覆盖新完整写入格式、GET query 身份、无 ETag/版本、指定用户清零后重新入账及 429、全用户清零、DELETE 后重建从零开始。保留原有用户头候选、双副本共享额度、上游命中及 Doris 统计事件检查。分别执行：
+`coexistence --quota-management-only` 冷启动两插件，运行配额定向用例。专项测试在空 Redis 中直接写入规则，无需预置账本标记；完整 `coexistence` 中也保留 `token_quota_management_reset`。定向用例覆盖新完整写入格式、GET query 身份、无 ETag/版本、指定用户清零后重新入账及 429、全用户清零、DELETE 后重建从零开始。保留原有用户头候选、双副本共享额度、上游命中及 Doris 统计事件检查。分别执行：
 
 ```bash
 make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-quota-api-doris --group coexistence --observer-output-mode doris --quota-management-only'

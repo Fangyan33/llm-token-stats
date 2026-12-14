@@ -32,14 +32,6 @@ func ValidKeyHash(hash string) bool {
 	return credentials.ValidAPIKeyHash(hash) && hash != credentials.HashAPIKey(nil)
 }
 
-func (s *Store) ready(ctx context.Context) error {
-	state, err := s.client.Get(ctx, s.prefix+"state").Result()
-	if err != nil || state != "ready" {
-		return ErrUnavailable
-	}
-	return nil
-}
-
 func (s *Store) ruleKey(id string) string { return s.prefix + "rule:" + id }
 func (s *Store) usedKey(id string) string { return s.prefix + "used:" + id }
 func usageField(user string, start int64) string {
@@ -56,9 +48,6 @@ func decodeRule(body string) (q.Rule, error) {
 }
 
 func (s *Store) Get(ctx context.Context, id string) (q.Rule, error) {
-	if err := s.ready(ctx); err != nil {
-		return q.Rule{}, err
-	}
 	body, err := s.client.Get(ctx, s.ruleKey(id)).Result()
 	if err == redis.Nil {
 		return q.Rule{}, ErrNotFound
@@ -74,12 +63,6 @@ func (s *Store) Now(ctx context.Context) (int64, error) {
 	return t.UnixMilli(), err
 }
 
-var writeRule = redis.NewScript(`
-if redis.call('GET',KEYS[1]) ~= 'ready' then return 'unavailable' end
-redis.call('SET',KEYS[2],ARGV[1])
-return 'ok'
-`)
-
 func (s *Store) Write(ctx context.Context, rule q.Rule) error {
 	if !ValidKeyHash(rule.APIKeyHash) || upstreamservice.ValidateService(rule.Service, 1) != nil {
 		return errors.New("invalid rule identity")
@@ -91,26 +74,21 @@ func (s *Store) Write(ctx context.Context, rule q.Rule) error {
 	if err != nil {
 		return err
 	}
-	result, err := writeRule.Run(ctx, s.client, []string{s.prefix + "state", s.ruleKey(q.Digest(rule.Service, rule.APIKeyHash))}, string(body)).Text()
-	if err == nil && result != "ok" {
-		return ErrUnavailable
-	}
-	return err
+	return s.client.Set(ctx, s.ruleKey(q.Digest(rule.Service, rule.APIKeyHash)), body, 0).Err()
 }
 
 // Reset and delete share the same atomic boundary with settlement. Deduplication
 // records survive both operations, so already charged events cannot be added back.
 var clearUsage = redis.NewScript(`
-if redis.call('GET',KEYS[1]) ~= 'ready' then return 'unavailable' end
-if not redis.call('GET',KEYS[2]) then return 'not_found' end
+if not redis.call('GET',KEYS[1]) then return 'not_found' end
 if ARGV[1] == 'delete' then
- redis.call('DEL',KEYS[2],KEYS[3])
+ redis.call('DEL',KEYS[1],KEYS[2])
 elseif ARGV[2] == '' then
- redis.call('DEL',KEYS[3])
+ redis.call('DEL',KEYS[2])
 else
- local fields = redis.call('HKEYS',KEYS[3])
+ local fields = redis.call('HKEYS',KEYS[2])
  for _,field in ipairs(fields) do
-  if string.sub(field,1,string.len(ARGV[2])) == ARGV[2] then redis.call('HDEL',KEYS[3],field) end
+  if string.sub(field,1,string.len(ARGV[2])) == ARGV[2] then redis.call('HDEL',KEYS[2],field) end
  end
 end
 return 'ok'
@@ -122,7 +100,7 @@ func (s *Store) clear(ctx context.Context, service, hash, user, action string) e
 	if user != "" {
 		prefix = q.Digest(user) + ":"
 	}
-	result, err := clearUsage.Run(ctx, s.client, []string{s.prefix + "state", s.ruleKey(id), s.usedKey(id)}, action, prefix).Text()
+	result, err := clearUsage.Run(ctx, s.client, []string{s.ruleKey(id), s.usedKey(id)}, action, prefix).Text()
 	if err != nil {
 		return err
 	}
@@ -143,9 +121,6 @@ func (s *Store) Reset(ctx context.Context, service, hash, user string) error {
 }
 
 func (s *Store) List(ctx context.Context, cursor uint64, limit int64) ([]q.Rule, string, error) {
-	if err := s.ready(ctx); err != nil {
-		return nil, "", err
-	}
 	keys, next, err := s.client.Scan(ctx, cursor, s.prefix+"rule:*", limit).Result()
 	if err != nil {
 		return nil, "", err
@@ -184,18 +159,14 @@ type Usage struct {
 // Compare the rule bytes rather than keeping an internal revision. A concurrent
 // rule replacement retries the read; wrong Redis types still propagate errors.
 var readUsage = redis.NewScript(`
-if redis.call('GET',KEYS[1]) ~= 'ready' then return {'unavailable'} end
-if redis.call('GET',KEYS[2]) ~= ARGV[1] then return {'retry'} end
+if redis.call('GET',KEYS[1]) ~= ARGV[1] then return {'retry'} end
 if ARGV[3] ~= '1' then return {'ok','0'} end
-return {'ok',redis.call('HGET',KEYS[3],ARGV[2]) or '0'}
+return {'ok',redis.call('HGET',KEYS[2],ARGV[2]) or '0'}
 `)
 
 func (s *Store) Usage(ctx context.Context, service, hash, user string, ms int64, requireRule bool) (Usage, error) {
 	id := q.Digest(service, hash)
 	for attempt := 0; attempt < 4; attempt++ {
-		if err := s.ready(ctx); err != nil {
-			return Usage{}, err
-		}
 		body, err := s.client.Get(ctx, s.ruleKey(id)).Result()
 		if err == redis.Nil {
 			if requireRule {
@@ -214,7 +185,7 @@ func (s *Store) Usage(ctx context.Context, service, hash, user string, ms int64,
 		if !matched {
 			return Usage{}, nil
 		}
-		values, err := readUsage.Run(ctx, s.client, []string{s.prefix + "state", s.ruleKey(id), s.usedKey(id)}, body, usageField(user, window.StartMS), user != "" && (window.Limit != 0 || requireRule)).StringSlice()
+		values, err := readUsage.Run(ctx, s.client, []string{s.ruleKey(id), s.usedKey(id)}, body, usageField(user, window.StartMS), user != "" && (window.Limit != 0 || requireRule)).StringSlice()
 		if err != nil {
 			return Usage{}, err
 		}
@@ -238,14 +209,13 @@ local function valid(s)
  return #s <= 19 and (#s < 19 or s <= '9223372036854775807')
   and (s == '0' or string.match(s,'^[1-9][0-9]*$'))
 end
-if redis.call('GET',KEYS[1]) ~= 'ready' then return 'unavailable' end
-local seen = redis.call('GET',KEYS[4])
+local seen = redis.call('GET',KEYS[3])
 if seen then
  if seen == ARGV[1] then return 'already_applied' end
  return 'conflict'
 end
-if redis.call('GET',KEYS[2]) ~= ARGV[2] then return 'retry' end
-local used = redis.call('HGET',KEYS[3],ARGV[3]) or '0'
+if redis.call('GET',KEYS[1]) ~= ARGV[2] then return 'retry' end
+local used = redis.call('HGET',KEYS[2],ARGV[3]) or '0'
 local add = ARGV[4]
 if not valid(used) or not valid(add) then return 'invalid_or_overflow' end
 local i,j,carry = #used,#add,0
@@ -257,8 +227,8 @@ while i > 0 or j > 0 or carry > 0 do
  i,j,carry = i-1,j-1,math.floor(sum/10)
 end
 if not valid(total) then return 'invalid_or_overflow' end
-redis.call('HSET',KEYS[3],ARGV[3],total)
-redis.call('SET',KEYS[4],ARGV[1])
+redis.call('HSET',KEYS[2],ARGV[3],total)
+redis.call('SET',KEYS[3],ARGV[1])
 return 'applied'
 `)
 
@@ -279,9 +249,6 @@ func (s *Store) Settle(ctx context.Context, submission Submission) (string, erro
 	// The immutable payload fingerprint excludes the mutable rule and window.
 	digest := q.Digest("charge-v2", c.Service, c.APIKeyHash, c.UserID, strconv.FormatInt(submission.StartedMS, 10), strconv.FormatInt(c.Input, 10), strconv.FormatInt(c.Output, 10))
 	for attempt := 0; attempt < 4; attempt++ {
-		if err := s.ready(ctx); err != nil {
-			return "", err
-		}
 		body, err := s.client.Get(ctx, s.ruleKey(id)).Result()
 		if err == redis.Nil {
 			return "no_rule", nil
@@ -297,15 +264,12 @@ func (s *Store) Settle(ctx context.Context, submission Submission) (string, erro
 		if !matched {
 			return "no_rule", nil
 		}
-		result, err := debit.Run(ctx, s.client, []string{s.prefix + "state", s.ruleKey(id), s.usedKey(id), s.prefix + "seen:" + submission.ID}, digest, body, usageField(c.UserID, window.StartMS), strconv.FormatInt(c.Input+c.Output, 10)).Text()
+		result, err := debit.Run(ctx, s.client, []string{s.ruleKey(id), s.usedKey(id), s.prefix + "seen:" + submission.ID}, digest, body, usageField(c.UserID, window.StartMS), strconv.FormatInt(c.Input+c.Output, 10)).Text()
 		if err != nil {
 			return "", err
 		}
 		if result == "retry" {
 			continue
-		}
-		if result == "unavailable" {
-			return "", ErrUnavailable
 		}
 		return result, nil
 	}

@@ -296,8 +296,6 @@ def checks(h):
     record('observer_restored', [traffic(pod, 429, observed=True) for pod in pods])
 
     limit(20)
-    h.kubectl('-n', ns, 'exec', 'deployment/' + REDIS, '--', 'sh', '-c',
-              'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET "rl:tq:v2:{tq}:state" ready')
     key_hash = hashlib.sha256(h.credential.encode()).hexdigest()
     quota_identity = {'service': f'{ns}/{FIXTURE}', 'api_key_hash': key_hash}
     quota_path = '/token-quota'
@@ -437,8 +435,6 @@ def quota_management_checks(h, observer, limiter, scale, rollout, traffic,
         h.kubectl('-n', ns, 'patch', 'deployment', 'llm-token-stats-consumer', '-p', json.dumps({
             'spec': {'template': {'spec': {'containers': [{'name': 'consumer', 'env': env}]}}}}))
         rollout('deployment/llm-token-stats-consumer')
-    h.kubectl('-n', ns, 'exec', 'deployment/' + REDIS, '--', 'sh', '-c',
-              'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET "rl:tq:v2:{tq}:state" ready')
     identity = {'service': f'{ns}/{FIXTURE}', 'api_key_hash': hashlib.sha256(h.credential.encode()).hexdigest()}
     query = '?' + urllib.parse.urlencode(identity)
 

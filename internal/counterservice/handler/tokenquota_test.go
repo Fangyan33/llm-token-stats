@@ -22,7 +22,6 @@ func TestTokenQuotaManagementAndCheck(t *testing.T) {
 	memory := miniredis.RunT(t)
 	now := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
 	memory.SetTime(now)
-	require.NoError(t, memory.Set("rl:tq:v2:{tq}:state", "ready"))
 	client := redis.NewClient(&redis.Options{Addr: memory.Addr()})
 	defer client.Close()
 	store := tokenquota.NewStore(client, "rl:")

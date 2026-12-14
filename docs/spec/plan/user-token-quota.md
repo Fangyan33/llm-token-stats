@@ -37,7 +37,7 @@ Check(ctx, request):
     若不可识别 → allow，不读取配额规则
     R = RuleDigest(service, request.api_key_hash)
     读取当前规则原始 JSON，用 request.started 推导自然窗口
-    在主节点复核规则 JSON 未变，再同时检查 state 和该窗口 used
+    在主节点原子复核规则 JSON 未变并按需读取该窗口 used
     如规则 JSON 已变 → 在原 deadline 内重新解析一次；仍不一致 → 503
     账本可用且无活动窗口 → allow
     明确命中且缺用户 → missing_user_id
@@ -45,7 +45,7 @@ Check(ctx, request):
     已知 used >= limit → quota_exhausted；否则 allow
 ```
 
-实现分支要短路：明确命中后的缺头、零额度均可在配置确认后判定，无须访问 used；整体账本处于恢复态时走故障放行。读取或解析计数失败返回 503。只有在健康账本读到不存在的计数键时取 0。新规则并发创建时，“规则不存在”的放行也要基于同一次规则读取。内部请求错误不能映射为业务缺头。
+实现分支要短路：明确命中后的缺头、零额度均可在配置确认后判定，无须访问 used。读取或解析计数失败返回 503。Redis 成功返回计数字段不存在时取 0。新规则并发创建时，“规则不存在”的放行也要基于同一次规则读取。内部请求错误不能映射为业务缺头。
 
 在插件配置中增加可选的顶层 `token_quota`。先分别解析两个功能的启用状态；旧配置省略新段时直接进入原来的并发入口。token 段的配置或初始化失败只禁用 token 检查。单独启用 token 时也要建立独立超时恢复，不能依赖并发模块已启动续租定时器。共同的 `accepted_request_hosts` 范围在两种检查前匹配。
 
@@ -62,7 +62,6 @@ D(s1,…,sn) 为逐段“四字节大端字节长度 + UTF-8 原字节”的 SHA
 | Prule:R | STRING，当前 Rule JSON，只有 service、api_key_hash、enabled、periods。 |
 | Pused:R | HASH，field 为 U:十进制自然窗口起点，value 为非负 int64 十进制累计值。 |
 | Pseen:observation_id | STRING，稳定结算指纹。重置和删除均保留。 |
-| Pstate | STRING，ready 或恢复状态；缺失/非 ready 时业务准入故障放行，管理返回错误。 |
 
 指纹为 D("charge-v2",service,api_key_hash,user_id,request_started_at_ms,input_tokens,output_tokens)。不包含规则配置或窗口，确保改时段后同一观察重放仍去重；相同 ID 的不同输入输出或身份为 conflict。
 
@@ -72,7 +71,6 @@ Settle(observation, started, charge):
     规则缺失/禁用/不覆盖 started → no_rule
     按最新规则和 started 计算东八区自然窗口
     扣减脚本：
-        state != ready → unavailable
         seen 已存在 → 相同指纹 already_applied，否则 conflict
         当前规则 JSON 与读取值不同 → retry（有界重读，无内部版本）
         HGET used[R][U:window_start]，缺值为 0，错误类型报错

@@ -22,7 +22,6 @@ func quotaStore(t *testing.T) (*Store, *miniredis.Miniredis, int64, q.Rule) {
 	client := redis.NewClient(&redis.Options{Addr: memory.Addr()})
 	t.Cleanup(func() { client.Close() })
 	s := NewStore(client, "rl:")
-	require.NoError(t, memory.Set(s.prefix+"state", "ready"))
 	rule := q.Rule{Service: "default/service-1", APIKeyHash: credentials.HashAPIKey([]byte("key001")), Enabled: true, Periods: []q.Period{{MaxTokens: 10}}}
 	require.NoError(t, s.Write(context.Background(), rule))
 	return s, memory, now.UnixMilli(), rule
@@ -56,9 +55,32 @@ func TestRuleAndIdempotentDebit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "invalid_or_overflow", got)
 	require.False(t, memory.Exists(s.prefix+"seen:overflow"))
+}
+
+func TestMissingUsageAndRules(t *testing.T) {
+	ctx := context.Background()
+	s, memory, now, rule := quotaStore(t)
+	id := q.Digest(rule.Service, rule.APIKeyHash)
+	// A stale marker from an earlier deployment must have no effect.
 	require.NoError(t, memory.Set(s.prefix+"state", "recovering"))
-	_, err = s.Get(ctx, q.Digest(rule.Service, rule.APIKeyHash))
-	require.ErrorIs(t, err, ErrUnavailable)
+	got, err := s.Settle(ctx, charge(rule, "alice", "first", now, 10))
+	require.NoError(t, err)
+	require.Equal(t, "applied", got)
+	require.True(t, memory.Del(s.usedKey(id)))
+	u, err := s.Usage(ctx, rule.Service, rule.APIKeyHash, "alice", now, true)
+	require.NoError(t, err)
+	require.True(t, u.Matched)
+	require.Zero(t, u.Used)
+	require.EqualValues(t, 10, u.Remaining)
+
+	memory.FlushAll()
+	u, err = s.Usage(ctx, rule.Service, rule.APIKeyHash, "alice", now, false)
+	require.NoError(t, err)
+	require.False(t, u.Matched)
+	got, err = s.Settle(ctx, charge(rule, "alice", "second", now, 1))
+	require.NoError(t, err)
+	require.Equal(t, "no_rule", got)
+	require.NoError(t, s.Write(ctx, rule))
 }
 func TestLatestRuleAndResetWithLateSettlement(t *testing.T) {
 	ctx := context.Background()
@@ -117,7 +139,6 @@ func TestLatestRuleAndResetWithLateSettlement(t *testing.T) {
 func TestWrongTypesAndNoOldLedger(t *testing.T) {
 	ctx := context.Background()
 	s, memory, now, rule := quotaStore(t)
-	require.NoError(t, memory.Set("rl:tq:v1:{tq}:state", "ready"))
 	require.NoError(t, memory.Set("rl:tq:v1:{tq}:rule:legacy:head", "1"))
 	rules, _, err := s.List(ctx, 0, 100)
 	require.NoError(t, err)

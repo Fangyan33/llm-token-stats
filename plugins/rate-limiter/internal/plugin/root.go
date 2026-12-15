@@ -7,6 +7,7 @@ import (
 
 	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"github.com/Fangyan33/llm-token-stats/pkg/requesthost"
+	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
 	"github.com/Fangyan33/llm-token-stats/plugins/rate-limiter/internal/config"
 
 	proxywasm "github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
@@ -15,10 +16,19 @@ import (
 
 type vmContext struct {
 	types.DefaultVMContext
+	poolCluster string
+}
+
+// Standalone Envoy can omit cluster_name before routing. Only the trusted
+// VM configuration can supply the fixed upstream of this single-pool proxy.
+func (v *vmContext) OnVMStart(size int) types.OnVMStartStatus {
+	v.poolCluster = upstreamservice.PoolCluster(size, proxywasm.GetVMConfiguration)
+	return types.OnVMStartStatusOK
 }
 
 type rootContext struct {
 	types.DefaultPluginContext
+	vm               *vmContext
 	cfg              config.Config
 	counterService   config.CounterServiceConfig
 	asyncDistributed bool
@@ -58,8 +68,8 @@ func NewRootContext() *rootContext {
 	return &rootContext{}
 }
 
-func (*vmContext) NewPluginContext(contextID uint32) types.PluginContext {
-	return &rootContext{contextID: contextID}
+func (v *vmContext) NewPluginContext(contextID uint32) types.PluginContext {
+	return &rootContext{vm: v, contextID: contextID}
 }
 
 func (r *rootContext) OnPluginStart(pluginConfigurationSize int) (status types.OnPluginStartStatus) {
@@ -146,7 +156,10 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (ac
 	}
 
 	cluster, err := proxywasm.GetProperty([]string{"cluster_name"})
-	if err != nil || len(cluster) == 0 || len(cluster) > 1024 {
+	if (err != nil || len(cluster) == 0) && h.root.vm != nil {
+		cluster = []byte(h.root.vm.poolCluster)
+	}
+	if len(cluster) == 0 || len(cluster) > 1024 {
 		return types.ActionContinue
 	}
 

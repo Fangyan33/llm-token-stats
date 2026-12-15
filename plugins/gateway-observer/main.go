@@ -17,16 +17,27 @@ import (
 	"github.com/Fangyan33/llm-token-stats/pkg/requestid"
 	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	"github.com/Fangyan33/llm-token-stats/pkg/routeinfo"
+	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
 )
 
 func main() { proxywasm.SetVMContext(&vm{}) }
 
-type vm struct{ types.DefaultVMContext }
+type vm struct {
+	types.DefaultVMContext
+	poolCluster string
+}
 
-func (*vm) NewPluginContext(id uint32) types.PluginContext {
-	return &root{id: id, states: map[uint64]*state{}}
+// Standalone Envoy can omit cluster_name before routing. Only the trusted
+// VM configuration can supply the fixed upstream of this single-pool proxy.
+func (v *vm) OnVMStart(size int) types.OnVMStartStatus {
+	v.poolCluster = upstreamservice.PoolCluster(size, proxywasm.GetVMConfiguration)
+	return types.OnVMStartStatusOK
+}
+
+func (v *vm) NewPluginContext(id uint32) types.PluginContext {
+	return &root{vm: v, id: id, states: map[uint64]*state{}}
 }
 
 type deadline struct {
@@ -88,6 +99,7 @@ type channel struct {
 }
 type root struct {
 	types.DefaultPluginContext
+	vm                 *vm
 	id                 uint32
 	cfg                gatewayconfig.Config
 	instanceID         string
@@ -184,7 +196,7 @@ func (r *root) OnPluginStart(_ int) types.OnPluginStartStatus {
 	if r.cfg.Enabled {
 		// Istio 1.13 exposes these bootstrap properties without changing the gateway
 		// Pod template. Resolve once per root, never from request headers or config.
-		r.instanceID = gatewayInstanceID(property("node", "metadata", "NAMESPACE"), property("node", "metadata", "NAME"))
+		r.instanceID = resolveGatewayIdentity(property("node", "metadata", "NAMESPACE"), property("node", "metadata", "NAME"))
 		if r.instanceID == "" {
 			r.log(logsafe.Error, "gateway_identity_unavailable", "reason", "missing_or_invalid_node_metadata", "required_metadata", "node.metadata.NAMESPACE,node.metadata.NAME", "action", "passthrough")
 			r.cfg.Enabled = false
@@ -689,6 +701,16 @@ func property(path ...string) string {
 }
 func idValid(s string) bool { return len(s) > 0 && len(s) <= 128 && utf8.ValidString(s) }
 
+// Standalone Envoy may not expose node properties at plugin startup. Only
+// accept a complete Downward API identity from the VM environment allowlist.
+func resolveGatewayIdentity(namespace, name string) string {
+	if namespace == "" && name == "" {
+		namespace, _ = hostEnvironment("GATEWAY_POD_NAMESPACE")
+		name, _ = hostEnvironment("GATEWAY_POD_NAME")
+	}
+	return gatewayInstanceID(namespace, name)
+}
+
 // Keep the existing event/wire limit; reject rather than truncate identities.
 func gatewayInstanceID(namespace, name string) string {
 	validLabel := func(s string) bool {
@@ -925,6 +947,9 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 	var upstream string
 	started := now.UnixMilli()
 	routeCluster := property("cluster_name")
+	if routeCluster == "" && h.root != nil && h.root.vm != nil {
+		routeCluster = h.root.vm.poolCluster
+	}
 	requestTime, _ := proxywasm.GetProperty([]string{"request", "time"})
 	if len(requestTime) == 8 && len(routeCluster) > 0 && len(routeCluster) <= 1024 && utf8.ValidString(routeCluster) {
 		if ms := int64(binary.LittleEndian.Uint64(requestTime)) / int64(time.Millisecond); ms > 0 {

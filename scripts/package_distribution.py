@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 
+import standalone_envoy
 from image_tag import resolve_image_tag
 from gateway_workload import DEFAULT_FILTER_NAME, filter_name, label, selector
 from render_doris_sql import MIGRATIONS, database_name, render_sql
@@ -156,6 +157,9 @@ def configurations(args):
     ns = args.namespace
     kafka = {'bootstrap_servers': [f'llm-token-stats-kafka.{ns}.svc.cluster.local:9092'], 'topic': args.topic}
     observer = json.loads((ROOT / 'configs/observer.production.example.json').read_text())
+    if args.mode == 'envoy':
+        observer['observer'].pop('wasm_download', None)
+        observer['observer']['listen'] = '127.0.0.1:9090'
     observer['kafka'] = kafka
     observer['observer'].update(cluster_name=args.cluster_name, deployment_environment='dev')
     observer['observer']['doris_batch'].update(max_batch_rows=10000, flush_interval_ms=300000)
@@ -284,7 +288,7 @@ def applications(args, images):
         template['metadata']['labels'] = {'app': app}
         resources.append(resource('Deployment', app, args.namespace, spec={
             'replicas': replicas, 'selector': {'matchLabels': {'app': app}}, 'template': template}))
-        if name == 'observer':
+        if name == 'observer' and args.mode == 'istio':
             svc = service(app, args.namespace, ports)
             headless = configure(resources[-1], svc, args.observer_storage, args.storage_class)
             resources.extend([svc, headless])
@@ -367,15 +371,19 @@ def render_kafka_option(args, images, output):
     write_yaml(directory / '50-observer.yaml', [configs['llm-token-stats-observer']])
 
 
-def render_manifests(args, images, output):
+def render_manifests(args, images, output, pool=None):
     ns = args.namespace
     write_yaml(output / 'k8s/00-namespace.yaml', [{
         'apiVersion': 'v1', 'kind': 'Namespace',
         'metadata': {'name': ns, 'labels': {'istio-injection': 'disabled'}}}])
+    apps = applications(args, images)
+    if pool:
+        config, labels = pool
+        apps = standalone_envoy.resources(args, images, apps[0], config, labels)
     for filename, resources in (
             ('10-infrastructure', infrastructure(args, images)),
             ('20-config', configurations(args)), ('30-init', initialization(args, images)),
-            ('40-applications', applications(args, images)),
+            ('40-applications', apps),
             ('50-usage-worker', summary_resources(args, images))):
         write_yaml(output / 'k8s' / (filename + '.yaml'), resources)
     render_kafka_option(args, images, output)
@@ -406,8 +414,9 @@ def render_gateway_filter(args, labels, config_path):
 
 
 def render_rate_limiter(args, labels, images, output):
-    destination = output / 'options/rate-limiter'
-    destination.mkdir(parents=True)
+    standalone = args.mode == 'envoy'
+    destination = output / ('k8s' if standalone else 'options/rate-limiter')
+    destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='limiter-manifests-', dir=output.parent) as staging:
         command = ['go', 'run', '-buildvcs=false', './cmd/render-rate-limiter-manifests',
                    '--output', staging, '--namespace', args.rate_limiter_namespace or args.namespace,
@@ -420,7 +429,12 @@ def render_rate_limiter(args, labels, images, output):
         subprocess.run(command, cwd=ROOT, check=True)
         for name in ('rate-limiter-redis.yaml', 'rate-limiter-counter-service-deployment.yaml',
                      'rate-limiter-plugin-envoyfilter.yaml'):
-            shutil.copyfile(Path(staging) / 'deploy/istio' / name, destination / name)
+            if standalone and name != 'rate-limiter-redis.yaml':
+                continue
+            shutil.copyfile(Path(staging) / 'deploy/istio' / name,
+                            destination / ('11-redis.yaml' if standalone else name))
+    if standalone:
+        destination = output
     shutil.copy2(ROOT / 'scripts/import-service-configs.sh', destination)
     wasm_dir = output / 'wasm'
     wasm_dir.mkdir()
@@ -440,6 +454,12 @@ def build_counter_image(args, image):
 
 
 def prepare_images(args, images):
+    if args.mode == 'envoy':
+        with tempfile.TemporaryDirectory(prefix='gateway-', dir=ROOT / 'dist') as staging:
+            for path in (WASM_FILE, RATE_LIMITER_WASM):
+                shutil.copyfile(path, Path(staging) / path.name)
+            run(['docker', 'build', '--platform', args.platform, '--network', args.build_network,
+                 '-f', 'deploy/standalone/Dockerfile', '-t', images['gateway'], staging], capture=False)
     for name in ('observer', 'consumer', 'usage-worker'):
         if name not in images:
             continue
@@ -479,22 +499,37 @@ def package(args):
     gateway_config = gateway_configuration(args)
     wasm_sha = checksum(WASM_FILE)
     limiter_sha = checksum(RATE_LIMITER_WASM)
-    labels = selector(args.gateway_label)
+    standalone = args.mode == 'envoy'
+    if standalone:
+        name, labels = standalone_envoy.pool_settings(args)
+        gateway_config['enabled'] = True
+        validate_config(gateway_config, release=True)
+    else:
+        if args.pool_name or args.model_label or args.model_namespace:
+            raise ValueError('池配置仅用于 --mode envoy')
+        labels = selector(args.gateway_label)
     tag = resolve_image_tag()
     images = {**{name: f'llm-token-stats-{name}:{tag}' for name in PROJECT_COMPONENTS},
               **RUNTIME_IMAGES}
+    components = PROJECT_COMPONENTS
+    if standalone:
+        images['gateway'] = f'llm-token-stats-envoy:{tag}'
+        components += ('gateway',)
     archived_images = images if args.include_dependency_images else {
-        name: images[name] for name in PROJECT_COMPONENTS}
+        name: images[name] for name in components}
     external_images = {name: image for name, image in images.items() if name not in archived_images}
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.metering-package-', dir=target.parent) as directory:
         output = Path(directory) / 'package'
         output.mkdir(mode=0o700)
-        render_manifests(args, images, output)
-        config_path = output / 'gateway-observer.json'
-        config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
-        render_gateway_filter(args, labels, config_path)
-        render_rate_limiter(args, labels, images, output)
+        if standalone:
+            render_manifests(args, images, output, (gateway_config, labels))
+        else:
+            render_manifests(args, images, output)
+            config_path = output / 'gateway-observer.json'
+            config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
+            render_gateway_filter(args, labels, config_path)
+        render_rate_limiter(args, {} if standalone else labels, images, output)
         # 配置、工作负载标签、Wasm 校验全部通过后，才构建镜像并导出。
         records = prepare_images(args, archived_images)
         (output / 'images').mkdir()
@@ -515,8 +550,17 @@ def package(args):
                     'accepted_request_hosts': gateway_config['accepted_request_hosts'],
                     'gateway_selector': labels, 'gateway_filter_name': args.envoyfilter_name,
                     'gateway_identity_source': 'node.metadata.NAMESPACE/NAME'}
+        if standalone:
+            for key in ('gateway_filter_name', 'rate_limiter_filter_name', 'gateway_selector'):
+                del manifest[key]
+            manifest.update(deploy_mode='envoy', gateway_namespace=args.namespace,
+                            gateway_identity_source='node.metadata.NAMESPACE/NAME or GATEWAY_POD_NAMESPACE/GATEWAY_POD_NAME',
+                            gateway_service=name, model_selector=labels, model_port=args.model_port,
+                            model_namespace=args.model_namespace or args.namespace,
+                            optional_manifests={'kafka': 'options/kafka'})
         (output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
-        shutil.copyfile(ROOT / 'docs/offline-deployment.md', output / 'README.md')
+        guide = 'standalone-deployment.md' if standalone else 'offline-deployment.md'
+        shutil.copyfile(ROOT / 'docs' / guide, output / 'README.md')
         files = sorted(path for path in output.rglob('*') if path.is_file())
         (output / 'SHA256SUMS').write_text(''.join(
             file_sha256(path) + '  ' + str(path.relative_to(output)) + '\n' for path in files))
@@ -526,6 +570,12 @@ def package(args):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--mode', choices=['istio', 'envoy'], default='istio')
+    p.add_argument('--pool-name', type=dns_name)
+    p.add_argument('--model-namespace', type=dns_name)
+    p.add_argument('--model-label', type=label, action='append', metavar='KEY=VALUE')
+    p.add_argument('--model-port', type=int, default=8000)
+    p.add_argument('--replicas', type=int, default=2)
     p.add_argument('--output', type=Path, default=ROOT / 'dist/package')
     p.add_argument('--namespace', type=dns_name, default='metering')
     p.add_argument('--rate-limiter-namespace', type=dns_name, help='限流服务命名空间，默认使用 --namespace')
@@ -545,7 +595,7 @@ def parser():
                    help='实际开始采集的北京时间日期；已有环境必须显式指定，不能从空分区推断')
     p.add_argument('--platform', choices=['linux/amd64', 'linux/arm64'], default='linux/amd64')
     p.add_argument('--include-dependency-images', action='store_true',
-                   help='同时归档 Kafka、Doris、Istio proxyv2 镜像；默认归档 Observer、Consumer、usage-worker')
+                   help='同时归档 Redis、Kafka、Doris 和 Istio 模式的 proxyv2。独立网关镜像始终随 envoy 包提供')
     p.add_argument('--build-network', default='host', help='Docker 构建网络，默认 host；可指定 default')
     p.add_argument('--observer-output-mode', choices=['doris'], default='doris',
                    help='基础清单使用 Doris 直写，Kafka 资源随包提供于 options/kafka')

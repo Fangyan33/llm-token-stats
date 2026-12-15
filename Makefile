@@ -4,6 +4,7 @@ GOPATH ?= /tmp/metering-go
 export GOCACHE GOMODCACHE GOPATH
 PROTOC ?= protoc
 PACKAGE_DIR ?= dist/package
+DEPLOY_MODE ?= istio
 ARCH ?= amd64
 OUTPUT_DIR ?= $(CURDIR)/dist
 .PHONY: build-rate-limiter counter-service test-rate-limiter
@@ -66,8 +67,12 @@ k8s-clean:
 	python3 scripts/cleanup_k8s_collection.py $(K8S_TEST_ARGS)
 manifest:
 	python3 scripts/collection_manifest.py
+.PHONY: k8s-test-standalone
+k8s-test-standalone:
+	python3 -u scripts/k8s_standalone.py --package "$(PACKAGE_DIR)"
+
 package: wasm
-	python3 scripts/package_distribution.py --output "$(PACKAGE_DIR)" $(PACKAGE_ARGS)
+	python3 scripts/package_distribution.py --mode "$(DEPLOY_MODE)" --output "$(PACKAGE_DIR)" $(PACKAGE_ARGS)
 
 capacity-build:
 	mkdir -p dist

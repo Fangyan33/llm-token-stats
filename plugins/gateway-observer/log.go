@@ -31,6 +31,13 @@ type wasmLogger struct {
 	dropped  int
 }
 
+func logLevelEnvironment() string {
+	value, ok := hostEnvironment("LOG_LEVEL")
+	if !ok {
+		return "invalid"
+	}
+	return value
+}
 func (r *root) initLogging() {
 	level, valid := logsafe.ParseLevel(logLevelEnvironment())
 	if level < logsafe.Info {

@@ -16,25 +16,26 @@ func loggingEnvironSizes(count, size *uint32) uint32
 //go:wasmimport wasi_snapshot_preview1 environ_get
 func loggingEnvironGet(pointers *uint32, buffer *byte) uint32
 
-func logLevelEnvironment() string {
+func hostEnvironment(key string) (string, bool) {
+	prefix := key + "="
 	var count, size uint32
 	if loggingEnvironSizes(&count, &size) != 0 {
-		return "invalid"
+		return "", false
 	}
 	if count == 0 {
-		return ""
+		return "", true
 	}
 	if count > 64 || size == 0 || size > 4096 {
-		return "invalid"
+		return "", false
 	}
 	pointers, buffer := make([]uint32, count), make([]byte, size)
 	if loggingEnvironGet(&pointers[0], &buffer[0]) != 0 {
-		return "invalid"
+		return "", false
 	}
 	base := uint32(uintptr(unsafe.Pointer(&buffer[0])))
 	for _, pointer := range pointers {
 		if pointer < base || pointer-base >= size {
-			return "invalid"
+			return "", false
 		}
 		value := buffer[pointer-base:]
 		end := 0
@@ -42,11 +43,11 @@ func logLevelEnvironment() string {
 			end++
 		}
 		if end == len(value) {
-			return "invalid"
+			return "", false
 		}
-		if strings.HasPrefix(string(value[:end]), "LOG_LEVEL=") {
-			return string(value[len("LOG_LEVEL="):end])
+		if strings.HasPrefix(string(value[:end]), prefix) {
+			return string(value[len(prefix):end]), true
 		}
 	}
-	return ""
+	return "", true
 }

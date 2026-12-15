@@ -70,3 +70,20 @@ func ParseUpstreamCluster(cluster, clusterDomain string) (service string, port i
 	}
 	return service, port, true
 }
+
+// PoolCluster reads the fixed Service identity from a standalone gateway VM.
+// Istio has no such VM configuration and resolves the cluster per request.
+func PoolCluster(size int, read func() ([]byte, error)) string {
+	if size <= 0 || size > 1024 {
+		return ""
+	}
+	b, err := read()
+	if err != nil {
+		return ""
+	}
+	cluster := string(b)
+	if _, _, ok := ParseUpstreamCluster(cluster, "cluster.local"); !ok {
+		return ""
+	}
+	return cluster
+}

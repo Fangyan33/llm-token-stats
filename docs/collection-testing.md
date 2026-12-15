@@ -4,11 +4,18 @@
 
 | 要验证的内容 | 入口 |
 | --- | --- |
+| 独立 Envoy 双池、标签摘除和故障放行 | [独立 Envoy 端到端测试](#独立-envoy-端到端测试) |
 | 网关部署、Wasm 加载故障、实际转发和数据链路 | [Kubernetes 端到端测试](#kubernetes-端到端测试) |
 | Service 端口并发限流、域名过滤和故障放行 | [并发限流 E2E](#并发限流-e2e) |
 | 本地回归、Observer 重启、200 QPS 与 RSS 增量 | [本地 Docker 回归与容量测试](#本地-docker-回归与容量测试) |
 | Doris 日/月汇总和任务恢复 | [独立 Doris 汇总集成测试](#独立-doris-汇总集成测试) |
 | 第三方 SDK 的 Wasm 回调和宿主行为 | [Proxy-Wasm Go SDK 端到端测试](#第三方-proxy-wasm-go-sdk-端到端测试16-项) |
+
+## 独立 Envoy 端到端测试
+
+先运行 `make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/envoy`，再执行 `make k8s-test-standalone PACKAGE_DIR=dist/envoy`。本机 Docker 需有 Redis、Doris 和 python:3.10-slim。脚本把镜像加载到 kind-kind（Kubernetes 1.22.17），创建隔离的 metering-wasm-envoy-* 命名空间并关闭注入，不使用 Istio、EPP 或推理 CRD。使用包内镜像和 Redis 清单，重新渲染两个测试池，缩短 Observer 刷新间隔，共享隔离的 Doris 和 Redis。
+
+核对真实模型响应与上游错误透传、跨副本并发拒绝及跨池隔离、摘除时 SSE 完成和空池恢复、Token 额度拒绝、Doris 用量入库、两个 Wasm 文件缺失或损坏时的真实转发、Redis 停机放行。每个用例需要独立的 `--- PASS` 记录。退出时自动删除本次命名空间，诊断保存在 `dist/e2e/<命名空间>/`。若进程被强制中断，按本次输出的名称执行 `kubectl --context kind-kind delete namespaces <命名空间>`。
 
 ## Kubernetes 端到端测试
 

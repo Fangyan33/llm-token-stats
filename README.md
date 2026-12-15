@@ -46,7 +46,8 @@ python3 scripts/local_collection.py stop
 
 ## 构建与部署
 
-- `make package` 生成离线包，默认 Doris 直写，包含并发限流和 Kafka 的可选清单。 [打包参数、发布及源码部署](docs/deployment.md)
+- `make package DEPLOY_MODE=envoy` 生成[独立 Envoy 部署包](docs/standalone-deployment.md)，使用标签选择模型实例，无需 Istio 和 EPP。
+- `make package` 默认使用 `DEPLOY_MODE=istio`，生成离线包，默认 Doris 直写，包含并发限流和 Kafka 的可选清单。 [打包参数、发布及源码部署](docs/deployment.md)
 - 解压后按包内 README 部署，再按启用的能力验证 Wasm 激活、业务转发、限流策略和事件入库。 [离线包部署手册](docs/offline-deployment.md)
 - 生产上线前按实际基础设施、版本、故障场景和容量要求完成验收。 [生产验收清单](docs/production-acceptance.md)
 

@@ -1,6 +1,8 @@
 # AI 网关构建、发布与源码部署
 
-统一发行包提供用量采集和可选的并发限流。目标网关、业务路由和鉴权由 Istio 环境提供。部署步骤见[离线包部署手册](offline-deployment.md)。
+使用 `make package DEPLOY_MODE=envoy` 生成[独立 Envoy 推理池](standalone-deployment.md)制品。后文介绍默认的 `DEPLOY_MODE=istio`。
+
+Istio 发行包提供用量采集和可选的并发限流。目标网关、业务路由和鉴权由 Istio 环境提供。部署步骤见[离线包部署手册](offline-deployment.md)。
 
 ## 编译与构建镜像
 

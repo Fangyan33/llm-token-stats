@@ -151,3 +151,20 @@ func TestRequestMetadataBudgetPreservesStart(t *testing.T) {
 		t.Fatal("optional budget handling")
 	}
 }
+
+func TestStandaloneGatewayIdentity(t *testing.T) {
+	t.Setenv("GATEWAY_POD_NAMESPACE", "metering")
+	t.Setenv("GATEWAY_POD_NAME", "gateway-1")
+	for _, tc := range []struct{ ns, name, want string }{
+		{"", "", "metering/gateway-1"}, {"istio", "gateway", "istio/gateway"},
+		{"partial", "", ""}, {"", "partial", ""}, {"bad/namespace", "bad", ""},
+	} {
+		if got := resolveGatewayIdentity(tc.ns, tc.name); got != tc.want {
+			t.Errorf("got %q want %q", got, tc.want)
+		}
+	}
+	t.Setenv("GATEWAY_POD_NAME", "bad/pod")
+	if resolveGatewayIdentity("", "") != "" {
+		t.Fatal("invalid identity accepted")
+	}
+}

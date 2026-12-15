@@ -10,6 +10,7 @@
 
 ## 拟实现或待评审
 
+- [独立 Envoy 推理服务池](standalone-inference-pool.md)
 - [Token 用量限流与配额](user-token-quota.md)
 - [独立 API Key Auth 服务](api-key-auth.md)
 - [计量平台、计费、账单和对账](token-metering-platform.md)

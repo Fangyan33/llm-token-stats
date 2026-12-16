@@ -22,12 +22,14 @@ flowchart LR
     Limiter -->|申请、续约和释放租约| Counter[Counter Service]
     Counter --> Redis
     Collector -. 有界 gRPC 观察流 .-> Observer
-    Observer --> Spool[本副本 PVC 上的 SQLite]
+    Observer --> Spool[本副本 SQLite]
     Spool -->|离线包默认直写| Doris
     Spool -->|可选 Kafka 输出| Kafka
     Kafka --> Consumer
     Consumer -->|Stream Load / SQL 确认可见性| Doris
 ```
+
+Istio 模式的 Observer 使用 PVC。[独立 Envoy 推理池](helm/standalone-envoy/README.md)使用 Pod 级 emptyDir，Pod 重建时未投递的数据会丢失。
 
 采集故障时业务继续转发。默认不读取请求正文，开启有界采集和字段选择后，选中的字段可随开始事件持久化。 [请求采集规格](docs/spec/request-collection.md)
 

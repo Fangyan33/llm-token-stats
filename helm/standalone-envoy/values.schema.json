@@ -27,25 +27,6 @@
         }
       }
     },
-    "external": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "host",
-        "port"
-      ],
-      "properties": {
-        "host": {
-          "type": "string",
-          "minLength": 1
-        },
-        "port": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535
-        }
-      }
-    },
     "label": {
       "type": "string",
       "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
@@ -69,7 +50,8 @@
     "resources",
     "node_selector",
     "tolerations",
-    "image_pull_secrets"
+    "image_pull_secrets",
+    "redis"
   ],
   "properties": {
     "replica_count": {
@@ -141,10 +123,51 @@
       }
     },
     "observer": {
-      "$ref": "#/definitions/external"
+      "type": "object",
+      "required": [
+        "image",
+        "resources",
+        "config_map",
+        "lookups_secret",
+        "doris_secret"
+      ],
+      "properties": {
+        "image": {
+          "$ref": "#/definitions/image"
+        },
+        "resources": {
+          "type": "object"
+        },
+        "config_map": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lookups_secret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "doris_secret": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
     },
     "counter_service": {
-      "$ref": "#/definitions/external"
+      "type": "object",
+      "required": [
+        "image",
+        "resources"
+      ],
+      "properties": {
+        "image": {
+          "$ref": "#/definitions/image"
+        },
+        "resources": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
     },
     "routing": {
       "type": "object",
@@ -158,6 +181,7 @@
       "properties": {
         "strategy": {
           "enum": [
+            "least_request",
             "round_robin",
             "running_requests",
             "context_length",
@@ -256,6 +280,35 @@
     },
     "image_pull_secrets": {
       "type": "array"
+    },
+    "redis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port",
+        "password_secret",
+        "password_key"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "password_secret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "password_key": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     }
   }
 }

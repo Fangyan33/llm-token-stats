@@ -99,6 +99,8 @@ class Suite:
     def deploy(self):
         args = bundle.parser().parse_args(['--mode', 'envoy', '--namespace', self.ns])
         args.enable_epp = self.epp
+        if self.epp:
+            self.apply(bundle.standalone_epp.shared_rbac(self.ns))
         configs = bundle.configurations(args)
         observer = configs[0]['data']
         cfg = json.loads(observer['observer.json'])

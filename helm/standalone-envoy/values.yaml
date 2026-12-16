@@ -2,7 +2,7 @@ replica_count: 2
 # 镜像须内置采集和限流 Wasm
 image:
   repository: llm-token-stats-envoy
-  tag: "14d5221a4282"
+  tag: "e1a3cad7f2e9"
   pull_policy: IfNotPresent
 service:
   port: 8080
@@ -11,13 +11,33 @@ upstream:
   # 空映射使用 sfe-inference-pool=<release 名>，非空时整体替换
   selector: {}
 
-# 已有公共服务，跨命名空间可填完整域名
+# 每个网关 Pod 内的两个配套容器，引用同命名空间的公共配置和凭据
 observer:
-  host: llm-token-stats-observer
-  port: 9090
+  image:
+    repository: llm-token-stats-observer
+    tag: "e1a3cad7f2e9"
+    pull_policy: IfNotPresent
+  config_map: llm-token-stats-observer
+  lookups_secret: llm-token-stats-observer-lookups
+  doris_secret: llm-token-stats-observer-doris
+  resources:
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
 counter_service:
-  host: rate-limiter-counter-service
-  port: 8080
+  image:
+    repository: llm-token-stats-counter-service
+    tag: "e1a3cad7f2e9"
+    pull_policy: IfNotPresent
+  resources: {}
+redis:
+  host: rate-limiter-redis
+  port: 6379
+  password_secret: rate-limiter-redis-secret
+  password_key: redis-password
 
 epp:
   image:
@@ -29,8 +49,8 @@ epp:
   resources: {}
 
 routing:
-  # round_robin / running_requests / context_length / weighted
-  strategy: round_robin
+  # least_request（与独立发行包一致） / round_robin / running_requests / context_length / weighted
+  strategy: least_request
   context_length:
     label: llm-d.ai/context-length-range
   weights:

@@ -15,7 +15,7 @@
                  Envoy ─────────────────────────────────────────→ 选定的推理 Pod
 ```
 
-- 网关建议用 StatefulSet，每个 Observer 使用独立的 SQLite PVC。采集与限流 Wasm 在 Envoy 内运行，分别通过本机 gRPC 和 HTTP 调用本副本服务。各池共用 Redis 与 Doris，保留 Observer 直写和已有 Kafka 链路。
+- 网关使用 StatefulSet，每个 Observer 用独立的 emptyDir 保存 SQLite，Pod 重建时未投递数据会丢失。采集与限流 Wasm 在 Envoy 内运行，分别通过本机 gRPC 和 HTTP 调用本副本服务。各池共用 Redis 与 Doris，保留 Observer 直写和已有 Kafka 链路。
 - 同池所有 Envoy 使用同一活跃 EPP，网关扩缩容不改变队列数。首版建议单副本 EPP Deployment 配合 Recreate，更新期间走回退。EPP Service 只选择本池就绪 EPP。单副本不保证故障切换或网络分区下的严格互斥。引入热备时须验证旧主停止接收存量 gRPC 连接上的新调用。
 - EPP 的排队与调度状态在进程内。共享 Redis 不恢复队列。入口并发租约覆盖排队及执行，允许的排队时间必须小于代理和调用方的剩余超时预算。禁止自动重放已下发的请求或驱逐在途 SSE。
 

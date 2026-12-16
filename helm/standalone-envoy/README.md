@@ -1,29 +1,33 @@
 # 独立 Envoy 推理池
 
-每个 Helm release 部署一个入口 Service、无状态 Envoy Deployment、配置和一个用于发现就绪模型 Pod 的 Headless Service。智能选址或优先级排队会额外部署池内单活 EPP。所有资源均在 release 命名空间内，入口名称等于 release 名。请为每个 release 预留同名及带 `-models`、`-epp` 后缀的资源名。
+每个 release 部署独立发行包 `01_application/40-applications.yaml` 中的整套推理池。入口 Service、ConfigMap 和 StatefulSet 使用 release 名，两个 Headless Service 分别带 `-headless` 和 `-models` 后缀。每个 Pod 运行 Envoy、Observer 和 Counter Service，默认两个副本。智能选址或优先级排队额外部署带 `-epp` 后缀的单活 EPP。所有对象均在 release 命名空间内。
 
 ## 安装
 
-使用 Helm 3，先准备命名空间、模型 Pod 和公共服务。默认使用参考发行包的本地镜像，节点须已导入镜像或在 values 中指定可拉取的仓库与 tag。Envoy 镜像需包含两个 Wasm。EPP 使用已有的 `sfe-inference-epp` 账号，需在本命名空间有 Pod 的 get、list、watch 权限。纯轮询无需该账号。
+使用 Helm 3，预先在目标命名空间准备独立 Envoy 发行包的公共资源，详见[独立部署手册](../../docs/standalone-deployment.md)。Chart 代替 40-applications.yaml，不要对同一池同时应用两者。
+
+- 先部署公共 Redis 和 Doris，并应用 `01_application/20-config.yaml`。确保命名空间及依赖地址正确。默认引用 ConfigMap `llm-token-stats-observer`（键 observer.json，监听 127.0.0.1:9090）及 Secret `llm-token-stats-observer-doris`，可选引用 `llm-token-stats-observer-lookups` 和 `rate-limiter-redis-secret`。
+- 将发行包的三个项目镜像导入节点或分别设置 image、observer.image、counter_service.image 的 repository 和 tag。Envoy 镜像需包含两个 Wasm。
+- 启用 EPP 前准备 EPP 镜像，在目标命名空间应用独立发行包的 `01_application/10-rbac.yaml` 创建 ServiceAccount `sfe-inference-epp`，账号应具备本命名空间 Pod 的 get、list、watch 权限。
 
 从仓库根目录执行以下命令。
 
 ```sh
 kubectl -n ai label pod model-0 model-1 sfe-inference-pool=deepseek
-helm upgrade --install deepseek helm/standalone-envoy -n ai \
-  -f helm/standalone-envoy/examples/running_requests.yaml
-kubectl -n ai get endpoints deepseek deepseek-models deepseek-epp
+helm upgrade --install deepseek helm/standalone-envoy -n ai
+kubectl -n ai rollout status statefulset/deepseek
+kubectl -n ai get endpoints deepseek deepseek-models deepseek-headless
 ```
 
-默认入口为 `deepseek.ai.svc.cluster.local:8080`，上游端口为 8000。两个 Wasm 的业务身份为 `ai/deepseek` 和入口 Service 端口。公共 Observer 和 Counter Service 默认在同一命名空间，跨命名空间时可以使用下面的覆盖文件。单段主机名按本命名空间的 cluster.local 服务解析，带点地址直接交给 DNS。
+默认入口为 `deepseek.ai.svc.cluster.local:8080`，上游端口为 8000。两个 Wasm 的业务身份为 `ai/deepseek` 和入口 Service 端口。以下示例修改公共配置引用和上游选择器。
 
 ```yaml
 observer:
-  host: llm-token-stats-observer.metering.svc.cluster.local.
-  port: 9090
-counter_service:
-  host: rate-limiter-counter-service.limits.svc.cluster.local.
-  port: 8080
+  config_map: shared-observer
+  doris_secret: shared-observer-doris
+redis:
+  host: rate-limiter-redis.limits.svc.cluster.local
+  port: 6379
 upstream:
   selector:
     app: vllm
@@ -34,11 +38,16 @@ epp:
 
 非空选择器整体替换默认标签，要求同时满足所有键值。标签值使用字符串。Chart 不安装模型、公共服务、凭据、存储或 RBAC。卸载使用 `helm uninstall deepseek -n ai`。
 
+### 本地存储和升级
+
+Observer 将 SQLite 写入每个 Pod 自己的 emptyDir，不创建 PVC。容器重启时保留，Pod 删除或滚动更新会清空本地数据。升级前请排空未投递记录。旧版带 PVC 的 StatefulSet 需要重建，旧 PVC 请在确认数据后另行处理。由旧 Chart 的单容器 Deployment 迁移时，先准备好公共配置和 Secret，建议通过新 release 验证并切流。
+
 ## 选址策略
 
 | routing.strategy | 行为 |
 |---|---|
-| round_robin | 默认由 Envoy 轮询。开启排队后由 EPP 对同分候选轮询 |
+| least_request | 默认与发行包一致，按 Envoy 本地活跃请求数选择实例。开启排队后仍由 Envoy 选址 |
+| round_robin | 由 Envoy 轮询。开启排队后由 EPP 对同分候选轮询 |
 | running_requests | 从模型推理端口的 HTTP /metrics 读取 vllm:num_requests_running，运行请求较少的实例得分高 |
 | context_length | 根据估算输入 Token 数和模型 Pod 上的 llm-d.ai/context-length-range 标签过滤并评分 |
 | weighted | 上下文范围过滤后按上下文匹配分和运行请求数得分加权求和，最高分胜出，同分轮询 |
@@ -63,11 +72,11 @@ routing:
 
 只允许可信入口访问启用排队的网关。入口必须清除客户端自带的调度头，认证后写入 `x-inference-tier` 和 `x-llm-d-inference-fairness-id`（脱敏的 Key 身份），并防止绕过入口直连。缺失或未知等级使用 standard，缺失身份使用公共身份。等级值必须互异，数值越大越先出队。同级按身份轮询，同一身份先进先出。已运行的请求不被抢占。多个网关同时获得选址结果时，网络时延可能影响模型接收顺序。
 
-开启排队会为 llm-d-router v1.1.0 启用实验插件 qos-contract。EPP 对每个实例取等待数与阈值之比、KV 缓存使用率与阈值之比中的较大值，再按池内实例求平均。默认使用 vllm:num_requests_waiting 和 vllm:kv_cache_usage_perc，阈值分别为 5 和 0.8。指标缺失或过期可能导致等待。默认排队上限为 500 个请求、1 GiB 和 10 秒，内存用量还包括 Envoy 正文副本等开销。队列满、超时或调度失败时直接回退池内轮询，回退请求可能先于排队请求到达模型。
+开启排队会为 llm-d-router v1.1.0 启用实验插件 qos-contract。EPP 对每个实例取等待数与阈值之比、KV 缓存使用率与阈值之比中的较大值，再按池内实例求平均。默认使用 vllm:num_requests_waiting 和 vllm:kv_cache_usage_perc，阈值分别为 5 和 0.8。指标缺失或过期可能导致等待。默认排队上限为 500 个请求、1 GiB 和 10 秒，内存用量还包括 Envoy 正文副本等开销。队列满、超时或调度失败时回退池内原生策略，回退请求可能先于排队请求到达模型。
 
-选址仅覆盖带 Content-Length、非空、未压缩、最多 8 MiB 的 POST 请求，路径为 /v1/chat/completions、/v1/completions、/v1/embeddings、/v1/responses。其余请求直接轮询。仅在可信网络使用，EPP 收到正文副本，不接收 API Key 请求头。模型侧不接收调度控制头。EPP 不转发业务，实际请求只下发一次。池内实例须能互相兜底，硬性隔离请分池。空池由 Envoy 返回 503。
+选址仅覆盖带 Content-Length、非空、未压缩、最多 8 MiB 的 POST 请求，路径为 /v1/chat/completions、/v1/completions、/v1/embeddings、/v1/responses。其余请求使用池内原生策略（least_request 使用最少请求，其余使用轮询）。仅在可信网络使用，EPP 收到正文副本，不接收 API Key 请求头。启用 EPP 时模型侧不接收调度控制头。EPP 不转发业务，实际请求只下发一次。池内实例须能互相兜底，硬性隔离请分池。空池由 Envoy 返回 503。
 
-采集与限流通过独立 ECDS 加载，加载失败使用 Lua 透传。采集 gRPC 经过 Envoy 内部回环 TCP 监听器，避免远端 DNS 无成员时直接影响 Wasm 开流。公共服务故障放行，正常策略拒绝保留 429。就绪探针只检查监听端口，部署后还应检查 Wasm 加载日志、实际采集事件、限流和模型命中情况。
+采集与限流通过独立 ECDS 加载，加载失败使用 Lua 透传。Envoy 在 Pod 内通过 127.0.0.1:9090 连接 Observer，通过 127.0.0.1:8081 连接 Counter Service。依赖故障放行，正常策略拒绝保留 429。就绪探针只检查监听端口，部署后还应检查 Wasm 加载日志、实际采集事件、限流和模型命中情况。
 
 ## 验证
 

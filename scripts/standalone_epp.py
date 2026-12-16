@@ -6,6 +6,26 @@ from yaml_block import yaml_block
 IMAGE = 'ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0'
 GRPC = 9002
 HEALTH = 9003
+SHARED_ACCOUNT = 'sfe-inference-epp'
+
+
+def pod_access(namespace, models, account, role, binding):
+    group = 'rbac.authorization.k8s.io'
+    return [
+        {'apiVersion': 'v1', 'kind': 'ServiceAccount',
+         'metadata': {'name': account, 'namespace': namespace}},
+        {'apiVersion': group + '/v1', 'kind': 'Role',
+         'metadata': {'name': role, 'namespace': models},
+         'rules': [{'apiGroups': [''], 'resources': ['pods'], 'verbs': ['get', 'list', 'watch']}]},
+        {'apiVersion': group + '/v1', 'kind': 'RoleBinding',
+         'metadata': {'name': binding, 'namespace': models},
+         'subjects': [{'kind': 'ServiceAccount', 'name': account, 'namespace': namespace}],
+         'roleRef': {'apiGroup': group, 'kind': 'Role', 'name': role}},
+    ]
+
+
+def shared_rbac(namespace):
+    return pod_access(namespace, namespace, SHARED_ACCOUNT, SHARED_ACCOUNT, 'sfe-inference-ep')
 
 
 def resources(args, pool, selector, image):
@@ -15,15 +35,17 @@ def resources(args, pool, selector, image):
     labels = {'app': name}
     if models == namespace and set(selector.items()) <= set(labels.items()):
         raise ValueError('模型选择器不能选中 EPP 自身')
-    # Different gateway namespaces can share a model namespace and a pool name.
-    role = name + '-' + hashlib.sha256(namespace.encode()).hexdigest()[:8]
-    rbac = 'rbac.authorization.k8s.io'
+    # Cross-namespace pools keep dedicated identities to avoid sharing access to other namespaces.
+    account = SHARED_ACCOUNT
+    access = []
+    if models != namespace:
+        account = name
+        role = name + '-' + hashlib.sha256(namespace.encode()).hexdigest()[:8]
+        access = pod_access(namespace, models, account, role, role)
 
     def obj(kind, **fields):
-        access = kind in ('Role', 'RoleBinding')
-        return {'apiVersion': rbac + '/v1' if access else 'v1', 'kind': kind,
-                'metadata': {'name': role if access else name,
-                             'namespace': models if access else namespace}, **fields}
+        return {'apiVersion': 'v1', 'kind': kind,
+                'metadata': {'name': name, 'namespace': namespace}, **fields}
 
     flags = [
         '--endpoint-selector=' + ','.join(f'{k}={v}' for k, v in sorted(selector.items())),
@@ -44,17 +66,13 @@ def resources(args, pool, selector, image):
     template = {'metadata': {'labels': labels, 'annotations': {
         'sidecar.istio.io/inject': 'false',
         'checksum/config': hashlib.sha256(config.encode()).hexdigest()}},
-        'spec': {'serviceAccountName': name, 'containers': [container],
+        'spec': {'serviceAccountName': account, 'containers': [container],
                  'volumes': [{'name': 'plugins', 'configMap': {'name': name}}]}}
     deployment = obj('Deployment', spec={
         'replicas': 1, 'strategy': {'type': 'Recreate'},
         'selector': {'matchLabels': labels}, 'template': template})
     deployment['apiVersion'] = 'apps/v1'
-    return [
-        obj('ServiceAccount'),
-        obj('Role', rules=[{'apiGroups': [''], 'resources': ['pods'], 'verbs': ['get', 'list', 'watch']}]),
-        obj('RoleBinding', subjects=[{'kind': 'ServiceAccount', 'name': name, 'namespace': namespace}],
-            roleRef={'apiGroup': rbac, 'kind': 'Role', 'name': role}),
+    return access + [
         obj('ConfigMap', data={'plugins.yaml': config}),
         obj('Service', spec={'selector': labels, 'ports': [
             {'name': 'grpc', 'port': GRPC, 'targetPort': GRPC},

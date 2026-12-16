@@ -7,7 +7,7 @@
 {{- end }}
 {{- range $component := list "envoy" "epp" }}
 {{- $epp := eq $component "epp" }}
-{{- if or (not $epp) $v.routing.priority_queue.enabled (ne $v.routing.strategy "round_robin") }}
+{{- if or (not $epp) (include "pool.epp" $) }}
 {{- $name := ternary (printf "%s-epp" $pool) $pool $epp }}
 {{- $settings := ternary $v.epp $v $epp }}
 {{- $labels := dict "app.kubernetes.io/instance" $pool "app.kubernetes.io/component" $component }}
@@ -31,16 +31,37 @@ spec:
       port: {{ $v.service.port }}
       targetPort: 8080
     {{- end }}
+{{- if not $epp }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $pool }}-headless
+  namespace: {{ $.Release.Namespace | quote }}
+spec:
+  clusterIP: None
+  selector:
+    {{- toYaml $labels | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $v.service.port }}
+      targetPort: 8080
+{{- end }}
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ ternary "Deployment" "StatefulSet" $epp }}
 metadata:
   name: {{ $name | quote }}
   namespace: {{ $.Release.Namespace | quote }}
 spec:
   replicas: {{ ternary 1 $v.replica_count $epp }}
+  {{- if $epp }}
   strategy:
-    type: {{ ternary "Recreate" "RollingUpdate" $epp }}
+    type: Recreate
+  {{- else }}
+  serviceName: {{ $pool }}-headless
+  podManagementPolicy: Parallel
+  {{- end }}
   selector:
     matchLabels:
       {{- toYaml $labels | nindent 6 }}
@@ -55,6 +76,8 @@ spec:
       {{- if $epp }}
       serviceAccountName: {{ $v.epp.service_account_name | quote }}
       {{- else }}
+      securityContext:
+        fsGroup: 65532
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
       {{- end }}
@@ -129,7 +152,17 @@ spec:
             - name: config
               mountPath: {{ ternary "/config" "/etc/llm-gateway" $epp }}
               readOnly: true
+        {{- if not $epp }}
+        {{- include "pool.sidecars" $ | nindent 8 }}
+        {{- end }}
       volumes:
+        {{- if not $epp }}
+        - name: observer-config
+          configMap:
+            name: {{ $v.observer.config_map | quote }}
+        - name: llm-token-stats-spool
+          emptyDir: {}
+        {{- end }}
         - name: config
           configMap:
             name: {{ $name | quote }}

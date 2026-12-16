@@ -125,9 +125,8 @@ def resources(args, images, workload, config, labels):
     template = spec['template']
     pod = template['spec']
     obs = pod['containers'][0]
-    # Reuse Observer's PVC, credentials and spool mount. Rebind its labels
-    # and governing service to this pool instead of creating an Observer service.
-    headless = configure(workload, entry, args.observer_storage, args.storage_class)
+    # SQLite survives container restarts only for the lifetime of this pool Pod.
+    headless = configure(workload, entry, size=None)
     obs.pop('readinessProbe')
     obs['ports'] = [p for p in obs['ports'] if p['name'] == 'health']
     pod.update(automountServiceAccountToken=False, terminationGracePeriodSeconds=90)

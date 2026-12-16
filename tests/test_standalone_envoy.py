@@ -37,8 +37,10 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual([c['name'] for c in pod['containers']], ['envoy', 'observer', 'counter-service'])
         self.assertNotIn('readinessProbe', obs)
         self.assertNotIn('readinessProbe', counter)
-        self.assertIn(sts['spec']['volumeClaimTemplates'][0]['metadata']['name'],
-                      [v['name'] for v in obs['volumeMounts']])
+        self.assertNotIn('volumeClaimTemplates', sts['spec'])
+        self.assertIn({'name': 'llm-token-stats-spool', 'emptyDir': {}}, pod['volumes'])
+        self.assertIn({'name': 'llm-token-stats-spool', 'mountPath': '/var/lib/llm-token-stats/observer'},
+                      obs['volumeMounts'])
         self.assertIn('$(GATEWAY_POD_NAME)', envoy['args'][-1])
         files = cm['data']
         static = decode_yaml(files['envoy.yaml'])['static_resources']
@@ -93,7 +95,7 @@ class StandaloneTests(unittest.TestCase):
 
         for options in ([], ['--include-dependency-images'], ['--enable-epp']):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
-                args = package.parser().parse_args(['--mode', 'envoy', '--output', directory, *options])
+                args = package.parser().parse_args(['--mode', 'envoy', '--namespace', 'custom', '--output', directory, *options])
                 with (patch.object(package, 'checksum', return_value='sha'),
                       patch.object(package, 'resolve_image_tag', return_value='test'),
                       patch.object(package, 'render_gateway_filter') as istio,
@@ -111,6 +113,22 @@ class StandaloneTests(unittest.TestCase):
                 self.assertNotIn('istio/', json.dumps(manifest))
                 self.assertFalse((args.output / '03_envoyfilter').exists())
                 rendered = (args.output / '01_application/40-applications.yaml').read_text()
+                rbac = (args.output / '01_application/10-rbac.yaml').read_text()
+                sa, role, binding = map(decode_yaml, rbac.split('\n---\n'))
+                account = 'sfe-inference-epp'
+                for obj, kind, name in [(sa, 'ServiceAccount', account), (role, 'Role', account),
+                                        (binding, 'RoleBinding', 'sfe-inference-ep')]:
+                    self.assertEqual(obj['kind'], kind)
+                    self.assertEqual(obj['metadata'], {'namespace': 'custom', 'name': name})
+                self.assertEqual(role['rules'], [{'apiGroups': [''], 'resources': ['pods'],
+                                                  'verbs': ['get', 'list', 'watch']}])
+                self.assertEqual(binding['subjects'], [{'kind': 'ServiceAccount', 'name': account,
+                                                        'namespace': 'custom'}])
+                self.assertEqual(binding['roleRef'], {'apiGroup': 'rbac.authorization.k8s.io',
+                                                      'kind': 'Role', 'name': account})
+                self.assertNotIn('kind: Role', rendered)
+                self.assertNotIn('kind: ServiceAccount', rendered)
+                self.assertEqual('serviceAccountName: sfe-inference-epp' in rendered, '--enable-epp' in options)
                 self.assertNotIn('EnvoyFilter', rendered)
                 self.assertNotIn(r'\n', rendered)
                 self.assertIn('value: |\n', rendered)

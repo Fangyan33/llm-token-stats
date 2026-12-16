@@ -1,4 +1,4 @@
-"""Render the Observer's stable per-replica spool volume."""
+"""Render the Observer's per-replica spool volume."""
 from copy import deepcopy
 
 CLAIM = 'llm-token-stats-spool'
@@ -11,10 +11,14 @@ def configure(workload, service, size, storage_class=None):
     workload['kind'] = 'StatefulSet'
     spec = workload['spec']
     spec.update(serviceName=name + '-headless', selector={'matchLabels': labels})
-    claim = {'accessModes': ['ReadWriteOnce'], 'resources': {'requests': {'storage': size}}}
-    if storage_class is not None:
-        claim['storageClassName'] = storage_class
-    spec['volumeClaimTemplates'] = [{'metadata': {'name': CLAIM}, 'spec': claim}]
+    pod = spec['template']['spec']
+    if size is None:
+        pod.setdefault('volumes', []).append({'name': CLAIM, 'emptyDir': {}})
+    else:
+        claim = {'accessModes': ['ReadWriteOnce'], 'resources': {'requests': {'storage': size}}}
+        if storage_class is not None:
+            claim['storageClassName'] = storage_class
+        spec['volumeClaimTemplates'] = [{'metadata': {'name': CLAIM}, 'spec': claim}]
     template = spec['template']
     template['metadata']['labels'].update(labels)
     template['spec'].setdefault('securityContext', {})['fsGroup'] = 65532

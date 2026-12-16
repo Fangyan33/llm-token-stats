@@ -360,6 +360,8 @@ def render_manifests(args, images, output, pool=None):
         'apiVersion': 'v1', 'kind': 'Namespace',
         'metadata': {'name': ns, 'labels': {'istio-injection': 'disabled'}}}])
     apps = applications(args, images)
+    if args.mode == 'envoy':
+        write_yaml(app / '10-rbac.yaml', standalone_epp.shared_rbac(ns))
     if pool:
         config, labels = pool
         apps = standalone_envoy.resources(args, images, apps[0], config, labels)
@@ -589,7 +591,7 @@ def parser():
     p.add_argument('--build-network', default='host', help='Docker 构建网络，默认 host；可指定 default')
     p.add_argument('--observer-output-mode', choices=['doris'], default='doris',
                    help='基础清单使用 Doris 直写，Kafka 资源随包提供于 options/kafka')
-    p.add_argument('--observer-storage', default='20Gi')
+    p.add_argument('--observer-storage', default='20Gi', help='仅 Istio 模式的 Observer PVC 大小')
     p.add_argument('--storage-class', help='省略时使用目标集群默认 StorageClass；空串表示手工绑定 PV')
     p.add_argument('--kafka-storage', default='10Gi')
     p.add_argument('--doris-fe-storage', default='10Gi')

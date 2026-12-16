@@ -11,10 +11,6 @@
 {{- toYaml $selector -}}
 {{- end -}}
 
-{{- define "pool.host" -}}
-{{- if contains "." .host -}}
-{{ .host | quote }}
-{{- else -}}
-{{ printf "%s.%s.svc.cluster.local." .host .namespace | quote }}
-{{- end -}}
+{{- define "pool.epp" -}}
+{{- if or .Values.routing.priority_queue.enabled (has .Values.routing.strategy (list "running_requests" "context_length" "weighted")) -}}true{{- end -}}
 {{- end -}}

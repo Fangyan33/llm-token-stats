@@ -15,7 +15,7 @@ make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/envoy \
 
 ## 首次部署
 
-以下命令按默认池 default、命名空间 metering 编写。示例单节点 Doris 仅用于新环境，已有 Redis 和 Doris 时请复用原服务和 Secret，核对地址、库名、账号和表结构，跳过对应的基础设施与初始化步骤。不要覆盖既有凭据。网关及共享服务放在同一命名空间，模型可在另一个已存在的命名空间。存储需提供默认 StorageClass 或通过 --storage-class 指定。
+以下命令按默认池 default、命名空间 metering 编写。示例单节点 Doris 仅用于新环境，已有 Redis 和 Doris 时请复用原服务和 Secret，核对地址、库名、账号和表结构，跳过对应的基础设施与初始化步骤。不要覆盖既有凭据。网关及共享服务放在同一命名空间，模型可在另一个已存在的命名空间。Doris、Redis 等持久化存储需提供默认 StorageClass 或通过 --storage-class 指定。
 
 ```sh
 kubectl apply -f 00_nstruction/00-namespace.yaml
@@ -26,13 +26,16 @@ kubectl apply -f 00_nstruction/11-redis.yaml
 kubectl apply -f 00_nstruction/20-doris-migrations.yaml
 kubectl apply -f 00_nstruction/30-doris-init.yaml
 kubectl -n metering wait --for=condition=complete job/llm-token-stats-doris-init --timeout=20m
+kubectl apply -f 01_application/10-rbac.yaml
 kubectl apply -f 01_application/20-config.yaml
 kubectl apply -f 01_application/40-applications.yaml
 kubectl apply -f 01_application/50-usage-worker.yaml
 kubectl -n metering rollout status statefulset/llm-token-stats-pool-default
 ```
 
-默认 Observer 本地 SQLite 落盘后直写 Doris。切换 Kafka 前先部署 options/kafka 的 10 至 40 清单并确认 Kafka 初始化完成、Consumer 就绪，再应用 50-observer.yaml 并重启使用该配置的所有池。不同池复用同一组 Redis、Doris 和 Observer 连接配置。新增池时使用唯一 --pool-name，只部署新包的 01_application/40-applications.yaml。保留各副本 PVC，升级时用新镜像版本，配置变更后滚动重启 StatefulSet。
+默认 Observer 本地 SQLite 落盘后直写 Doris。切换 Kafka 前先部署 options/kafka 的 10 至 40 清单并确认 Kafka 初始化完成、Consumer 就绪，再应用 50-observer.yaml 并重启使用该配置的所有池。不同池复用同一组 Redis、Doris 和 Observer 连接配置。新增池时使用唯一 --pool-name，只部署新包的 01_application/40-applications.yaml。推理池 StatefulSet 不申请 PVC，Observer 的 SQLite 使用每个 Pod 独立的 emptyDir，--observer-storage 仅用于 Istio 模式。容器重启保留文件，Pod 删除、重建或滚动升级会丢失尚未投递的记录。
+
+旧版带 volumeClaimTemplates 的 StatefulSet 无法原地移除该字段。建议先部署新池并切换流量，等待旧池请求结束、积压投递完成后再下线。需要沿用原名时，在维护窗口排空后重建 StatefulSet。旧 PVC 不会被新 Pod 使用，单独确认数据后再处理。
 
 ## 成员管理与验证
 
@@ -67,7 +70,7 @@ make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp \
   PACKAGE_ARGS='--enable-epp --pool-name deepseek --model-namespace ai --model-label inference-pool=deepseek --model-port 8000 --replicas 2'
 ```
 
-沿用上面的首次部署步骤。40-applications.yaml 同时包含调度配置、EPP 及其权限，目标命名空间 ai 需要预先存在。网关使用同一池内 Service 访问一个 Recreate 单副本 EPP。只有 EPP 的 ServiceAccount 需要目标命名空间的 Pod get/list/watch 权限。EPP 使用明文 gRPC 并接收推理请求正文副本，限可信网络使用。Kubernetes 1.22 使用 TCP 就绪探针，Envoy 另做 gRPC 健康检查。确认 Pod Ready 后再核对实际选址。
+沿用上面的首次部署步骤。独立包始终生成 10-rbac.yaml。同命名空间的 EPP 共用其中的 ServiceAccount 和 Role `sfe-inference-epp`，RoleBinding 为 `sfe-inference-ep`，每个网关命名空间只需应用一次。跨命名空间时，40-applications.yaml 另含池专属账号和权限，目标命名空间 ai 需要预先存在。网关使用同一池内 Service 访问一个 Recreate 单副本 EPP。只有 EPP 的 ServiceAccount 需要目标命名空间的 Pod get/list/watch 权限。EPP 使用明文 gRPC 并接收推理请求正文副本，限可信网络使用。Kubernetes 1.22 使用 TCP 就绪探针，Envoy 另做 gRPC 健康检查。确认 Pod Ready 后再核对实际选址。
 
 ```sh
 kubectl -n metering rollout status deployment/llm-token-stats-pool-deepseek-epp
@@ -82,7 +85,7 @@ Envoy 只为具有 Content-Length、未压缩、非空且不超过 8 MiB 的 POS
 
 2 秒内未获得有效选址、EPP 主动报错、目标不在 DNS 成员中或 EPP 不可用时，使用相同池内的负载均衡。模型请求至多下发一次。实例必须可安全互相兜底，标签范围不提供硬隔离。需要硬性模型授权或上下文隔离时请分池。优先级、Flow Control 排队和依赖真实响应的调度插件未开启。
 
-关闭时使用相同参数去掉 --enable-epp，重新打包并应用新的 40-applications.yaml。等待网关滚动完成，再从旧清单中只删除该池的 EPP Deployment、Service、ConfigMap、ServiceAccount 和模型命名空间中的 RoleBinding、Role。不要删除共用基础设施、模型 Service 或网关 PVC。
+关闭时使用相同参数去掉 --enable-epp，重新打包并应用新的 40-applications.yaml。等待网关滚动完成，再从旧清单中只删除该池的 EPP Deployment、Service、ConfigMap、ServiceAccount 和模型命名空间中的 RoleBinding、Role。保留 10-rbac.yaml 的公共账号和授权，不要删除共用基础设施、模型 Service 或旧版网关 PVC。
 
 ## 配额管理脚本
 

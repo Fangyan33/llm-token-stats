@@ -1,4 +1,4 @@
-{{- if or .Values.routing.priority_queue.enabled (ne .Values.routing.strategy "round_robin") }}
+{{- if include "pool.epp" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

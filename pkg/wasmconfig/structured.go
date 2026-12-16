@@ -1,21 +1,21 @@
-package gatewayconfig
+package wasmconfig
 
 import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
-	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"math"
 	"unicode/utf8"
 
+	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	w "github.com/Fangyan33/llm-token-stats/pkg/observationwire"
 )
 
 var errConfiguration = configdiag.New("config_invalid", "$", "invalid_struct", "valid bounded protobuf Struct", nil)
 
-// configurationJSON accepts legacy strict JSON or Envoy's binary protobuf Struct.
+// ConfigurationJSON accepts legacy strict JSON or Envoy's binary protobuf Struct.
 // The wire decoder is bounded and reflection-free; malformed input never panics.
-func configurationJSON(b []byte) ([]byte, error) {
+func ConfigurationJSON(b []byte) ([]byte, error) {
 	if len(b) > 65536 {
 		r := &configdiag.Report{}
 		r.Number(int64(len(b)), 0, 65536, "config_invalid", "$")

@@ -170,7 +170,7 @@ revoke(hash):
 
 ## 6. 验收清单
 
-以下均为待执行用例。实现后将可运行的用例名称与选择方式合并到[测试手册](../../collection-testing.md)，实测数据单独放入 docs/verification/。
+以下均为待执行用例。实现后将可运行的用例名称与选择方式合并到[测试手册](../../testing-guide.md)，实测数据单独放入 docs/verification/。
 
 | 编号 | 场景 | 必须验证 |
 | --- | --- | --- |

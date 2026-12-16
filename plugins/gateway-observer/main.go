@@ -29,8 +29,7 @@ type vm struct {
 	poolCluster string
 }
 
-// Standalone Envoy can omit cluster_name before routing. Only the trusted
-// VM configuration can supply the fixed upstream of this single-pool proxy.
+// A standalone VM uses its fixed entry Service regardless of the route cluster.
 func (v *vm) OnVMStart(size int) types.OnVMStartStatus {
 	v.poolCluster = upstreamservice.PoolCluster(size, proxywasm.GetVMConfiguration)
 	return types.OnVMStartStatusOK
@@ -946,9 +945,12 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 	}
 	var upstream string
 	started := now.UnixMilli()
-	routeCluster := property("cluster_name")
-	if routeCluster == "" && h.root != nil && h.root.vm != nil {
+	var routeCluster string
+	if h.root != nil && h.root.vm != nil {
 		routeCluster = h.root.vm.poolCluster
+	}
+	if routeCluster == "" {
+		routeCluster = property("cluster_name")
 	}
 	requestTime, _ := proxywasm.GetProperty([]string{"request", "time"})
 	if len(requestTime) == 8 && len(routeCluster) > 0 && len(routeCluster) <= 1024 && utf8.ValidString(routeCluster) {

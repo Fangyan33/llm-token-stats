@@ -100,13 +100,13 @@ Start 的 quota_identity 仅包含 api_key_hash、user_id；upstream_cluster 由
 
 ## 7. 交付及验证
 
-开发执行完整 make test（含 race），构建 Wasm ABI。隔离 kind-kind 顺序运行并发专项和 coexistence --quota-management-only，后者分别验证 Doris 直写及 Kafka 模式；此选择器不等于完整 coexistence 热更新验收。记录实际运行组、用例和失败点，测试结束删除本次创建的命名空间并保留诊断。用例清单见[测试手册](../../collection-testing.md)。
+开发执行完整 make test（含 race），构建 Wasm ABI。隔离 kind-kind 顺序运行并发专项和 coexistence --quota-management-only，后者分别验证 Doris 直写及 Kafka 模式；此选择器不等于完整 coexistence 热更新验收。记录实际运行组、用例和失败点，测试结束删除本次创建的命名空间并保留诊断。用例清单见[测试手册](../../testing-guide.md)。
 
 此版本不兼容旧管理客户端和旧账本，部署须先更新 Counter Service、Observer、Consumer，再配置新规则和启用新账本；网关侧并发租约调用协议继续使用原格式。每次生产升级仍须独立完成真实故障放行及生产容量验收。
 
 ## 8. 端到端测试用例
 
-以下编号用于实现后的 E2E 验收。以现有 [Kubernetes E2E 手册](../../collection-testing.md#kubernetes-端到端测试)为基础扩展 `coexistence`，通过真实 Istio 网关向模型 fixture 发请求。用真实 Counter Service、Redis、Observer 和 Doris 执行 token 配额链路。需要跑 Consumer 的用例另启真实 Kafka。并发限流独立回归继续使用 `make k8s-test-rate-limiter`。
+以下编号用于实现后的 E2E 验收。以现有 [Kubernetes E2E 手册](../../testing-guide.md#kubernetes-端到端测试)为基础扩展 `coexistence`，通过真实 Istio 网关向模型 fixture 发请求。用真实 Counter Service、Redis、Observer 和 Doris 执行 token 配额链路。需要跑 Consumer 的用例另启真实 Kafka。并发限流独立回归继续使用 `make k8s-test-rate-limiter`。
 
 - 使用 `kind-kind`、Kubernetes 1.22.17、Istio 1.13.5 和 `istio/proxyv2:1.13.5`，每轮使用独立测试命名空间。用例独立建规则、用户和记录标识。普通用例先证明两个插件已加载、规则可命中、正常请求可入账；故障用例再注入故障。用前置鉴权 fixture 放行已登记的测试 Bearer，无需返回 Key ID。使用真实 Istio 路由选择上游。仅在核对统计归属独立性时使用 `service_lookup` fixture。
 - 时段用例用测试专用时钟控制管理写入和网关流开始时间，统一用 UTC+08:00。通过 fixture 屏障控制响应、SSE 帧、Doris 回执和故障恢复顺序，按可观测状态有界轮询。需要证明“尚未发生”的断言在对应屏障保持关闭时检查，超时失败并保留诊断。

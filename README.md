@@ -33,7 +33,7 @@ flowchart LR
 
 ## 本地开发与测试
 
-仓库使用 Go 1.25.0、TinyGo 0.40.1 和 Python 3.10+。联调需要 Docker，隔离 E2E 环境见[AI 网关测试手册](docs/collection-testing.md)。
+仓库使用 Go 1.25.0、TinyGo 0.40.1 和 Python 3.10+。联调需要 Docker，隔离 E2E 环境见[AI 网关测试用例指南](docs/testing-guide.md)。
 
 ```sh
 make build wasm
@@ -42,7 +42,7 @@ make local-up
 python3 scripts/local_collection.py stop
 ```
 
-网关改动执行 `make wasm`，并在 `kind-kind` 运行相关 E2E。用 `python3 scripts/k8s_collection.py test --list-tests` 查看采集用例和专项组，双插件联调选择 `coexistence`，独立并发限流执行 `make k8s-test-rate-limiter`。汇总变更另执行需要 Doris 的 `make summary-test`。 [测试用例清单](docs/collection-testing.md#go-集成用例)
+网关改动执行 `make wasm`，并在 `kind-kind` 运行相关 E2E。用 `python3 scripts/k8s_collection.py test --list-tests` 查看采集用例和专项组，双插件联调选择 `coexistence`，独立并发限流执行 `make k8s-test-rate-limiter`。汇总变更另执行需要 Doris 的 `make summary-test`。 [测试用例清单](docs/testing-guide.md#go-集成用例)
 
 ## 构建与部署
 

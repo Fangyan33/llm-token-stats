@@ -14,7 +14,7 @@
 1. 在 `scripts/` 增加独立渲染入口，按池生成入口 Service、网关 StatefulSet、配置、凭据引用、每副本 SQLite PVC 和模型 Headless Service。项目资源使用 `llm-token-stats-` 前缀。独立制品单独打包，固定 Envoy 候选版本 1.40.2。此步不生成 EPP 资源、ext_proc 过滤器、EPP Cluster、Pod 监听权限或相关就绪依赖。
 2. 每个网关 Pod 部署 Envoy、Observer、Counter Service。用 Downward API 提供 Pod 名称和命名空间，渲染 Envoy 节点身份。为两个本机服务分别配置 HTTP 或 gRPC Cluster。各池共用 Redis 和 Doris，凭据来自 Secret。保留 Observer 本地 SQLite、直写 Doris 和可选 Kafka 输出。
 3. 复用 `plugins/rate-limiter/`、`plugins/gateway-observer/`，先限流再旁路采集，最后由 Envoy Router 转发。验证本地 Wasm、文件型 ECDS、默认透传及运行异常放行。插件加载错误不能阻塞监听器就绪。保留有界等待、续约释放、共享 gRPC 流和正文分片约束。无需等待新增认证功能。
-4. 用入口 Service 的命名空间、名称和 Service port 构造 `pkg/upstreamservice` 可解析的逻辑 Cluster 名。例如入口为 `ai/llm-token-stats-deepseek:8080`，Cluster 名为 `outbound|8080||llm-token-stats-deepseek.ai.svc.cluster.local`。连接地址单独指向下述模型发现域名和模型端口，避免回到网关自身。不同池使用不同入口 Service，升级前后保持限流键和采集服务归属稳定。
+4. Envoy 使用 `models` 访问模型，用 `observer` 连接本地采集服务。两个 Wasm 从 VM 配置的 `upstream_service`、`upstream_port` 获取入口身份，启动时转换成既有 outbound 格式，保持配额和采集归属稳定。Istio 继续按请求读取 `cluster_name`。
 
 ### 无 EPP 的标签发现
 
@@ -40,13 +40,13 @@ spec:
 Kubernetes 维护 EndpointSlice，集群 DNS 发布就绪 Pod 地址。Envoy 使用 [STRICT_DNS](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/service_discovery#strict-dns) 刷新成员，每个 IP 独立参与 LEAST_REQUEST。DNS 提供地址，连接端口直接使用模型监听端口。示例中的集群域名由部署配置渲染。
 
 ```yaml
-name: outbound|8080||llm-token-stats-deepseek.ai.svc.cluster.local
+name: models
 type: STRICT_DNS
 connect_timeout: 2s
 lb_policy: LEAST_REQUEST
 dns_refresh_rate: 5s
 load_assignment:
-  cluster_name: outbound|8080||llm-token-stats-deepseek.ai.svc.cluster.local
+  cluster_name: models
   endpoints:
     - lb_endpoints:
         - endpoint:
@@ -67,7 +67,7 @@ kubectl -n ai label pod deepseek-001 inference-pool-
 
 ### 第一步验收
 
-- 静态检查渲染结果和离线制品，执行 `make test`、`make wasm` 和目标镜像的 Envoy 配置校验。新增独立 Kubernetes E2E 入口，使用 `kind-kind`，不依赖 Istio 预检。用例及清理命令归入[测试手册](../../collection-testing.md)。
+- 静态检查渲染结果和离线制品，执行 `make test`、`make wasm` 和目标镜像的 Envoy 配置校验。新增独立 Kubernetes E2E 入口，使用 `kind-kind`，不依赖 Istio 预检。用例及清理命令归入[测试手册](../../testing-guide.md)。
 - 对照 EndpointSlice、DNS、每个 Envoy 的上游地址和模型收到的请求，记录加标签、去标签、Ready 变化和 Pod 换 IP 的收敛时间。示例的 5 秒仅为刷新间隔。验证长 SSE 摘除期间不中断，收敛后无新请求进入已摘除实例。
 - 单独验证最后一个实例摘除、空池启动、DNS 暂时失败和重新入池。区分成功返回空地址集与解析失败，检查旧地址是否残留。空池应有界返回 503，不能继续命中已摘除实例。若 DNS 失败导致旧地址残留，先解决空池摘除问题再交付。
 - 两池各两个网关副本，共用 Redis 和 Doris。核对同池跨副本并发、共享与独立额度、Token 配额、有效拒绝、租约释放、服务归属、请求及响应事件、SQLite 恢复和 Doris 去重。注入 Wasm 加载及运行异常、Observer、Counter Service、Redis、Doris 故障，核对真实上游转发、SSE 完整性及上游错误透传。

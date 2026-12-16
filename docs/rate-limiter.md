@@ -10,7 +10,7 @@
 - `PUT` 和 `POST` 使用 JSON 对象，请设置 `Content-Type: application/json`。请求体最多 128 KiB。`GET` 和 `DELETE` 使用 URL 查询参数。未知字段、重复键、`null`、未知或重复的查询参数均返回 400。
 - 写入以最后一次成功提交为准，无需 ETag，服务不保留历史版本。时段按北京时间（UTC+08:00）计算，包含开始分钟，不含结束分钟。使用严格的 `HH:mm` 格式，起止时间须成对出现且不能相同。时段可以跨夜、相接或留空档，不能重叠。全天规则只写一项，同时省略 `start` 和 `end`。
 
-安装、升级和回滚见[离线部署手册](offline-deployment.md#按需部署并发限流和-token-配额限流)。在仓库根目录运行 `make build-rate-limiter` 构建 Counter Service 和 Wasm，`make test-rate-limiter` 运行限流单测，`make package` 生成统一发行包。真实 Istio 验收见[限流测试清单](collection-testing.md#并发限流-e2e)。
+安装、升级和回滚见[离线部署手册](offline-deployment.md#按需部署并发限流和-token-配额限流)。在仓库根目录运行 `make build-rate-limiter` 构建 Counter Service 和 Wasm，`make test-rate-limiter` 运行限流单测，`make package` 生成统一发行包。真实 Istio 验收见[限流测试清单](testing-guide.md#并发限流-e2e)。
 
 ## 并发限流
 

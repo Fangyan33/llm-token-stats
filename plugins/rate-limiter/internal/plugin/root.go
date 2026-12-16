@@ -19,8 +19,7 @@ type vmContext struct {
 	poolCluster string
 }
 
-// Standalone Envoy can omit cluster_name before routing. Only the trusted
-// VM configuration can supply the fixed upstream of this single-pool proxy.
+// A standalone VM uses its fixed entry Service regardless of the route cluster.
 func (v *vmContext) OnVMStart(size int) types.OnVMStartStatus {
 	v.poolCluster = upstreamservice.PoolCluster(size, proxywasm.GetVMConfiguration)
 	return types.OnVMStartStatusOK
@@ -155,9 +154,16 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (ac
 		return types.ActionContinue
 	}
 
-	cluster, err := proxywasm.GetProperty([]string{"cluster_name"})
-	if (err != nil || len(cluster) == 0) && h.root.vm != nil {
-		cluster = []byte(h.root.vm.poolCluster)
+	var cluster string
+	if h.root.vm != nil {
+		cluster = h.root.vm.poolCluster
+	}
+	if cluster == "" {
+		raw, err := proxywasm.GetProperty([]string{"cluster_name"})
+		if err != nil {
+			return types.ActionContinue
+		}
+		cluster = string(raw)
 	}
 	if len(cluster) == 0 || len(cluster) > 1024 {
 		return types.ActionContinue
@@ -172,10 +178,10 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (ac
 	clear(key)
 
 	h.distributedAPIKey = apiKey
-	if h.root.cfg.TokenQuota.Enabled && apiKey != "" && h.dispatchToken(string(cluster), apiKey) {
+	if h.root.cfg.TokenQuota.Enabled && apiKey != "" && h.dispatchToken(cluster, apiKey) {
 		return types.ActionPause
 	}
-	return h.continueConcurrent(string(cluster))
+	return h.continueConcurrent(cluster)
 }
 
 func (h *httpContext) dispatchAcquire(cluster, apiKey string) types.Action {

@@ -1,6 +1,6 @@
 # 独立 Envoy 第一步验证记录
 
-2026-12-15，基于工作区 `98b386de1576` 加本次未提交修改。使用本机 kind-kind、Kubernetes 1.22.17、linux/amd64。测试集群已有 Istio，独立模式在关闭注入的隔离命名空间运行。部署和复测分别见[部署手册](../standalone-deployment.md)和[测试手册](../collection-testing.md#独立-envoy-端到端测试)。
+2026-12-15，基于工作区 `98b386de1576` 加本次未提交修改。使用本机 kind-kind、Kubernetes 1.22.17、linux/amd64。测试集群已有 Istio，独立模式在关闭注入的隔离命名空间运行。部署和复测分别见[部署手册](../standalone-deployment.md)和[测试手册](../testing-guide.md#独立-envoy-端到端测试)。
 
 ## 构建与离线制品
 
@@ -26,7 +26,7 @@
 
 ## Istio 回归及边界
 
-Istio 1.13.5 的完整 coexistence 专项未通过。默认设置下重推 ECDS 时网关重启，读取管理端统计失败。仅对临时测试网关设置 ndots=1 后，limiter_first、limiter_disabled、observer_first、observer_disabled、observer_restored 通过，随后更新限流配置时再次发生连接重置。内核日志在相应时间记录 Envoy 段错误。原版本已有[同类风险记录](../collection-testing.md#kubernetes-端到端测试)，未确定此次崩溃的具体触发机制。未将临时 DNS 调整写入 Istio 包。
+Istio 1.13.5 的完整 coexistence 专项未通过。默认设置下重推 ECDS 时网关重启，读取管理端统计失败。仅对临时测试网关设置 ndots=1 后，limiter_first、limiter_disabled、observer_first、observer_disabled、observer_restored 通过，随后更新限流配置时再次发生连接重置。内核日志在相应时间记录 Envoy 段错误。原版本已有[同类风险记录](../testing-guide.md#kubernetes-端到端测试)，未确定此次崩溃的具体触发机制。未将临时 DNS 调整写入 Istio 包。
 
 在同一隔离环境另跑 `coexistence --observer-output-mode doris --quota-management-only` 冷启动专项。默认 DNS 下等待配额决策超时，检查时限流 Cluster 无地址。仅对测试网关设置 `ndots=1` 后，两个 Wasm 下载成功，10 项配额检查全部通过，包含 Counter Service 和 Redis 停机放行及恢复。诊断编号为 `8050ff83c5a2`。测试命名空间均已删除。该专项不覆盖上面的热更新失败。
 

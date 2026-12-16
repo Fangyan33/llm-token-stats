@@ -163,7 +163,8 @@ class Suite:
         def call(port, path='/v1/chat/completions', payload=None, **headers):
             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
             body = payload if isinstance(payload, str) else json.dumps(payload or {'model': 'test', 'messages': [{'role': 'user', 'content': 'hi'}]})
-            conn.request('PUT' if payload and port == cs else 'POST', path, body,
+            method = 'PUT' if port == cs and path in ('/conn-quota', '/token-quota') else 'POST'
+            conn.request(method, path, body,
                          {'Host': 'test.local', 'content-type': 'application/json',
                           'x-sfe-api-key': 'synthetic', 'x-sfe-user-id': 'test', **headers})
             resp = conn.getresponse()
@@ -186,6 +187,20 @@ class Suite:
         if self.epp:
             self.epp_cases(a, other, call)
         service = self.ns + '/' + self.app
+        identity = {'service': service, 'api_key_hash': hashlib.sha256(b'pool-charge').hexdigest()}
+        rule = dict(identity, enabled=True, periods=[{'max_tokens': 5}])
+        check(call(cs, '/token-quota', rule)[0] == 200, '入口扣费规则写入失败')
+        headers = {'x-sfe-api-key': 'pool-charge'}
+        check(call(a, **headers)[0] == 200, '首个请求未放行')
+
+        def charged():
+            status, _, data = call(cs, '/token-quota/usage', dict(identity, user_id='test'))
+            return status == 200 and json.loads(data).get('used_tokens') == 5
+
+        wait(charged)
+        check(call(other, **headers)[0] == 429 and call(b, **headers)[0] == 200,
+              '入口扣费未跨副本生效或影响了其他池')
+        print('--- PASS: TestStandalonePoolCharge')
         quota = {'service': service, 'port': 8080, 'enabled': True, 'max_concurrent': 1,
                  'api_key_hash': hashlib.sha256(b'').hexdigest()}
         check(call(cs, '/conn-quota', quota)[0] == 200, '并发规则写入失败')

@@ -46,7 +46,14 @@ kubectl -n metering port-forward service/llm-token-stats-pool-default 18080:8080
 
 在另一终端请求 127.0.0.1:18080，使用合法 DNS Host 和 POST /v1/chat/completions 检查真实响应。模型端和网关端都需检查。Envoy 通过 STRICT_DNS 每 5 秒刷新地址，按本代理活跃请求数选择实例。执行 `kubectl -n metering label pod model-0 inference-pool-` 摘除，等待 DNS 缓存和所有代理收敛，确认不再有新请求后等已有流结束，再停机。DNS 失败时可能保留旧地址，不能仅按固定秒数判断摘除完成。
 
-限流规则使用入口身份 `metering/llm-token-stats-pool-default` 和端口 8080，Token 规则只使用服务名和 Key 摘要。管理端仅监听 Pod 回环地址，可由授权管理员执行 `kubectl -n metering port-forward pod/llm-token-stats-pool-default-0 18081:8081` 后访问 /conn-quotas 和 /token-quotas。默认无规则放行。两个插件依次读取 x-sfe-api-key 和 Authorization，用户头为 x-sfe-user-id。
+Envoy 路由引用 `models`，采集插件连接 `observer`。采集和限流插件各自的 `vm_config.configuration.value` 均指定入口 Service，两个插件必须一致。即使模型在其他命名空间或监听其他端口，也要使用推理池入口的命名空间和端口。
+
+```yaml
+upstream_service: metering/llm-token-stats-pool-default
+upstream_port: 8080
+```
+
+升级时配套更新网关镜像和清单，旧镜像无法识别新的服务身份配置。限流规则使用入口身份 `metering/llm-token-stats-pool-default` 和端口 8080，Token 规则只使用服务名和 Key 摘要。管理端仅监听 Pod 回环地址，可由授权管理员执行 `kubectl -n metering port-forward pod/llm-token-stats-pool-default-0 18081:8081` 后访问 /conn-quotas 和 /token-quotas。默认无规则放行。两个插件依次读取 x-sfe-api-key 和 Authorization，用户头为 x-sfe-user-id。
 
 检查所有网关 Pod 的 envoy、observer、counter-service 日志以及 Doris events_raw 中的 gateway_instance_id 和 usage_observed。仅业务返回 200 无法证明插件已加载。默认直写批次可等待 300 秒。Envoy 的监听端口探针不检查 Redis 或 Doris，容器崩溃或 Pod 重建仍会影响 Kubernetes 就绪状态。
 

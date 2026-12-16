@@ -1,6 +1,6 @@
 # API key 请求头配置验证
 
-2026-12-11，两个 Wasm 的 `api_key_header` 按有序数组配置：Authorization 使用现有 Bearer 解析并去前缀，其他头直接取值；缺失、null 或空数组视为客户端未传 API key。完整契约见[采集配置](../spec/gateway-collection.md#91-插件配置)，运行与清理步骤见[测试手册](../collection-testing.md#api-key-请求头来源专项)。
+2026-12-11，两个 Wasm 的 `api_key_header` 按有序数组配置：Authorization 使用现有 Bearer 解析并去前缀，其他头直接取值；缺失、null 或空数组视为客户端未传 API key。完整契约见[采集配置](../spec/gateway-collection.md#91-插件配置)，运行与清理步骤见[测试手册](../testing-guide.md#api-key-请求头来源专项)。
 
 ## 单元测试与构建
 

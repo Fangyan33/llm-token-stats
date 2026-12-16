@@ -10,6 +10,8 @@ WASM = HTTP + 'wasm.v3.Wasm'
 LUA = HTTP + 'lua.v3.Lua'
 CONFIG = '/etc/llm-gateway'
 COUNTER = 'counter-service'
+MODELS = 'models'
+ENTRY_PORT = 8080
 
 
 def pool_settings(args):
@@ -37,12 +39,12 @@ def cluster(name, host, port, **options):
                 {'lb_endpoints': [{'endpoint': {'address': address(host, port)}}]}]}, **options}
 
 
-def extension(name, root, filename, config, upstream):
+def extension(name, root, filename, config, identity):
     # Each plugin has its own file subscription so that one broken VM cannot
     # prevent the other from loading. Default Lua is available before warming.
     vm = {'vm_id': name, 'runtime': 'envoy.wasm.runtime.v8',
           'nack_on_code_cache_miss': True,
-          'configuration': {'@type': TYPE + 'google.protobuf.StringValue', 'value': upstream},
+          'configuration': {'@type': TYPE + 'google.protobuf.Struct', 'value': identity},
           'code': {'local': {'filename': '/opt/wasm/' + filename}},
           'environment_variables': {'host_env_keys': ['LOG_LEVEL']}}
     if name == 'gateway-observer':
@@ -69,26 +71,26 @@ def envoy_files(args, name, observer):
             'acquire_path': '/acquire', 'release_path': '/release', 'renew_path': '/renew'}},
         error_response={'status_code': 429, 'message': 'Concurrent request limit exceeded'})
     # Quotas are keyed by the entry Service, never the DNS discovery Service.
-    upstream = f'outbound|8080||{name}.{args.namespace}.svc.cluster.local'
+    identity = {'upstream_service': f'{args.namespace}/{name}', 'upstream_port': ENTRY_PORT}
     filters, files = [], {}
     for plugin, root, filename, config in (
             ('rate-limiter-wasm', 'rate-limiter-root', 'rate-limiter-plugin.wasm',
              {'@type': TYPE + 'google.protobuf.StringValue', 'value': yaml_block(limiter)}),
             ('gateway-observer', 'gateway-observer', 'gateway-observer-v1.wasm',
              {'@type': TYPE + 'google.protobuf.Struct', 'value': observer})):
-        item, content = extension(plugin, root, filename, config, upstream)
+        item, content = extension(plugin, root, filename, config, identity)
         filters.append(item)
         files[plugin + '.yaml'] = content
     filters.append({'name': 'envoy.filters.http.router', 'typed_config': {'@type': HTTP + 'router.v3.Router'}})
     # Absolute name avoids ndots search paths and external resolver timeouts.
     domain = f'{name}-models.{args.model_namespace or args.namespace}.svc.cluster.local.'
     clusters = [
-        cluster(upstream, domain, args.model_port, type='STRICT_DNS', dns_refresh_rate='5s',
+        cluster(MODELS, domain, args.model_port, type='STRICT_DNS', dns_refresh_rate='5s',
                 dns_lookup_family='V4_ONLY', lb_policy='LEAST_REQUEST'),
         cluster(observer['observer_cluster'], '127.0.0.1', 9090, http2_protocol_options={}),
         cluster(COUNTER, '127.0.0.1', 8081)]
     route = {'name': 'inference', 'match': {'prefix': '/'},
-             'route': {'cluster': upstream, 'timeout': '0s'}}
+             'route': {'cluster': MODELS, 'timeout': '0s'}}
     hcm = {'@type': TYPE + 'envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
            'stat_prefix': 'gateway', 'http_filters': filters, 'stream_idle_timeout': '1800s',
            'route_config': {'name': 'pool', 'virtual_hosts': [
@@ -116,7 +118,7 @@ def resources(args, images, workload, config, labels):
     discovery = obj('Service', '-models', args.model_namespace or ns, spec={
         'clusterIP': 'None', 'publishNotReadyAddresses': False, 'selector': labels,
         'ports': [{'name': 'http', 'port': args.model_port, 'targetPort': args.model_port}]})
-    entry = obj('Service', spec={'ports': [{'name': 'http', 'port': 8080, 'targetPort': 8080}]})
+    entry = obj('Service', spec={'ports': [{'name': 'http', 'port': ENTRY_PORT, 'targetPort': 8080}]})
     workload['metadata']['name'] = name
     spec = workload['spec']
     spec.update(replicas=args.replicas, podManagementPolicy='Parallel')

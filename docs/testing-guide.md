@@ -1,25 +1,82 @@
-# AI 网关测试手册
+# AI 网关测试用例指南
 
-日常开发执行完整 `make test`，再按改动选择以下场景。历史实测结果见[验证记录](verification/README.md)，生产验收见[AI 网关生产验收](production-acceptance.md)。
+先按变更选择测试。只改一个部署模式的清单，就验证该模式的产物和部署。改了代码，先跑 `make test`，再合并下表中受影响的用例。性能压测单独安排。所有命令从仓库根目录执行，每条 E2E 命令代表一次独立运行，结束后清理本轮资源。
 
-| 要验证的内容 | 入口 |
+## 按改动选择测试
+
+| 改了什么 | 本次要验证什么 |
 | --- | --- |
-| 独立 Envoy 双池、标签摘除和故障放行 | [独立 Envoy 端到端测试](#独立-envoy-端到端测试) |
-| 网关部署、Wasm 加载故障、实际转发和数据链路 | [Kubernetes 端到端测试](#kubernetes-端到端测试) |
-| Service 端口并发限流、域名过滤和故障放行 | [并发限流 E2E](#并发限流-e2e) |
-| 本地回归、Observer 重启、200 QPS 与 RSS 增量 | [本地 Docker 回归与容量测试](#本地-docker-回归与容量测试) |
-| Doris 日/月汇总和任务恢复 | [独立 Doris 汇总集成测试](#独立-doris-汇总集成测试) |
-| 第三方 SDK 的 Wasm 回调和宿主行为 | [Proxy-Wasm Go SDK 端到端测试](#第三方-proxy-wasm-go-sdk-端到端测试16-项) |
+| 只改文档 | 检查链接、命令和用例名。无需构建镜像或启动集群。 |
+| 只改 `DEPLOY_MODE=envoy make package` 生成的清单，无代码变化 | 只走[独立 Envoy](#独立-envoy-端到端测试)。核对实际 YAML，跑对应包的双池测试。涉及 EPP 时选 EPP 包。无需全量单测、Istio 或压测。 |
+| 只改 Istio 部署清单 | 核对实际包，按链路选 [deployment](#istio-部署与扩容专项deployment)、[并发限流](#并发限流-e2e) 或双插件共存。涉及远程加载再选 [ECDS](#istio-ecds-故障专项ecds7-项)。 |
+| 修改打包、渲染脚本或公共模板逻辑 | 跑基础测试，重新生成受影响的包。共享逻辑影响两种模式时分别检查产物并验证部署。归档变化还要检查解包后的文件、镜像列表和校验和。 |
+| 网关 Wasm、SDK、加载或传输 | 做 ABI 检查。按插件选真实转发、配置错误、下载失败、运行异常及恢复用例。共享 SDK 另跑 [SDK 测试](#第三方-proxy-wasm-go-sdk-端到端测试16-项)。 |
+| Observer、请求或响应解析 | 从 [Go 集成用例](#go-集成用例) 选 JSON、SSE、缺失 usage、慢上传、输入估算或请求头。长流和断连再跑[本地回归](#本地-docker-功能回归)。 |
+| API key、用户身份或归属 | 按受影响的插件跑 [API key 专项](#api-key-请求头来源专项)。用户头扣费选 coexistence，名称缓存选 HTTPNames 和 CachedHTTPNames 对应用例。 |
+| SQLite、投递模式、Kafka、Consumer 或 Doris 写入 | 按路径选择崩溃重放、模式切换、批量上限、再均衡、写入确认丢失、凭据与幂等测试。直写 PVC 恢复单独选 Doris 部署。 |
+| 日月汇总、迁移或调度 | 跑 [Doris 汇总](#独立-doris-汇总集成测试)，按入口补 `TestUserDailyMonthlySummaries`、`TestDirectSpoolSummary`。 |
+| 并发规则、租约、Counter Service 或 Redis | 跑[并发限流 E2E](#并发限流-e2e)。仅管理接口可选 management-only。涉及计数或 Lua 时加[真实 Redis](#真实-redis-管理接口组件验证)。 |
+| Token 配额、重置、双插件顺序 | 跑[双插件共存](#双插件共存)和相关 Redis 用例。仅管理接口与重置可按[配额专项](#token-管理接口与重置专项)验证两条投递路径。 |
+| 吞吐、内存、长时间稳定性或容量验收 | 功能验证后，单独跑[性能与压力测试](#性能与压力测试)，保留负载参数、基线和实测结果。 |
+
+涉及故障放行时必须验证上游确实收到请求、响应和长流完整、依赖恢复后功能恢复。限流还要证明有效策略能拒绝请求。每轮记录所选用例、通过与失败、跳过、Pod 重启和清理结果。定向通过只覆盖所选范围。历史结果见[验证记录](verification/README.md)，生产 G0–G5 按[生产验收手册](production-acceptance.md)执行。
+
+## 基础测试与用例发现
+
+使用 Go 1.25.0、TinyGo 0.40.1 和 Python 3.10+。修改协议先执行 `make generate`。
+
+| 命令 | 范围 |
+| --- | --- |
+| `make test` | 采集契约校验、所有 Python 测试、Go 主模块及两个 Wasm 模块的 `go test -race ./...`。带 integration 标签的测试另跑。 |
+| `make test-rate-limiter` | 开发时快速复查 Counter Service、限流清单渲染和限流插件。代码改完仍跑完整基础测试。 |
+| `make wasm` | 构建两个 Wasm 并检查 ABI。已执行 `make package` 或 `make k8s-test` 时可复用其检查。 |
+
+单元用例随代码变化，可直接列出当前工作区的名称。Python 命令只发现用例，Go 命令会编译测试程序。
+
+```bash
+python3 - <<'PY'
+import unittest
+def show(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            show(item)
+        else:
+            print(item.id())
+show(unittest.defaultTestLoader.discover("tests", pattern="test_*.py"))
+PY
+go test -list '^Test' ./...
+(cd plugins/gateway-observer && go test -list '^Test' ./...)
+(cd plugins/rate-limiter && go test -list '^Test' ./...)
+python3 scripts/k8s_collection.py test --list-tests
+```
 
 ## 独立 Envoy 端到端测试
 
-先运行 `make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/envoy`，再执行 `make k8s-test-standalone PACKAGE_DIR=dist/envoy`。本机 Docker 需有 Redis、Doris 和 python:3.10-slim。脚本把镜像加载到 kind-kind（Kubernetes 1.22.17），创建隔离的 metering-wasm-envoy-* 命名空间并关闭注入，不使用 Istio、EPP 或推理 CRD。使用包内镜像和 Redis 清单，重新渲染两个测试池，缩短 Observer 刷新间隔，共享隔离的 Doris 和 Redis。
+只改独立清单时，按下面三步执行。若直接编辑了生成文件，先保留改动，跳过重新打包，以免覆盖待测内容。
 
-核对真实模型响应与上游错误透传、跨副本并发拒绝及跨池隔离、摘除时 SSE 完成和空池恢复、Token 额度拒绝、Doris 用量入库、两个 Wasm 文件缺失或损坏时的真实转发、Redis 停机放行。每个用例需要独立的 `--- PASS` 记录。退出时自动删除本次命名空间，诊断保存在 `dist/e2e/<命名空间>/`。若进程被强制中断，按本次输出的名称执行 `kubectl --context kind-kind delete namespaces <命名空间>`。
+可先执行 `python3 -m unittest discover -s tests -p test_standalone_envoy.py` 检查池配置、打包选项、镜像归档和 EPP 约束。
+
+1. 从模板生成包时执行 `DEPLOY_MODE=envoy make package`，默认目录为 `dist/package`。自定义目录时打包和测试使用相同的 `PACKAGE_DIR`。
+2. 对照[独立部署手册](standalone-deployment.md)检查该目录的 `manifest.json`、`00_nstruction/`、`01_application/` 和受影响的可选清单。核对镜像、端口、选择器、配置挂载和池名。脚本读取包内镜像列表和 Redis 清单，重新渲染两个池并缩短 Observer 刷新间隔。若改动只在成品 YAML 中生效，需在隔离环境按部署手册应用该文件，检查工作负载就绪和相应业务行为。
+3. 执行 `make k8s-test-standalone PACKAGE_DIR=dist/package`。本机 Docker 需有 Redis、Doris 和 python:3.10-slim。脚本向 kind-kind（Kubernetes 1.22.17）加载镜像，在关闭注入的 metering-wasm-envoy-* 命名空间共用测试 Doris 和 Redis，无需 Istio 或推理 CRD。
+
+| 预期通过的用例 | 核对内容 |
+| --- | --- |
+| `TestStandaloneForward` | 模型响应和上游错误原样透传 |
+| `TestStandalonePoolCharge` | 首次扣减 5 个 Token，同池另一副本拒绝，另一池放行 |
+| `TestStandaloneQuotaAndDrain` | 跨副本并发拒绝、跨池隔离、标签摘除时 SSE 完成、空池恢复 |
+| `TestStandaloneTokenQuota` | Token 额度拒绝 |
+| `TestStandaloneDoris` | 用量入库 |
+| `TestStandaloneWasmMissing`、`TestStandaloneWasmInvalid` | 两个 Wasm 缺失或损坏时仍转发 |
+| `TestStandaloneRedisFailure` | Redis 停机时放行 |
+
+每项都要有 `--- PASS`。脚本退出时自动删除本次命名空间，诊断保存在 `dist/e2e/<命名空间>/`。若中断后有残留，按实际名称执行 `kubectl --context kind-kind delete namespaces <命名空间>`。
 
 ### EPP 选址与回退
 
-用 `make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp PACKAGE_ARGS=--enable-epp` 打包，然后运行 `make k8s-test-standalone PACKAGE_DIR=dist/package-epp`。测试脚本读取包内镜像列表，两个池各启动一个 EPP，复用上述七个用例。另在 A 池加入一个上报 20 个运行请求的模型，两个网关分别发送短、长输入，验证上下文过滤，再将两实例的范围调整为相同，验证实际命中低负载模型。伪造的目标、优先级和实例固定请求头不得影响选址。比较模型接收的正文摘要，运行中关闭 EPP，验证已有流结束、DNS 回退和 EPP 重建后恢复。诊断目录包含 EPP 日志。
+用 `make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp PACKAGE_ARGS=--enable-epp` 打包，然后运行 `make k8s-test-standalone PACKAGE_DIR=dist/package-epp`。测试脚本读取包内镜像列表，两个池各启动一个 EPP，复用上述八个用例。另在 A 池加入一个上报 20 个运行请求的模型，两个网关分别发送短、长输入，验证上下文过滤，再将两实例的范围调整为相同，验证实际命中低负载模型。伪造的目标、优先级和实例固定请求头不得影响选址。比较模型接收的正文摘要，运行中关闭 EPP，验证已有流结束、DNS 回退和 EPP 重建后恢复。诊断目录包含 EPP 日志。
+
+EPP 包还要逐项核对 `TestEPPContextAcrossGateways`、`TestEPPReadiness`、`TestEPPRunningRequests`、`TestEPPInvalidPayload`、`TestEPPFallback`、`TestEPPRecovery`、`TestEPPSingleObservation`，覆盖跨网关选址、就绪、负载、异常正文、回退、恢复和单次采集。
 
 ## Kubernetes 端到端测试
 
@@ -48,7 +105,6 @@ Kafka、Doris 也在本次命名空间内启动，不连接宿主机端口，不
 ### 执行
 
 ```sh
-make test
 # 只列出名称，不构建或连接集群
 python3 scripts/k8s_collection.py test --list-tests
 # 选择一个或多个 Go 顶层用例，运行其全部子用例
@@ -56,12 +112,10 @@ make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestCollectionEndToEnd -
 # 专项组可独立执行，也可与 --test 组合
 make k8s-test K8S_TEST_ARGS='--context kind-kind --group deployment'
 make k8s-test K8S_TEST_ARGS='--context kind-kind --group ecds'
-# 明确需要全量时不传筛选参数
-make k8s-test
-# 在当前 1.13.5 集群中回测相同版本的数据面：
-make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-ecds-1135 --proxy-version 1.13.5'
-# 使用另一个已安装相同版本 Istio 的 kind 集群：
-make k8s-test K8S_TEST_ARGS='--context kind-dev --kind-cluster dev --namespace metering-wasm-dev'
+# 单独验证 Doris 直写和 PVC 恢复
+make k8s-test K8S_TEST_ARGS='--context kind-kind --group deployment --observer-output-mode doris'
+# 采集全量，含直写吞吐测试
+make k8s-test K8S_TEST_ARGS='--context kind-kind'
 ```
 
 `make k8s-test` 编译服务、Wasm 和 Go 测试二进制，并进行 Wasm ABI 及 SDK 缓冲区所有权检查；它不依赖 `make test`。脚本构建 Observer、Consumer、fixture 镜像，选中 Go 用例时额外准备 integration 镜像，将需要的镜像及 Kafka、Doris、Istio proxyv2 导入 kind，再启动环境。镜像版本取当前 HEAD 的 Git tag，无 tag 时取至少 12 位 commit 短 hash；相同提交的本地修改会重新构建并导入。
@@ -121,11 +175,12 @@ curl --noproxy '*' -N -H 'Host: wasm-verify.local' -H 'Authorization: Bearer syn
 测试结束后用本轮的 context 和命名空间清理测试资源。使用下方清理入口时会先校验归属，也可以在确认归属后直接执行 `kubectl --context <本次测试的上下文> delete namespaces <本次创建的命名空间>`。
 
 ```sh
-make k8s-clean
+make k8s-clean K8S_TEST_ARGS='--context kind-kind'
 # 等价命令：
-python3 scripts/cleanup_k8s_collection.py
-# 自定义环境使用与执行时相同的参数：
-make k8s-clean K8S_TEST_ARGS='--context kind-dev --kind-cluster dev --namespace metering-wasm-dev'
+python3 scripts/cleanup_k8s_collection.py --context kind-kind
+
+# 自定义命名空间示例
+make k8s-clean K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-example'
 ```
 
 清理只传相同的集群、命名空间参数，不传 `--test`、`--group` 或 `--list-tests`。清理校验命名空间前缀、归属标签和本地状态，删除整个测试命名空间，包括 Kafka、Doris、Job、临时 Envoy 和全部测试数据。其他命名空间、既有 Compose 环境及本地诊断文件保留。脚本创建的端口转发在成功、失败或中断时关闭，手工 port-forward 由调用终端停止。
@@ -213,7 +268,48 @@ Kubernetes 各组还会检查本轮依赖 Pod 就绪且未重启，并比对既�
 | `corrupt` | 下载摘要正确但内容不是有效 Wasm 模块，验证加载失败时业务透传。 | [scripts/k8s_ecds.py](../scripts/k8s_ecds.py#L39) |
 | `invalid_config` | 使用字段类型错误的 Struct 配置，验证插件拒绝并透传。修正配置并显式重推后，在同一 Pod 核对 SSE 及采集恢复。 | [scripts/k8s_ecds.py](../scripts/k8s_ecds.py#L41) |
 
-### 并发限流 E2E
+## 双插件共存
+
+过滤器顺序、共享身份、跨副本扣费或任一插件停用行为变化时，单独执行 `coexistence`。默认走 Kafka，直写模式追加 `--observer-output-mode doris`。不能与其他组或 `--test` 混用。
+
+```bash
+make k8s-test K8S_TEST_ARGS='--context kind-kind --group coexistence'
+```
+
+| 场景 | [脚本](../scripts/k8s_coexistence.py)中的检查 |
+| --- | --- |
+| 安装、停用和恢复 | 分别先装限流和采集，确认两个副本过滤器顺序、429 采集及单插件行为。升级时追加 `--rate-limiter-upgrade-image <旧镜像>`，先检查旧策略，再核对升级和 Redis PVC。 |
+| 身份和配额 | 跨网关共享额度、用户头候选和回退、缺失用户 400、超额 429、非法配置放行和恢复、管理重置。 |
+| 依赖故障 | Counter Service 或 Redis 停机时验证真实转发，恢复后重新拒绝超额请求。Observer 停机时分别验证允许和拒绝，恢复后核对采集。 |
+| 域名 | 两个插件的 Host 列表独立生效。 |
+
+### Token 管理接口与重置专项
+
+`coexistence --quota-management-only` 冷启动两插件，运行配额定向用例。专项测试在空 Redis 中直接写入规则，无需预置账本标记；完整 `coexistence` 中也保留 `token_quota_management_reset`。定向用例覆盖新完整写入格式、GET query 身份、无 ETag/版本、指定用户清零后重新入账及 429、全用户清零、DELETE 后重建从零开始。保留原有用户头候选、双副本共享额度、上游命中及 Doris 统计事件检查。分别执行：
+
+```bash
+make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-quota-api-doris --group coexistence --observer-output-mode doris --quota-management-only'
+make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-quota-api-kafka --group coexistence --observer-output-mode kafka --quota-management-only'
+```
+
+单元测试另外验证重置后迟到请求继续扣、已入账事件重放不恢复累计、大整数与溢出、最新规则立即切换、删除重建以及禁用保留累计。此项通过不表示规格中的全部故障及容量矩阵已完成。每轮结束删除本次创建的命名空间并保留本地诊断。
+
+### 真实 Redis 管理接口组件验证
+
+[真实 Redis 用例](../internal/counterservice/handler/quota_realredis_test.go)使用 `integration` 构建标签，只连接独立的 loopback Redis；未提供地址时直接失败，不静默跳过。它启动真实 HTTP 管理处理器并执行 Redis Lua，覆盖并发独立/共享槽查询、禁用后的占用、token 跨端口共享、单用户及全用户重置、迟到扣减、去重、删除重建、整数边界和账本不可用响应。
+
+```bash
+docker run --rm -d --name llm-token-stats-quota-api-redis \
+  -p 127.0.0.1:16379:6379 redis:8.6.1 --save '' --appendonly no
+TOKEN_QUOTA_TEST_REDIS_ADDR=127.0.0.1:16379 GOMAXPROCS=1 \
+  go test -tags=integration -count=1 -v \
+  -run '^TestQuotaManagementRealRedis$' ./internal/counterservice/handler
+docker rm -f llm-token-stats-quota-api-redis
+```
+
+此项是组件验证，不包含真实 Envoy 转发、Doris/Kafka 投递及生产容量验收。每次使用唯一测试键前缀，结束时仅清理该前缀。
+
+## 并发限流 E2E
 
 在仓库根目录执行以下命令。测试使用 `kind-kind`、Istio 1.13.5、Docker、TinyGo 0.40.1 和 `nghttp`。
 
@@ -231,6 +327,7 @@ Make 目标会构建测试镜像和故障 Wasm 并导入测试镜像。通过 `R
 
 | 模式 | 未提供 `--fault-wasm` | 提供 `--fault-wasm` |
 | --- | ---: | ---: |
+| `--headers-only`，[请求头专项](#api-key-请求头来源专项)与环境检查 | 5 | 5 |
 | 默认，限流专项 | 71 | 74 |
 | `--loading-only`，仅执行加载故障和环境检查 | 11 | 14 |
 | `--management-only`，管理 API 与环境检查 | 10 | 10 |
@@ -337,19 +434,19 @@ Make 目标会构建测试镜像和故障 Wasm 并导入测试镜像。通过 `R
 
 | 用例名称 | 故障场景 | 执行条件 |
 | --- | --- | --- |
-| `FAULT-load-missing_cluster` | Wasm 下载指向不存在的 Envoy Cluster。 | 所有模式 |
-| `FAULT-load-connection_refused` | Wasm 下载连接被拒绝。 | 所有模式 |
-| `FAULT-load-dns_failure` | Wasm 下载目标域名无法解析。 | 所有模式 |
-| `FAULT-load-bad_sha` | 配置的 SHA256 摘要与下载内容不符。 | 所有模式 |
-| `FAULT-load-http_404` | Wasm 下载路径返回 HTTP 404。 | 所有模式 |
-| `FAULT-load-http_timeout` | 下载响应延迟 2 秒，超过 100 ms 下载超时。 | 所有模式 |
-| `FAULT-load-invalid_module` | 下载内容通过摘要校验，但并非有效 Wasm 模块。 | 所有模式 |
-| `FAULT-load-invalid_config` | 插件收到无法解析的业务配置。 | 所有模式 |
-| `FAULT-load-missing_runtime` | 插件指定的 Wasm runtime 不存在。 | 所有模式 |
+| `FAULT-load-missing_cluster` | Wasm 下载指向不存在的 Envoy Cluster。 | 默认或 loading-only |
+| `FAULT-load-connection_refused` | Wasm 下载连接被拒绝。 | 默认或 loading-only |
+| `FAULT-load-dns_failure` | Wasm 下载目标域名无法解析。 | 默认或 loading-only |
+| `FAULT-load-bad_sha` | 配置的 SHA256 摘要与下载内容不符。 | 默认或 loading-only |
+| `FAULT-load-http_404` | Wasm 下载路径返回 HTTP 404。 | 默认或 loading-only |
+| `FAULT-load-http_timeout` | 下载响应延迟 2 秒，超过 100 ms 下载超时。 | 默认或 loading-only |
+| `FAULT-load-invalid_module` | 下载内容通过摘要校验，但并非有效 Wasm 模块。 | 默认或 loading-only |
+| `FAULT-load-invalid_config` | 插件收到无法解析的业务配置。 | 默认或 loading-only |
+| `FAULT-load-missing_runtime` | 插件指定的 Wasm runtime 不存在。 | 默认或 loading-only |
 | `FAULT-load-fail_config` | 故障 Wasm 的插件初始化回调返回失败。 | `--fault-wasm` |
 | `FAULT-load-trap_request` | 故障 Wasm 在请求头回调触发 trap。 | `--fault-wasm` |
 | `FAULT-load-trap_response` | 故障 Wasm 在响应体回调触发 trap。 | `--fault-wasm` |
-| `FAULT-load-冷启动无下载源` | 保持 Wasm 下载 Cluster 不存在并重启网关。新网关就绪后，两个副本均能透传业务。 | 所有模式 |
+| `FAULT-load-冷启动无下载源` | 保持 Wasm 下载 Cluster 不存在并重启网关。新网关就绪后，两个副本均能透传业务。 | 默认或 loading-only |
 
 #### 环境检查与异常记录
 
@@ -359,7 +456,56 @@ Make 目标会构建测试镜像和故障 Wasm 并导入测试镜像。通过 `R
 | `ENV-执行异常` | 准备、执行或收集证据过程中抛出异常时写入的失败记录。 |
 | `ENV-清理异常` | 收尾阶段抛出异常时写入的失败记录。 |
 
-## 本地 Docker 回归与容量测试
+## API key 请求头来源专项
+
+采集侧在 Kubernetes Job 内使用固定 `istio/proxyv2:1.13.5`，观察接收端为合成 gRPC 服务，直接核对实际 Wasm Start 帧；该项不证明持久化成功。原有 Bearer 隐私用例另核对 Kafka、Doris 和组件日志。
+
+```bash
+make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-api-key-headers --test TestAPIKeyHeadersThroughGateway --test TestBearerPrivacyAndInvalidInputs --test TestWasmConfigurationDiagnosticsAndFailOpen'
+kubectl --context kind-kind delete namespaces metering-wasm-api-key-headers
+```
+
+限流侧可仅运行头配置专项，使用真实 Istio 双副本网关、Counter Service 及 Redis：
+
+```bash
+make k8s-test-rate-limiter RATE_LIMITER_E2E_ARGS='--headers-only --namespace llm-token-stats-api-key-e2e --output dist/e2e/api-key-headers'
+kubectl --context kind-kind delete namespaces llm-token-stats-api-key-e2e llm-token-stats-api-key-e2e-peer
+```
+
+专项覆盖 `GW-APIKey有序候选`、`GW-APIKey空配置`、`GW-APIKeyAuthorization`、`GW-APIKey策略与故障放行`：候选顺序、大小写、Bearer 前缀、重复/超长/空白/逗号回退、缺失/null/空数组、策略 429、依赖 503 下真实业务 200，以及非法配置禁用功能。脚本默认清理本次主命名空间和 peer 命名空间，保留输出目录中的报告及网关诊断；显式删除命令用于核实或补充清理。以上均为本地隔离验证，不代表生产 G0–G5 验收。
+
+## 独立 Doris 汇总集成测试
+
+执行 `make summary-test` 前确保本地测试 Doris 在 `127.0.0.1:19030` 可用，测试使用 root 创建并删除随机临时库。
+
+| 名称 | 描述 | 测试代码文件 |
+| --- | --- | --- |
+| `TestDorisNestedSummaries` | 通过 `make summary-test` 在临时 Doris 库运行。验证迁移可重复应用、日/月嵌套物化视图、T+1 调度、北京时间跨天跨月、保留边界、冲突回撤、零行替换和任务确认丢失后的恢复。 | [internal/summaryworker/worker_integration_test.go](../internal/summaryworker/worker_integration_test.go#L68) |
+
+## 第三方 Proxy-Wasm Go SDK 端到端测试（16 项）
+
+修改 SDK 时运行 `make -C third_party/proxy-wasm-go-sdk test`，示例改动另跑同目录的 `test.examples`。E2E 入口为 `make -C third_party/proxy-wasm-go-sdk test.e2e`。每个用例用对应上游示例配置启动真实 Envoy，启动与就绪探测见 [third_party/proxy-wasm-go-sdk/e2e/main_test.go](../third_party/proxy-wasm-go-sdk/e2e/main_test.go#L49)。
+
+| 名称 | 描述 | 测试代码文件 |
+| --- | --- | --- |
+| `Test_dispatch_call_on_tick` | 检查定时回调在两个 context 中重复发起 HTTP 调用，并记录 200 和 503 响应。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L29) |
+| `Test_foreign_call_on_tick` | 检查定时回调重复调用宿主的压缩函数。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L45) |
+| `Test_helloworld` | 检查示例 Wasm 加载并进入插件启动回调，输出预期日志。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L57) |
+| `Test_http_auth_random` | 发送带测试头的 HTTP 请求，检查鉴权允许和拒绝均在真实 Envoy 中出现。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L68) |
+| `Test_http_body` | 对 `request` 和 `response` 正文分别检查 `append`、`prepend`、`replace`、`invalid`，核对正文内容及非法操作的回退结果。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L90) |
+| `Test_http_headers` | 检查自定义请求头可读，插件增加的响应头可由客户端读取。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L133) |
+| `Test_http_routing` | 连续请求直到观测到 primary 和 canary 两类路由响应。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L155) |
+| `Test_metrics` | 按请求头值发送不同数量的请求，在 Envoy Prometheus 端点核对计数及标签。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L178) |
+| `Test_network` | 检查 TCP 连接打开与关闭、上下游数据回调、远端地址和上游集群元数据。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L221) |
+| `Test_postpone_requests` | 通过真实请求检查插件暂停和恢复同一 HTTP context。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L251) |
+| `Test_properties` | 验证各路由读取独立属性，对 Cookie、Authorization 和无需鉴权的路由核对响应状态。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L267) |
+| `Test_shared_data` | 发出 10 个成功请求，核对 Wasm 共享数据中的计数。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L307) |
+| `Test_shared_queue` | 访问两个监听端口，检查请求头、响应头和 TCP 数据摘要进出共享队列。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L329) |
+| `Test_vm_plugin_configuration` | 检查 VM 配置和插件配置都能由示例读取。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L356) |
+| `Test_json_validation` | 检查缺少示例 JSON 正文时返回 403，有效 JSON 正文通过并返回 200。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L366) |
+| `Test_multiple_dispatches` | 检查插件发出的 10 次旁路调用全部完成后恢复原响应。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L400) |
+
+## 本地 Docker 功能回归
 
 测试入口只创建带唯一运行 ID 的本地 Docker 容器，使用固定 proxyv2:1.13.5 镜像、实际 Observer Producer 和 Kafka。模型为合成 SSE 服务，不调用生产模型；输入正文可用独立工具离线核验 token 数。Kafka 收完事件并停止网关、负载和 Observer 后，再启动实际 Consumer/Doris 对账，以减少本地同时运行的内存需求。结束时只删除本轮容器，原始请求结果、配置、日志和报告保存在 `.tmp/collection-capacity/<运行ID>/`。
 
@@ -370,7 +516,37 @@ make collection-regression
 
 # 长流过程中重启 Observer：业务继续完整，后续观察恢复并精确入库
 make collection-fault-test
+```
 
+负载生成、合成模型和对账共用 [tests/capacity/main.go](../tests/capacity/main.go)。
+
+| 名称 | 描述 | 测试代码文件 |
+| --- | --- | --- |
+| `collection-regression / baseline` | 通过 `make collection-regression` 运行。无插件基线发送 100 个 16K 合成输入请求，检查业务响应并记录 RSS。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L491) |
+| `collection-regression / enabled` | 启用插件，以同样的 100 个请求做对照，核查完整 SSE、Kafka 消费、Doris 用量和 RSS 增量。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L494) |
+| `collection-regression / large-body` | 发送 4 个超过 32 MiB 的请求，验证正文能完整上传、业务成功且采集对账正确。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L498) |
+| `collection-regression / long-stream` | 发送 2 个持续 65 秒的 SSE 请求，核对业务终态与采集用量。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L499) |
+| `collection-regression / missing-usage` | 上游对 10 个请求省略 usage，核对完整业务响应和 Doris 中的 NULL、unknown 与缺失原因。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L500) |
+| `collection-fault-test / observer-outage` | 通过 `make collection-fault-test` 发送 10 个 5 秒 SSE 请求，首批 2 个请求进行中重启 Observer。检查 10 个业务响应完整，后续 8 个请求精确对账。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L470) |
+
+## 性能与压力测试
+
+按目标单独执行，避免与其他压测或集群回归争抢资源。平时按 `--test` 选择功能用例。`TestPerformanceThroughGateway` 和 `TestPerformanceViewsAndReplay` 校验 TTFT、TPOT 数据是否正确，可随功能回归执行。无筛选的采集全量和 `--group integration` 都会运行 `TestDirectSpoolThroughput`，需要隔离负载时请避开这两个入口。
+
+### Go 基准与直写吞吐
+
+```bash
+# 仅测 ACK 解码和上游集群名解析
+go test -run '^$' -bench '^(BenchmarkBatchACKDecode|BenchmarkParseUpstreamCluster)$' -benchmem ./pkg/observationwire ./internal/counterservice/models
+# 单独测 SQLite 积压及 Doris 恢复追平，按 Kubernetes 章节清理
+make k8s-test K8S_TEST_ARGS='--context kind-kind --test TestDirectSpoolThroughput'
+```
+
+### 单网关容量与混合上下文
+
+以下命令按需任选。与本地功能回归共用 Docker 环境和报告目录。
+
+```sh
 # 不安装插件与启用插件两组，使用相同输入、连接协议和 Worker 数
 # 开环单网关 200 QPS；20% 1M、50% 200K、20% 500K、10% 100K；60 秒 SSE
 # 每组预热 60 秒、稳定 300 秒，随后排空
@@ -389,18 +565,8 @@ make capacity-test CAPACITY_ARGS='--mode context --workers 8 --connections 64'
 
 工具默认本地 Worker 为 2，客户端连接数默认取 Worker 数的 4 倍且至少为 4；生产 Worker 数以目标网关实际配置为准。容量对照保持请求体采集关闭，插件透传请求正文。合成 1M 内容使用 1000000 次 ` word`，约 5 MB 加 JSON 字段；本测试使用的混合分布为 20% 1M、50% 200K、20% 500K、10% 100K。平均输入 410K token、正文约 2.05 MB，200 QPS 的正文入站速率约 410 MB/s（3.28 Gbit/s），每组 72000 请求约 147.6 GB。压测机、网关和 fixture 均实际传输正文，没有省略或压缩输入以降低负载。32 MiB 用例为大于 32 MiB 的真实序列化请求。
 
-### 本地用例清单
-
-负载生成、合成模型和对账共用 [tests/capacity/main.go](../tests/capacity/main.go)。
-
 | 名称 | 描述 | 测试代码文件 |
 | --- | --- | --- |
-| `collection-regression / baseline` | 通过 `make collection-regression` 运行。无插件基线发送 100 个 16K 合成输入请求，检查业务响应并记录 RSS。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L491) |
-| `collection-regression / enabled` | 启用插件，以同样的 100 个请求做对照，核查完整 SSE、Kafka 消费、Doris 用量和 RSS 增量。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L494) |
-| `collection-regression / large-body` | 发送 4 个超过 32 MiB 的请求，验证正文能完整上传、业务成功且采集对账正确。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L498) |
-| `collection-regression / long-stream` | 发送 2 个持续 65 秒的 SSE 请求，核对业务终态与采集用量。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L499) |
-| `collection-regression / missing-usage` | 上游对 10 个请求省略 usage，核对完整业务响应和 Doris 中的 NULL、unknown 与缺失原因。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L500) |
-| `collection-fault-test / observer-outage` | 通过 `make collection-fault-test` 发送 10 个 5 秒 SSE 请求，首批 2 个请求进行中重启 Observer。检查 10 个业务响应完整，后续 8 个请求精确对账。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L470) |
 | `capacity-test / baseline` | 通过 `make capacity-test` 运行无插件基线。默认单网关开环 200 QPS、60 秒 SSE，预热 60 秒、稳定 300 秒，采样业务吞吐和 RSS。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L491) |
 | `capacity-test / enabled` | 启用插件后重跑同一负载，核对输入比例（20% 1M、50% 200K、20% 500K、10% 100K token）、实际接收速率和采集完整性，并检查相对基线的 RSS 增量是否在 2048 MiB 预算内。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L494) |
 | `capacity-test / mixed-context` | 通过 `make capacity-test CAPACITY_ARGS='--mode context'` 运行 100 个混合上下文请求，并发 100、60 秒 SSE，逐条校验入库结果。 | [scripts/collection_capacity.py](../scripts/collection_capacity.py#L455) |
@@ -452,76 +618,3 @@ python3 scripts/collection_memory_soak.py --workers 8 --connections 64 --waves 3
 工具将当前插件复制到独立输出目录，仅在副本中增加堆统计和主动 GC 控制入口；不替换 dist 发布 Wasm，不修改 SDK。三轮使用同一 Envoy 进程及 Worker VM，60 秒响应及四档上下文分布保持不变；每轮结束后再记录各 Worker 的 GC 前后堆、固定批缓冲容量及进程 RSS。100 QPS 为默认归因负载，不代表 200 QPS 容量达标。主动 GC 的 RSS 不参与正式预算判定，正式容量仍使用原始发布 Wasm 的无插件/启用对照。
 
 输出保存每轮请求结果、RSS、Worker 统计和诊断源码；开始前确认没有其他压测占用本机。工具只清理自身带随机标记的容器和进程。
-
-## 独立 Doris 汇总集成测试
-
-| 名称 | 描述 | 测试代码文件 |
-| --- | --- | --- |
-| `TestDorisNestedSummaries` | 通过 `make summary-test` 在临时 Doris 库运行。验证迁移可重复应用、日/月嵌套物化视图、T+1 调度、北京时间跨天跨月、保留边界、冲突回撤、零行替换和任务确认丢失后的恢复。 | [internal/summaryworker/worker_integration_test.go](../internal/summaryworker/worker_integration_test.go#L68) |
-
-## 第三方 Proxy-Wasm Go SDK 端到端测试（16 项）
-
-入口为 `make -C third_party/proxy-wasm-go-sdk test.e2e`。每个用例用对应上游示例配置启动真实 Envoy，启动与就绪探测见 [third_party/proxy-wasm-go-sdk/e2e/main_test.go](../third_party/proxy-wasm-go-sdk/e2e/main_test.go#L49)。
-
-| 名称 | 描述 | 测试代码文件 |
-| --- | --- | --- |
-| `Test_dispatch_call_on_tick` | 检查定时回调在两个 context 中重复发起 HTTP 调用，并记录 200 和 503 响应。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L29) |
-| `Test_foreign_call_on_tick` | 检查定时回调重复调用宿主的压缩函数。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L45) |
-| `Test_helloworld` | 检查示例 Wasm 加载并进入插件启动回调，输出预期日志。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L57) |
-| `Test_http_auth_random` | 发送带测试头的 HTTP 请求，检查鉴权允许和拒绝均在真实 Envoy 中出现。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L68) |
-| `Test_http_body` | 对 `request` 和 `response` 正文分别检查 `append`、`prepend`、`replace`、`invalid`，核对正文内容及非法操作的回退结果。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L90) |
-| `Test_http_headers` | 检查自定义请求头可读，插件增加的响应头可由客户端读取。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L133) |
-| `Test_http_routing` | 连续请求直到观测到 primary 和 canary 两类路由响应。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L155) |
-| `Test_metrics` | 按请求头值发送不同数量的请求，在 Envoy Prometheus 端点核对计数及标签。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L178) |
-| `Test_network` | 检查 TCP 连接打开与关闭、上下游数据回调、远端地址和上游集群元数据。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L221) |
-| `Test_postpone_requests` | 通过真实请求检查插件暂停和恢复同一 HTTP context。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L251) |
-| `Test_properties` | 验证各路由读取独立属性，对 Cookie、Authorization 和无需鉴权的路由核对响应状态。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L267) |
-| `Test_shared_data` | 发出 10 个成功请求，核对 Wasm 共享数据中的计数。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L307) |
-| `Test_shared_queue` | 访问两个监听端口，检查请求头、响应头和 TCP 数据摘要进出共享队列。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L329) |
-| `Test_vm_plugin_configuration` | 检查 VM 配置和插件配置都能由示例读取。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L356) |
-| `Test_json_validation` | 检查缺少示例 JSON 正文时返回 403，有效 JSON 正文通过并返回 200。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L366) |
-| `Test_multiple_dispatches` | 检查插件发出的 10 次旁路调用全部完成后恢复原响应。 | [third_party/proxy-wasm-go-sdk/e2e/e2e_test.go](../third_party/proxy-wasm-go-sdk/e2e/e2e_test.go#L400) |
-
-### API key 请求头来源专项
-
-采集侧在 Kubernetes Job 内使用固定 `istio/proxyv2:1.13.5`，观察接收端为合成 gRPC 服务，直接核对实际 Wasm Start 帧；该项不证明持久化成功。原有 Bearer 隐私用例另核对 Kafka、Doris 和组件日志。
-
-```bash
-make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-api-key-headers --test TestAPIKeyHeadersThroughGateway --test TestBearerPrivacyAndInvalidInputs --test TestWasmConfigurationDiagnosticsAndFailOpen'
-kubectl --context kind-kind delete namespaces metering-wasm-api-key-headers
-```
-
-限流侧可仅运行头配置专项，使用真实 Istio 双副本网关、Counter Service 及 Redis：
-
-```bash
-make k8s-test-rate-limiter RATE_LIMITER_E2E_ARGS='--headers-only --namespace llm-token-stats-api-key-e2e --output dist/e2e/api-key-headers'
-kubectl --context kind-kind delete namespaces llm-token-stats-api-key-e2e llm-token-stats-api-key-e2e-peer
-```
-
-专项覆盖 `GW-APIKey有序候选`、`GW-APIKey空配置`、`GW-APIKeyAuthorization`、`GW-APIKey策略与故障放行`：候选顺序、大小写、Bearer 前缀、重复/超长/空白/逗号回退、缺失/null/空数组、策略 429、依赖 503 下真实业务 200，以及非法配置禁用功能。脚本默认清理本次主命名空间和 peer 命名空间，保留输出目录中的报告及网关诊断；显式删除命令用于核实或补充清理。以上均为本地隔离验证，不代表生产 G0–G5 验收。
-
-### Token 管理接口与重置专项
-
-`coexistence --quota-management-only` 冷启动两插件，运行配额定向用例。专项测试在空 Redis 中直接写入规则，无需预置账本标记；完整 `coexistence` 中也保留 `token_quota_management_reset`。定向用例覆盖新完整写入格式、GET query 身份、无 ETag/版本、指定用户清零后重新入账及 429、全用户清零、DELETE 后重建从零开始。保留原有用户头候选、双副本共享额度、上游命中及 Doris 统计事件检查。分别执行：
-
-```bash
-make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-quota-api-doris --group coexistence --observer-output-mode doris --quota-management-only'
-make k8s-test K8S_TEST_ARGS='--context kind-kind --namespace metering-wasm-quota-api-kafka --group coexistence --observer-output-mode kafka --quota-management-only'
-```
-
-单元测试另外验证重置后迟到请求继续扣、已入账事件重放不恢复累计、大整数与溢出、最新规则立即切换、删除重建以及禁用保留累计。此项通过不表示规格中的全部故障及容量矩阵已完成。每轮结束删除本次创建的命名空间并保留本地诊断。
-
-### 真实 Redis 管理接口组件验证
-
-[真实 Redis 用例](../internal/counterservice/handler/quota_realredis_test.go)使用 `integration` 构建标签，只连接独立的 loopback Redis；未提供地址时直接失败，不静默跳过。它启动真实 HTTP 管理处理器并执行 Redis Lua，覆盖并发独立/共享槽查询、禁用后的占用、token 跨端口共享、单用户及全用户重置、迟到扣减、去重、删除重建、整数边界和账本不可用响应。
-
-```bash
-docker run --rm -d --name llm-token-stats-quota-api-redis \
-  -p 127.0.0.1:16379:6379 redis:8.6.1 --save '' --appendonly no
-TOKEN_QUOTA_TEST_REDIS_ADDR=127.0.0.1:16379 GOMAXPROCS=1 \
-  go test -tags=integration -count=1 -v \
-  -run '^TestQuotaManagementRealRedis$' ./internal/counterservice/handler
-docker rm -f llm-token-stats-quota-api-redis
-```
-
-此项是组件验证，不包含真实 Envoy 转发、Doris/Kafka 投递及生产容量验收。每次使用唯一测试键前缀，结束时仅清理该前缀。

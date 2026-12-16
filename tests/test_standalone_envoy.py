@@ -43,13 +43,15 @@ class StandaloneTests(unittest.TestCase):
         files = cm['data']
         static = decode_yaml(files['envoy.yaml'])['static_resources']
         upstream, grpc, http = static['clusters']
-        self.assertEqual(upstream['name'], f'outbound|8080||{name}.metering.svc.cluster.local')
+        self.assertEqual([c['name'] for c in static['clusters']], ['models', 'observer', 'counter-service'])
+        self.assertNotIn('outbound|', str(files))
         self.assertEqual(upstream['type'], 'STRICT_DNS')
         addr = upstream['load_assignment']['endpoints'][0]['lb_endpoints'][0]['endpoint']['address']
         self.assertEqual(addr['socket_address'], {'address': name + '-models.models.svc.cluster.local.',
                                                   'port_value': 9000})
         self.assertIn('http2_protocol_options', grpc)
         hcm = static['listeners'][0]['filter_chains'][0]['filters'][0]['typed_config']
+        self.assertEqual(hcm['route_config']['virtual_hosts'][0]['routes'][0]['route']['cluster'], 'models')
         self.assertEqual([f['name'] for f in hcm['http_filters']],
                          ['rate-limiter-wasm', 'gateway-observer', 'envoy.filters.http.router'])
         for f in hcm['http_filters'][:2]:
@@ -62,7 +64,8 @@ class StandaloneTests(unittest.TestCase):
             wasm = resource['typed_config']['config']
             self.assertTrue(wasm['fail_open'])
             self.assertTrue(wasm['vm_config']['nack_on_code_cache_miss'])
-            self.assertEqual(wasm['vm_config']['configuration']['value'], upstream['name'])
+            self.assertEqual(wasm['vm_config']['configuration']['value'], {
+                'upstream_service': 'metering/' + name, 'upstream_port': 8080})
             self.assertIn('local', wasm['vm_config']['code'])
             value = wasm['configuration']['value']
             if isinstance(value, str):

@@ -1,9 +1,12 @@
 package upstreamservice
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/Fangyan33/llm-token-stats/pkg/wasmconfig"
 )
 
 // ValidateService accepts exactly namespace/name and a Kubernetes Service port.
@@ -81,9 +84,26 @@ func PoolCluster(size int, read func() ([]byte, error)) string {
 	if err != nil {
 		return ""
 	}
-	cluster := string(b)
-	if _, _, ok := ParseUpstreamCluster(cluster, "cluster.local"); !ok {
+	// Keep the original VM StringValue readable during upgrades.
+	if strings.HasPrefix(string(b), "outbound|") {
+		if _, _, ok := ParseUpstreamCluster(string(b), "cluster.local"); ok {
+			return string(b)
+		}
 		return ""
 	}
-	return cluster
+	// Envoy passes google.protobuf.Struct as binary protobuf at VM startup.
+	data, err := wasmconfig.ConfigurationJSON(b)
+	if err != nil {
+		return ""
+	}
+	var identity struct {
+		Service string `json:"upstream_service"`
+		Port    int    `json:"upstream_port"`
+	}
+	if json.Unmarshal(data, &identity) != nil || ValidateService(identity.Service, identity.Port) != nil {
+		return ""
+	}
+	namespace, name, _ := strings.Cut(identity.Service, "/")
+	// Counter Service and observation records share the existing wire format.
+	return "outbound|" + strconv.Itoa(identity.Port) + "||" + name + "." + namespace + ".svc.cluster.local"
 }

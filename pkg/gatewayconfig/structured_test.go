@@ -2,10 +2,6 @@ package gatewayconfig
 
 import (
 	"encoding/json"
-	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/structpb"
-	"gopkg.in/yaml.v3"
 	"math"
 	"os"
 	"os/exec"
@@ -13,6 +9,13 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
+	"gopkg.in/yaml.v3"
+
+	"github.com/Fangyan33/llm-token-stats/pkg/wasmconfig"
 )
 
 func TestStructConfigurationAndStrictFailures(t *testing.T) {
@@ -94,7 +97,7 @@ func TestStructRejectsMalformedOrAmbiguousWire(t *testing.T) {
 	duplicate := entry("enabled", []byte{32, 1})
 	for _, data := range [][]byte{entry("x", number), append(append([]byte{}, duplicate...), duplicate...),
 		entry("x", []byte{32, 1, 8, 0}), entry(string([]byte{255}), []byte{32, 1}), entry("x", []byte{26, 255})} {
-		if _, err := configurationJSON(data); err == nil {
+		if _, err := wasmconfig.ConfigurationJSON(data); err == nil {
 			t.Fatal("ambiguous/malformed Struct accepted")
 		}
 	}
@@ -104,7 +107,7 @@ func TestStructRejectsMalformedOrAmbiguousWire(t *testing.T) {
 		child = protowire.AppendBytes(child, nested)
 		nested = entry("nested", child)
 	}
-	if _, err := configurationJSON(nested); err == nil {
+	if _, err := wasmconfig.ConfigurationJSON(nested); err == nil {
 		t.Fatal("Struct nesting limit ignored")
 	}
 }

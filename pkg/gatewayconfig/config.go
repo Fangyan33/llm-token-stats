@@ -1,14 +1,16 @@
 package gatewayconfig
 
 import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"github.com/Fangyan33/llm-token-stats/pkg/requesthost"
 	"github.com/Fangyan33/llm-token-stats/pkg/requestid"
 	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
-	"strings"
-	"unicode"
-	"unicode/utf8"
+	"github.com/Fangyan33/llm-token-stats/pkg/wasmconfig"
 )
 
 // Flush shared transport batches within 10ms without pausing business traffic.
@@ -17,7 +19,7 @@ const MaxTickMS int64 = 10
 func Decode(b []byte) (Config, error) {
 	c := Config{UserIDHeader: []string{"user-id"}, ObservationMaxMS: 1800000}
 	var err error
-	b, err = configurationJSON(b)
+	b, err = wasmconfig.ConfigurationJSON(b)
 	if err != nil {
 		return c, err
 	}

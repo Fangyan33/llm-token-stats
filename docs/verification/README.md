@@ -19,4 +19,4 @@
 - [单网关 200 QPS](gateway-capacity-200qps-verification.md)、[1M 混合上下文与 1000 QPS](gateway-capacity-1m-1000qps-verification.md)
 - [QPS 和 RSS 诊断](gateway-performance-diagnosis-and-optimization.md)、[优化后的复测](gateway-performance-optimization-verification.md)
 
-复现入口见[AI 网关测试手册](../collection-testing.md)。
+复现入口见[AI 网关测试用例指南](../testing-guide.md)。

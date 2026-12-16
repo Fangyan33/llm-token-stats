@@ -1,0 +1,336 @@
+"""Exercise a packaged standalone gateway in a fresh namespace on kind-kind."""
+import argparse
+import hashlib
+import http.client
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+import uuid
+
+import k8s_integration
+import package_distribution as bundle
+import standalone_envoy
+
+FIXTURE = '''
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib, json, socket, time
+class Model(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != '/metrics':
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('content-type', 'text/plain; version=0.0.4')
+        self.end_headers()
+        load = 20 if socket.gethostname().endswith('-busy') else 0
+        for metric, value in [('num_requests_running', load), ('num_requests_waiting', 0),
+                              ('kv_cache_usage_perc', 0.1)]:
+            name = 'vllm:' + metric
+            self.wfile.write(f'# TYPE {name} gauge\\n{name} {value}\\n'.encode())
+
+    def do_POST(self):
+        received = self.rfile.read(int(self.headers.get('content-length', 0)))
+        stream = self.headers.get('x-stream')
+        self.send_response(int(self.headers.get('x-status', '200')))
+        self.send_header('content-type', 'text/event-stream' if stream else 'application/json')
+        self.send_header('x-model', socket.gethostname())
+        self.send_header('x-sha', hashlib.sha256(received).hexdigest())
+        if any(key.lower().startswith(('x-llm-d-', 'x-gateway-', 'x-inference-tier')) for key in self.headers):
+            self.send_header('x-leaked', 'true')
+        self.end_headers()
+        payload = b'{"model":"test","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}'
+        if stream:
+            self.wfile.write(b'data: {"choices":[]}\\n\\n')
+            self.wfile.flush()
+            time.sleep(int(stream))
+            payload = b'data: ' + payload + b'\\n\\ndata: [DONE]\\n\\n'
+        self.wfile.write(payload)
+ThreadingHTTPServer(('0.0.0.0', 8000), Model).serve_forever()
+'''
+
+
+def check(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def wait(probe, seconds=90):
+    deadline = time.monotonic() + seconds
+    while not probe():
+        if time.monotonic() >= deadline:
+            raise RuntimeError('等待超时 ' + str(probe))
+        time.sleep(1)
+
+
+class Suite:
+    def __init__(self, package):
+        self.package = package
+        manifest = json.loads((package / 'manifest.json').read_text())
+        check(manifest.get('deploy_mode') == 'envoy', '需要独立 Envoy 包')
+        self.images = manifest['images']
+        self.epp = 'epp' in self.images
+        self.ns = 'metering-wasm-envoy-' + uuid.uuid4().hex[:8]
+        self.out = bundle.ROOT / 'dist/e2e' / self.ns
+        self.out.mkdir(parents=True)
+        self.forwards = []
+        self.pool_prefix = 'llm-token-stats-pool-'
+        self.app = self.pool_prefix + 'a'
+        self.model = 'llm-token-stats-model'
+
+    def k(self, *args, data=None):
+        return subprocess.run(['kubectl', '--context', 'kind-kind', '-n', self.ns, *args],
+                              input=data, stdout=subprocess.PIPE, check=True, text=True, timeout=240).stdout
+
+    def apply(self, resources):
+        self.k('apply', '-f', '-', data=json.dumps({'apiVersion': 'v1', 'kind': 'List', 'items': resources}))
+
+    def forward(self, pod, port):
+        p = subprocess.Popen(['kubectl', '--context', 'kind-kind', '-n', self.ns,
+                              'port-forward', 'pod/' + pod, '--address=127.0.0.1', ':' + str(port)],
+                             stdout=subprocess.PIPE, text=True)
+        self.forwards.append(p)
+        line = p.stdout.readline()
+        match = re.search(r'127.0.0.1:(\d+)', line)
+        check(match, 'port-forward ' + line)
+        return int(match[1])
+
+    def deploy(self):
+        args = bundle.parser().parse_args(['--mode', 'envoy', '--namespace', self.ns])
+        args.enable_epp = self.epp
+        configs = bundle.configurations(args)
+        observer = configs[0]['data']
+        cfg = json.loads(observer['observer.json'])
+        cfg['observer']['doris_batch']['flush_interval_ms'] = 1000
+        observer['observer.json'] = json.dumps(cfg)
+        self.apply(configs + [x for x in k8s_integration.infrastructure(self.ns)['items']
+                              if x['metadata']['name'] == 'llm-token-stats-doris'])
+        # The first BE heartbeat can precede disk registration by a minute.
+        init = bundle.initialization(args, self.images)
+        redis = (self.package / '00_nstruction/11-redis.yaml').read_text()
+        self.k('create', 'secret', 'generic', 'rate-limiter-redis-secret',
+               '--from-literal=redis-password=isolated-test')
+        self.k('apply', '-f', '-', data=re.sub(r'(?m)^  namespace: .*$', '  namespace: ' + self.ns, redis))
+        for suffix in ('a', 'b'):
+            args.pool_name = suffix
+            _, labels = standalone_envoy.pool_settings(args)
+            self.apply(standalone_envoy.resources(args, self.images, bundle.applications(args, self.images)[0],
+                                                 dict(bundle.gateway_configuration(args), enabled=True), labels))
+            self.add_model(suffix, labels)
+        for suffix in ('a', 'b'):
+            self.k('rollout', 'status', 'sts/' + self.pool_prefix + suffix, '--timeout=200s')
+            if self.epp:
+                self.k('rollout', 'status', 'deployment/' + self.pool_prefix + suffix + '-epp', '--timeout=120s')
+        self.k('rollout', 'status', 'deployment/llm-token-stats-doris', '--timeout=180s')
+
+        def disks_ready():
+            rows = self.sql('SHOW BACKENDS').splitlines()
+            # Until the first disk report Doris can expose a 1-byte placeholder.
+            for row in rows:
+                cols = row.split('\t')
+                if len(cols) <= 15 or cols[9] != 'true':
+                    continue
+                capacity = cols[14].split()
+                if (len(capacity) == 2 and capacity[1] in ('MB', 'GB', 'TB', 'PB')
+                        and float(capacity[0]) > 0):
+                    return True
+            return False
+
+        wait(disks_ready, 180)
+        self.apply(init)
+        self.k('wait', '--for=condition=complete', 'job/llm-token-stats-doris-init', '--timeout=210s')
+
+    def add_model(self, suffix, labels):
+        model = bundle.resource('Pod', self.model + '-' + suffix, self.ns, spec={'containers': [{
+            'name': 'model', 'image': 'python:3.10-slim', 'imagePullPolicy': 'Never',
+            'command': ['python3', '-c', FIXTURE]}]})
+        if suffix == 'busy':
+            model['spec']['containers'][0]['readinessProbe'] = {
+                'exec': {'command': ['sh', '-c', 'test ! -e /tmp/unready']},
+                'periodSeconds': 2, 'failureThreshold': 1}
+        model['metadata']['labels'] = labels
+        self.apply([model])
+
+    def sql(self, sql):
+        return self.k('exec', 'deployment/llm-token-stats-doris', '--',
+                      'mysql', '-uroot', '-P9030', '-h127.0.0.1', '-N', '-e', sql).strip()
+
+    def cases(self):
+        a, other, b = [self.forward(self.pool_prefix + pod, 8080) for pod in ('a-0', 'a-1', 'b-0')]
+        cs = self.forward(self.app + '-0', 8081)
+
+        def call(port, path='/v1/chat/completions', payload=None, **headers):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
+            body = payload if isinstance(payload, str) else json.dumps(payload or {'model': 'test', 'messages': [{'role': 'user', 'content': 'hi'}]})
+            conn.request('PUT' if payload and port == cs else 'POST', path, body,
+                         {'Host': 'test.local', 'content-type': 'application/json',
+                          'x-sfe-api-key': 'synthetic', 'x-sfe-user-id': 'test', **headers})
+            resp = conn.getresponse()
+            if self.epp and resp.getheader('x-model'):
+                check(not resp.getheader('x-leaked'), '模型收到了内部调度头')
+                check(resp.getheader('x-sha') == hashlib.sha256(body.encode()).hexdigest(), '正文发生变化')
+            if 'x-stream' in headers:
+                return resp
+            result = resp.status, resp.getheader('x-model'), resp.read()
+            conn.close()
+            return result
+
+        def hits(port, suffix):
+            return call(port)[:2] == (200, self.model + '-' + suffix)
+
+        for port, suffix in [(a, 'a'), (other, 'a'), (b, 'b')]:
+            wait(lambda: hits(port, suffix))
+        check(call(a, **{'x-status': '503'})[:2] == (503, self.model + '-a'), '上游错误未透传')
+        print('--- PASS: TestStandaloneForward')
+        if self.epp:
+            self.epp_cases(a, other, call)
+        service = self.ns + '/' + self.app
+        quota = {'service': service, 'port': 8080, 'enabled': True, 'max_concurrent': 1,
+                 'api_key_hash': hashlib.sha256(b'').hexdigest()}
+        check(call(cs, '/conn-quota', quota)[0] == 200, '并发规则写入失败')
+        stream = call(a, **{'x-stream': '12'})
+        check(stream.status == 200 and stream.readline().startswith(b'data:'), 'SSE 未开始')
+        check(call(other)[0] == 429 and hits(b, 'b'), '共享并发或跨池隔离失败')
+        self.k('label', 'pod', self.model + '-a', 'inference-pool-')
+        check(stream.read().endswith(b'[DONE]\n\n'), '摘除中 SSE 被截断')
+        wait(lambda: call(other)[0] == 503)
+        self.k('label', 'pod', self.model + '-a', 'inference-pool=a')
+        wait(lambda: hits(other, 'a'))
+        print('--- PASS: TestStandaloneQuotaAndDrain')
+        tokens = {'service': service, 'enabled': True, 'periods': [{'max_tokens': 0}],
+                  'api_key_hash': hashlib.sha256(b'synthetic').hexdigest()}
+        check(call(cs, '/token-quota', tokens)[0] == 200, 'Token 规则写入失败')
+        check(call(a)[0] == 429 and hits(b, 'b'), 'Token 限流失败')
+        print('--- PASS: TestStandaloneTokenQuota')
+        query = ("SELECT COUNT(DISTINCT gateway_instance_id) FROM metering.events_raw "
+                 "WHERE event_type='usage_observed' AND input_tokens=2 AND output_tokens=3")
+        wait(lambda: self.sql(query) == '3')
+        print('--- PASS: TestStandaloneDoris')
+        for fault in ('missing', 'invalid'):
+            args = bundle.parser().parse_args(['--mode', 'envoy', '--namespace', self.ns,
+                                               '--pool-name', fault, '--replicas', '1',
+                                               '--model-label', 'inference-pool=b'])
+            name, labels = standalone_envoy.pool_settings(args)
+            items = standalone_envoy.resources(args, self.images, bundle.applications(args, self.images)[0],
+                                               dict(bundle.gateway_configuration(args), enabled=True), labels)
+            files = items[1]['data']
+            for key in ('gateway-observer.yaml', 'rate-limiter-wasm.yaml'):
+                target = '/opt/wasm/missing.wasm' if fault == 'missing' else '/etc/llm-gateway/envoy.yaml'
+                files[key] = re.sub(r'/opt/wasm/[a-z0-9-]+[.]wasm', target, files[key])
+            self.apply(items)
+            self.k('rollout', 'status', 'sts/' + name, '--timeout=120s')
+            faulty = self.forward(name + '-0', 8080)
+            wait(lambda: hits(faulty, 'b'))
+            log = self.k('logs', name + '-0', '-c', 'envoy')
+            (self.out / (fault + '.log')).write_text(log)
+            check(log.count('Filesystem config update rejected') >= 2, '未验证两个 ECDS 加载故障')
+            print('--- PASS: TestStandaloneWasm' + fault.title())
+        self.k('scale', 'deployment/rate-limiter-redis', '--replicas=0')
+        self.k('wait', '--for=delete', 'pod', '-l', 'app=rate-limiter-redis', '--timeout=60s')
+        wait(lambda: hits(a, 'a'))
+        print('--- PASS: TestStandaloneRedisFailure')
+
+    def epp_cases(self, a, other, call):
+        deploy = 'deployment/' + self.app + '-epp'
+        check(self.k('get', deploy, '-o', 'jsonpath={.status.readyReplicas}') == '1', '池内应有一个 EPP')
+        busy = self.model + '-busy'
+        normal = self.model + '-a'
+        label = 'llm-d.ai/context-length-range'
+        self.add_model('busy', {'inference-pool': 'a', label: '0-128'})
+        self.k('label', 'pod', normal, label + '=129-65536')
+        self.k('wait', '--for=condition=Ready', 'pod/' + busy, '--timeout=60s')
+        busy_ip = self.k('get', 'pod', busy, '-o', 'jsonpath={.status.podIP}')
+        fake = {'x-gateway-destination-endpoint': busy_ip + ':8000',
+                'x-llm-d-pin-host-port': busy_ip + ':8000', 'x-inference-tier': 'high'}
+        long = {'model': 'test', 'messages': [{'role': 'user', 'content': 'word ' * 1024}]}
+
+        def request(port, payload=None):
+            # Schedule only POST requests, never the management API PUTs.
+            return call(port, payload=payload, **fake)[:2]
+
+        def correct():
+            return all(request(port) == (200, busy) and request(port, long) == (200, normal)
+                       for port in (a, other))
+
+        wait(lambda: all(correct() for _ in range(3)))
+        print('--- PASS: TestEPPContextAcrossGateways')
+        self.k('exec', busy, '--', 'touch', '/tmp/unready')
+        self.k('wait', '--for=condition=Ready=false', 'pod/' + busy, '--timeout=30s')
+        wait(lambda: all(request(port) == (200, normal) for port in (a, other) * 4))
+        self.k('exec', busy, '--', 'rm', '/tmp/unready')
+        wait(lambda: all(correct() for _ in range(3)))
+        print('--- PASS: TestEPPReadiness')
+        self.k('label', 'pod', normal, label + '=0-128', '--overwrite')
+
+        def unloaded():
+            return all(request(port) == (200, normal) for port in (a, other) * 8)
+
+        wait(unloaded)
+        print('--- PASS: TestEPPRunningRequests')
+        for port in (a, other):
+            check(request(port, '{broken') in ((200, normal), (200, busy)), '调度解析失败未原样转发')
+        print('--- PASS: TestEPPInvalidPayload')
+        check(call(a, **{'x-sfe-request-id': 'pick-once'})[:2] == (200, normal), '选址验证失败')
+        stream = call(a, **{'x-stream': '5'})
+        check(stream.readline().startswith(b'data:'), 'EPP 模式流式请求未开始')
+        self.k('scale', deploy, '--replicas=0')
+        check(stream.read().endswith(b'[DONE]\n\n'), 'EPP 停机中断了流式请求')
+        self.k('wait', '--for=delete', 'pod', '-l', 'app=' + self.app + '-epp', '--timeout=90s')
+        wait(lambda: {request(a), request(other)} == {(200, normal), (200, busy)})
+        check(call(a, **{'x-sfe-request-id': 'fallback-once'})[0] == 200, '回退验证失败')
+        print('--- PASS: TestEPPFallback')
+        self.k('scale', deploy, '--replicas=1')
+        self.k('rollout', 'status', deploy, '--timeout=120s')
+        wait(unloaded)
+        self.k('label', 'pod', busy, 'inference-pool-')
+        self.k('label', 'pod', normal, label + '-')
+        print('--- PASS: TestEPPRecovery')
+        sql = ("SELECT logical_request_id, COUNT(*), COUNT(DISTINCT event_type), "
+               "COUNT(DISTINCT observation_id) FROM metering.events_raw "
+               "WHERE logical_request_id IN ('pick-once','fallback-once') "
+               "GROUP BY logical_request_id ORDER BY logical_request_id")
+        wait(lambda: self.sql(sql).splitlines() == ['fallback-once\t2\t2\t1', 'pick-once\t2\t2\t1'])
+        print('--- PASS: TestEPPSingleObservation')
+
+    def run(self):
+        nodes = json.loads(self.k('get', 'nodes', '-o', 'json'))['items']
+        check(nodes and all(n['status']['nodeInfo']['kubeletVersion'] == 'v1.22.17' for n in nodes),
+              '需要 kind-kind Kubernetes 1.22.17')
+        names = ['gateway', 'observer', 'counter-service', 'redis', 'doris']
+        if self.epp:
+            names.append('epp')
+        for image in [self.images[k] for k in names] + ['python:3.10-slim']:
+            subprocess.run(['kind', 'load', 'docker-image', '--name', 'kind', image], check=True)
+        print(self.out)
+        self.k('create', 'namespace', self.ns)
+        try:
+            self.k('label', 'namespace', self.ns, 'istio-injection=disabled')
+            self.deploy()
+            self.cases()
+        finally:
+            for proc in self.forwards:
+                proc.terminate()
+                proc.wait()
+            try:
+                (self.out / 'pods.txt').write_text(self.k('get', 'pods', '-o', 'wide'))
+                (self.out / 'events.txt').write_text(self.k('get', 'events'))
+                for suffix in ('a', 'b'):
+                    if self.epp:
+                        with (self.out / (suffix + '-epp.log')).open('w') as log:
+                            subprocess.run(['kubectl', '--context', 'kind-kind', '-n', self.ns, 'logs',
+                                            'deployment/' + self.pool_prefix + suffix + '-epp', '--tail=100'],
+                                           stdout=log, stderr=log, timeout=30)
+                    for container in ('envoy', 'observer', 'counter-service'):
+                        with (self.out / (suffix + '-' + container + '.log')).open('w') as log:
+                            subprocess.run(['kubectl', '--context', 'kind-kind', '-n', self.ns, 'logs',
+                                            '-l', 'app=' + self.pool_prefix + suffix + '-spool',
+                                            '-c', container, '--tail=100'], stdout=log, stderr=log)
+            finally:
+                self.k('delete', 'namespaces', self.ns)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--package', type=Path, default=Path('dist/package'))
+    Suite(parser.parse_args().package).run()

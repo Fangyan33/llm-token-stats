@@ -1,0 +1,55 @@
+replica_count: 2
+# 镜像须内置采集和限流 Wasm
+image:
+  repository: llm-token-stats-envoy
+  tag: "14d5221a4282"
+  pull_policy: IfNotPresent
+service:
+  port: 8080
+upstream:
+  port: 8000
+  # 空映射使用 sfe-inference-pool=<release 名>，非空时整体替换
+  selector: {}
+
+# 已有公共服务，跨命名空间可填完整域名
+observer:
+  host: llm-token-stats-observer
+  port: 9090
+counter_service:
+  host: rate-limiter-counter-service
+  port: 8080
+
+epp:
+  image:
+    repository: ghcr.io/llm-d/llm-d-router-endpoint-picker
+    tag: "v1.1.0"
+    pull_policy: IfNotPresent
+  # 已有账号，需对本命名空间 Pod 有 get/list/watch 权限
+  service_account_name: sfe-inference-epp
+  resources: {}
+
+routing:
+  # round_robin / running_requests / context_length / weighted
+  strategy: round_robin
+  context_length:
+    label: llm-d.ai/context-length-range
+  weights:
+    running_requests: 4
+    context_length: 8
+  priority_queue:
+    # 仅允许可信入口访问，入口须覆盖等级和脱敏身份头
+    enabled: false
+    max_wait_seconds: 10
+    max_requests: 500
+    queue_depth_threshold: 5
+    kv_cache_threshold: 0.8
+    # 保留 standard 作为默认等级，数值越大优先级越高
+    priorities:
+      premium: 100
+      standard: 0
+      batch: -10
+
+resources: {}
+image_pull_secrets: []
+node_selector: {}
+tolerations: []

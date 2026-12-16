@@ -1,0 +1,315 @@
+{{- $q := .Values.routing.priority_queue -}}
+{{- $pick := or $q.enabled (ne .Values.routing.strategy "round_robin") -}}
+{{- $wait := ternary (int $q.max_wait_seconds) 0 $q.enabled -}}
+admin:
+  address:
+    socket_address:
+      address: "127.0.0.1"
+      port_value: 9901
+static_resources:
+  listeners:
+    -
+      name: gateway
+      address:
+        socket_address:
+          address: "0.0.0.0"
+          port_value: 8080
+      filter_chains:
+        -
+          filters:
+            -
+              name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: gateway
+                http_filters:
+                  -
+                    name: rate-limiter-wasm
+                    config_discovery:
+                      config_source:
+                        resource_api_version: V3
+                        path_config_source:
+                          path: /etc/llm-gateway/rate-limiter-wasm.yaml
+                      apply_default_config_without_warming: true
+                      type_urls:
+                        - type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+                        - type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_config:
+                        "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                        default_source_code:
+                          inline_string: "function envoy_on_request(handle) end"
+                  -
+                    name: gateway-observer
+                    config_discovery:
+                      config_source:
+                        resource_api_version: V3
+                        path_config_source:
+                          path: /etc/llm-gateway/gateway-observer.yaml
+                      apply_default_config_without_warming: true
+                      type_urls:
+                        - type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+                        - type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_config:
+                        "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                        default_source_code:
+                          inline_string: "function envoy_on_request(handle) end"
+
+                  -
+                    name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+
+                          function envoy_on_request(h)
+                            local headers = h:headers()
+                            {{ if $q.enabled }}
+                            local tier = headers:get("x-inference-tier") or "standard"
+                            local identity = headers:get("x-llm-d-inference-fairness-id") or "anonymous"
+                            {{ end }}
+                            local remove = {}
+                            for key, _ in pairs(headers) do
+                              if key:match("^x%-gateway%-") or key:match("^x%-llm%-d%-") or
+                                 key:match("^x%-prefiller%-") or key:match("^x%-kv%-cache%-") or
+                                 key == "x-data-parallel-host-port" or key == "x-encoder-hosts-ports" or
+                                 key == "x-inference-tier" or key == "x-envoy-original-dst-host" then
+                                table.insert(remove, key)
+                              end
+                            end
+                            for _, key in ipairs(remove) do headers:remove(key) end
+                            {{ if $pick }}
+                            local path = (headers:get(":path") or ""):match("^[^?]+")
+                            local size = tonumber(headers:get("content-length"))
+                            if headers:get(":method") ~= "POST" or not size or size <= 0 or size > 8388608
+                               or headers:get("content-encoding") or
+                               (path ~= "/v1/chat/completions" and path ~= "/v1/completions" and
+                                path ~= "/v1/embeddings" and path ~= "/v1/responses") then return end
+                            local body = h:body()
+                            if not body or body:length() ~= size then return end
+                            local result = h:httpCall("epp-pick", {
+                              [":method"]="POST", [":path"]=path, [":authority"]="scheduler",
+                              {{ if $q.enabled }}
+                              ["x-inference-tier"]=tier,
+                              ["x-llm-d-inference-fairness-id"]=identity,
+                              {{ end }}
+                              ["content-type"]="application/json"
+                            }, body:getBytes(0, size), {{ mul 1000 (add $wait 2) }})
+                            if result and result[":status"] == "204" then
+                              local target = result["x-gateway-destination-endpoint"]
+                              if target and target:match("^%d+%.%d+%.%d+%.%d+:{{ .Values.upstream.port }}$") then
+                                h:setUpstreamOverrideHost(target, false)
+                              end
+                            end
+                            {{ end }}
+                          end
+                  -
+                    name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                stream_idle_timeout: "1800s"
+                route_config:
+                  name: pool
+                  virtual_hosts:
+                    -
+                      name: inference
+                      domains:
+                        - "*"
+                      routes:
+                        -
+                          name: inference
+                          match:
+                            prefix: /
+                          route:
+                            cluster: models
+                            timeout: "0s"
+{{ if $pick }}
+      per_connection_buffer_limit_bytes: 8388608
+    -
+      name: picker
+      address:
+        socket_address:
+          address: "127.0.0.1"
+          port_value: 19002
+      per_connection_buffer_limit_bytes: 8388608
+      filter_chains:
+        -
+          filters:
+            -
+              name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: picker
+                http_filters:
+                  -
+                    name: envoy.filters.http.ext_proc
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+                      grpc_service:
+                        envoy_grpc:
+                          cluster_name: epp
+                        timeout: "{{ add $wait 2 }}s"
+                      message_timeout: "{{ add $wait 1 }}s"
+                      failure_mode_allow: true
+                      processing_mode:
+                        request_header_mode: SEND
+                        request_body_mode: FULL_DUPLEX_STREAMED
+                        request_trailer_mode: SEND
+                        response_header_mode: SEND
+                        response_body_mode: FULL_DUPLEX_STREAMED
+                        response_trailer_mode: SEND
+                  -
+                    name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+
+                          function envoy_on_request(h)
+                            local key = "x-gateway-destination-endpoint"
+                            h:respond({[":status"]="204", [key]=h:headers():get(key)})
+                          end
+                  -
+                    name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: picker
+                  virtual_hosts:
+                    -
+                      name: local
+                      domains:
+                        - scheduler
+                      routes:
+                        -
+                          match:
+                            prefix: /
+                          direct_response:
+                            status: 503
+{{ end }}
+    # 保持 Wasm 的 gRPC 目标为静态地址。DNS 无成员时由 TCP 代理异步断开，
+    # 避免在 Wasm 打开流的调用栈内同步触发关闭回调。
+    - name: observer-relay
+      address:
+        socket_address:
+          address: "127.0.0.1"
+          port_value: 19090
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: observer_relay
+                cluster: observer-remote
+                idle_timeout: 0s
+  clusters:
+    -
+      name: models
+      connect_timeout: "2s"
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: models
+        endpoints:
+          -
+            lb_endpoints:
+              -
+                endpoint:
+                  address:
+                    socket_address:
+                      address: {{ .Release.Name }}-models.{{ .Release.Namespace }}.svc.cluster.local.
+                      port_value: {{ .Values.upstream.port }}
+      dns_refresh_rate: "5s"
+      dns_lookup_family: V4_ONLY
+      lb_policy: ROUND_ROBIN
+    -
+      name: observer
+      type: STATIC
+      connect_timeout: "2s"
+      http2_protocol_options: {}
+      load_assignment:
+        cluster_name: observer
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: "127.0.0.1"
+                      port_value: 19090
+    - name: observer-remote
+      connect_timeout: "2s"
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      load_assignment:
+        cluster_name: observer-remote
+        endpoints:
+          -
+            lb_endpoints:
+              -
+                endpoint:
+                  address:
+                    socket_address:
+                      address: {{ include "pool.host" (dict "host" .Values.observer.host "namespace" .Release.Namespace) }}
+                      port_value: {{ .Values.observer.port }}
+    -
+      name: counter-service
+      connect_timeout: "2s"
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      load_assignment:
+        cluster_name: counter-service
+        endpoints:
+          -
+            lb_endpoints:
+              -
+                endpoint:
+                  address:
+                    socket_address:
+                      address: {{ include "pool.host" (dict "host" .Values.counter_service.host "namespace" .Release.Namespace) }}
+                      port_value: {{ .Values.counter_service.port }}
+{{ if $pick }}
+    -
+      name: epp-pick
+      connect_timeout: "2s"
+      type: STATIC
+      load_assignment:
+        cluster_name: epp-pick
+        endpoints:
+          -
+            lb_endpoints:
+              -
+                endpoint:
+                  address:
+                    socket_address:
+                      address: "127.0.0.1"
+                      port_value: 19002
+    -
+      name: epp
+      connect_timeout: "0.25s"
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: epp
+        endpoints:
+          -
+            lb_endpoints:
+              -
+                endpoint:
+                  address:
+                    socket_address:
+                      address: {{ .Release.Name }}-epp.{{ .Release.Namespace }}.svc.cluster.local.
+                      port_value: 9002
+                  health_check_config:
+                    port_value: 9003
+      dns_lookup_family: V4_ONLY
+      http2_protocol_options: {}
+      common_lb_config:
+        healthy_panic_threshold:
+          value: 0
+      health_checks:
+        -
+          timeout: "1s"
+          interval: "2s"
+          no_traffic_interval: "2s"
+          healthy_threshold: 1
+          unhealthy_threshold: 1
+          grpc_health_check:
+            service_name: readiness
+{{ end }}

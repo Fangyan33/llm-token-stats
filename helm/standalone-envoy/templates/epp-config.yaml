@@ -1,0 +1,10 @@
+{{- if or .Values.routing.priority_queue.enabled (ne .Values.routing.strategy "round_robin") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-epp
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  plugins.yaml: |
+    {{- tpl (.Files.Get "files/plugins.yaml") . | nindent 4 }}
+{{- end }}

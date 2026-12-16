@@ -1,0 +1,53 @@
+version_info: "1"
+resources:
+  -
+    "@type": type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig
+    name: rate-limiter-wasm
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+      config:
+        name: rate-limiter-wasm
+        root_id: rate-limiter-root
+        fail_open: true
+        vm_config:
+          vm_id: rate-limiter-wasm
+          runtime: envoy.wasm.runtime.v8
+          nack_on_code_cache_miss: true
+          configuration:
+            "@type": type.googleapis.com/google.protobuf.Struct
+            value:
+              upstream_service: {{ .Release.Namespace }}/{{ .Release.Name }}
+              upstream_port: {{ .Values.service.port }}
+          code:
+            local:
+              filename: /opt/wasm/rate-limiter-plugin.wasm
+          environment_variables:
+            host_env_keys:
+              - LOG_LEVEL
+        configuration:
+          "@type": type.googleapis.com/google.protobuf.StringValue
+          value: |
+            accepted_request_hosts:
+              - "*"
+            api_key_header:
+              - x-sfe-api-key
+              - Authorization
+            user_id_header:
+              - x-sfe-user-id
+            token_quota:
+              enabled: true
+              cluster: counter-service
+              timeout_ms: 5000
+            distributed_limit:
+              enabled: true
+              backend: counter_service
+              counter_service:
+                cluster: counter-service
+                timeout_ms: 5000
+                lease_ttl_ms: 30000
+                acquire_path: /acquire
+                release_path: /release
+                renew_path: /renew
+            error_response:
+              status_code: 429
+              message: "Concurrent request limit exceeded"

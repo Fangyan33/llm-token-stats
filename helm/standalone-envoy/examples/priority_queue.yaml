@@ -1,0 +1,4 @@
+routing:
+  strategy: round_robin
+  priority_queue:
+    enabled: true

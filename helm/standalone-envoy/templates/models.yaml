@@ -1,0 +1,15 @@
+{{- if not (regexMatch "^[a-z][a-z0-9-]*$" .Release.Name) }}{{ fail "release 名必须是以小写字母开头的 DNS 标签" }}{{ end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-models
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    {{- include "pool.selector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.upstream.port }}
+      targetPort: {{ .Values.upstream.port }}

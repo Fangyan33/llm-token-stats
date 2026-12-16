@@ -1,0 +1,110 @@
+ ## 三、路由策略
+
+  ### 1. RR 轮询
+
+  routing:
+    strategy: round_robin
+
+  使用 Envoy 原生 ROUND_ROBIN，通过 Headless Service 发现就绪模型实例。关闭排队时无需部署 EPP。
+
+  ### 2. 真实运行请求数感知
+
+  routing:
+    strategy: running_requests
+
+  EPP 从模型 /metrics 获取 vllm:num_requests_running，使用 running-requests-size-scorer 评分，优先选择实际运行请求数较少的实例。
+
+  统计范围包含其他入口发送给模型的请求。同分实例轮询。
+
+  ### 3. 输入上下文长度感知
+
+  routing:
+    strategy: context_length
+
+  模型 Pod 通过标签声明适合处理的输入 Token 范围。
+
+  # 短上下文实例
+  labels:
+    sfe-inference-pool: deepseek
+    llm-d.ai/context-length-range: "0-8192"
+
+  # 长上下文实例
+  labels:
+    sfe-inference-pool: deepseek
+    llm-d.ai/context-length-range: "8193-131072"
+
+  使用现有 EPP 的 context-length-aware 插件估算输入 Token 数并进行范围过滤和评分。无范围标签的实例保留为通用候选实例。
+
+  ### 4. API Key 优先级排队
+
+  排队功能独立于实例选择策略，可与任意路由策略组合。
+
+  routing:
+    strategy: round_robin
+
+    priority_queue:
+      enabled: true
+      priorities:
+        premium: 100
+        standard: 0
+        batch: -10
+
+  可信入口负责 API Key 认证、等级查询和防止客户端伪造，向 Envoy 注入以下请求头。
+
+   请求头                           含义
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━
+   x-inference-tier                 API Key 对应的等级
+  ───────────────────────────────  ────────────────────
+   x-llm-d-inference-fairness-id    API Key 脱敏身份
+
+  使用 EPP v1.1.0 内置的 qos-contract、Flow Control 和 utilization-detector 实现。
+
+  • 每个推理池使用单活 EPP，多个 Envoy 副本共享同一队列。
+  • 根据模型等待请求数和 KV Cache 使用率判断池的繁忙程度，由 EPP 根据饱和度控制下发。
+  • 优先级数值越大越先出队，同等级不同 Key 之间轮询，同 Key 内先进先出。
+  • 缺少有效等级时使用 standard，缺少脱敏身份时使用公共身份。
+  • 不抢占正在运行的请求，不中断 SSE。
+  • 调度请求仅携带可信等级和脱敏身份，不向 EPP 传递明文 API Key，不向模型透传调度控制头。
+  • 队列满、等待超时或 EPP 故障时，回退至池内正常转发。
+
+  ### 5. 混合加权策略
+
+  routing:
+    strategy: weighted
+
+    weights:
+      running_requests: 4
+      context_length: 8
+
+    priority_queue:
+      enabled: true
+
+  先进行优先级排队，再对候选模型实例进行加权评分。
+
+  综合得分 = 运行请求数得分 × 4
+           + 上下文匹配得分 × 8
+
+  使用 EPP 原生评分机制，选择综合得分最高的实例，同分轮询。权重只表示相对重要程度，无需合计为 100。
+
+   策略                实例选择依据              支持优先级排队
+  ━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━
+   round_robin         轮询                      是
+  ──────────────────  ────────────────────────  ────────────────
+   running_requests    实际运行请求数            是
+  ──────────────────  ────────────────────────  ────────────────
+   context_length      输入 Token 长度           是
+  ──────────────────  ────────────────────────  ────────────────
+   weighted            运行请求数与上下文加权    是
+
+  开启排队的轮询模式由 EPP 负责排队，出队后继续使用轮询选址。
+
+  ## 四、故障放行与配置约束
+
+  • 保留双 Wasm 的 ECDS 独立加载、Lua 透传默认配置、fail_open 和 nack_on_code_cache_miss。
+  • Observer 使用外部 gRPC 服务，Counter Service 使用外部 HTTP 服务。依赖不可用时继续业务转发，保留正常限流策略拒绝。
+  • 沿用现有 Envoy 内部选址子请求机制，业务请求及 SSE 响应始终由 Envoy 直接与模型通信。
+  • 保留现有 8 MiB 调度正文上限和支持的四个推理接口。超大、压缩、无法确定长度及不适合调度的请求直接走池内负载均衡。
+  • 启用排队时，根据最大等待时间同步调整 Lua、gRPC 和 ext_proc 超时，避免现有 2 秒选址超时提前结束排队。
+  • EPP 返回错误、目标无效或超时时回退至池内 RR，确保业务请求最多下发一次。优先级仅对正常排队的请求生效。
+  • 使用 values.schema.json 和模板校验非法策略、端口、权重、队列阈值、等级冲突和可能选中网关自身的标签。
+  • 配置变更通过 checksum 触发对应 Deployment 滚动更新。

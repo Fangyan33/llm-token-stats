@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+data:
+{{- range $file := list "envoy.yaml" "gateway-observer.yaml" "rate-limiter-wasm.yaml" }}
+  {{ $file }}: |
+    {{- tpl ($.Files.Get (printf "files/%s" $file)) $ | nindent 4 }}
+{{- end }}

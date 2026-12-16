@@ -1,0 +1,137 @@
+{{- $v := .Values }}
+{{- $pool := .Release.Name }}
+{{- $selector := include "pool.selector" . | fromYaml }}
+{{- $pairs := list }}
+{{- range $k, $val := $selector }}
+  {{- $pairs = append $pairs (printf "%s=%s" $k $val) }}
+{{- end }}
+{{- range $component := list "envoy" "epp" }}
+{{- $epp := eq $component "epp" }}
+{{- if or (not $epp) $v.routing.priority_queue.enabled (ne $v.routing.strategy "round_robin") }}
+{{- $name := ternary (printf "%s-epp" $pool) $pool $epp }}
+{{- $settings := ternary $v.epp $v $epp }}
+{{- $labels := dict "app.kubernetes.io/instance" $pool "app.kubernetes.io/component" $component }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+spec:
+  selector:
+    {{- toYaml $labels | nindent 4 }}
+  ports:
+    {{- if $epp }}
+    - name: grpc
+      port: 9002
+    - name: health
+      port: 9003
+    {{- else }}
+    - name: http
+      port: {{ $v.service.port }}
+      targetPort: 8080
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+spec:
+  replicas: {{ ternary 1 $v.replica_count $epp }}
+  strategy:
+    type: {{ ternary "Recreate" "RollingUpdate" $epp }}
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+      annotations:
+        sidecar.istio.io/inject: "false"
+        checksum/config: {{ include (printf "%s/%s.yaml" $.Template.BasePath (ternary "epp-config" "config" $epp)) $ | sha256sum | quote }}
+    spec:
+      {{- if $epp }}
+      serviceAccountName: {{ $v.epp.service_account_name | quote }}
+      {{- else }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      {{- end }}
+      imagePullSecrets:
+        {{- toYaml $v.image_pull_secrets | nindent 8 }}
+      nodeSelector:
+        {{- toYaml $v.node_selector | nindent 8 }}
+      tolerations:
+        {{- toYaml $v.tolerations | nindent 8 }}
+      containers:
+        - name: {{ $component }}
+          image: {{ printf "%s:%s" $settings.image.repository $settings.image.tag | quote }}
+          imagePullPolicy: {{ $settings.image.pull_policy }}
+          resources:
+            {{- toYaml $settings.resources | nindent 12 }}
+          {{- if $epp }}
+          args:
+            - {{ printf "--endpoint-selector=%s" (join "," $pairs) | quote }}
+            - --endpoint-target-ports={{ $v.upstream.port }}
+            - --pool-namespace={{ $.Release.Namespace }}
+            - --config-file=/config/plugins.yaml
+            - --grpc-port=9002
+            - --grpc-health-port=9003
+            - --secure-serving=false
+            - --enable-pprof=false
+            - --metrics-endpoint-auth=false
+            - --tracing=false
+            {{- if $v.routing.priority_queue.enabled }}
+            - --allow-experimental-plugins
+            {{- end }}
+          ports:
+            - name: grpc
+              containerPort: 9002
+            - name: health
+              containerPort: 9003
+          {{- else }}
+          command:
+            - /usr/local/bin/envoy
+          args:
+            - -c
+            - /etc/llm-gateway/envoy.yaml
+            - --concurrency
+            - "2"
+            - --config-yaml
+            - |
+              node:
+                id: "$(GATEWAY_POD_NAME)"
+                cluster: {{ $pool | quote }}
+                metadata:
+                  NAME: "$(GATEWAY_POD_NAME)"
+                  NAMESPACE: "$(GATEWAY_POD_NAMESPACE)"
+          ports:
+            - name: http
+              containerPort: 8080
+          {{- end }}
+          env:
+            - name: {{ ternary "POD_NAME" "GATEWAY_POD_NAME" $epp }}
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: {{ ternary "NAMESPACE" "GATEWAY_POD_NAMESPACE" $epp }}
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LOG_LEVEL
+              value: info
+          readinessProbe:
+            tcpSocket:
+              port: {{ ternary "grpc" "http" $epp }}
+            periodSeconds: 2
+          volumeMounts:
+            - name: config
+              mountPath: {{ ternary "/config" "/etc/llm-gateway" $epp }}
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name | quote }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,87 @@
+{{- $r := .Values.routing -}}
+{{- $q := $r.priority_queue -}}
+{{- $mix := eq $r.strategy "weighted" -}}
+{{- $context := or $mix (eq $r.strategy "context_length") -}}
+{{- $running := or $mix (eq $r.strategy "running_requests") -}}
+{{- $bands := dict -}}
+{{- $order := list -}}
+{{- range $name, $value := $q.priorities -}}
+  {{- $key := printf "%010d" (add 2147483648 (int $value)) -}}
+  {{- if hasKey $bands $key }}{{ fail "优先级数值不能重复" }}{{ end -}}
+  {{- $_ := set $bands $key $name -}}
+  {{- $order = append $order $key -}}
+{{- end -}}
+{{- $order = reverse (sortAlpha $order) -}}
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+{{- if $q.enabled }}
+featureGates:
+  - flowControl
+flowControl:
+  saturationDetector:
+    pluginRef: utilization-detector
+  maxRequests: {{ $q.max_requests | quote }}
+  maxBytes: "1Gi"
+  defaultRequestTTL: "{{ $q.max_wait_seconds }}s"
+  enableEviction: false
+  priorityBands:
+    {{- range $key := $order }}
+    - priority: {{ get $q.priorities (get $bands $key) | int }}
+      maxRequests: {{ $q.max_requests | quote }}
+      maxBytes: "1Gi"
+      fairnessPolicyRef: round-robin-fairness-policy
+      orderingPolicyRef: fcfs-ordering-policy
+    {{- end }}
+{{- end }}
+plugins:
+  {{- if $q.enabled }}
+  - type: utilization-detector
+    parameters:
+      queueDepthThreshold: {{ $q.queue_depth_threshold }}
+      kvCacheUtilThreshold: {{ $q.kv_cache_threshold }}
+  - type: round-robin-fairness-policy
+  - type: fcfs-ordering-policy
+  - type: qos-contract
+    parameters:
+      mode: enforce-limits
+      teamHeader: x-inference-tier
+      classes:
+        {{- range $key := $order }}
+        - name: {{ get $bands $key | quote }}
+          priority: {{ get $q.priorities (get $bands $key) | int }}
+        {{- end }}
+      defaultTeam:
+        class: standard
+      teams:
+        {{- range $name, $_ := $q.priorities }}
+        - id: {{ $name | quote }}
+          class: {{ $name | quote }}
+        {{- end }}
+  {{- end }}
+  {{- if $context }}
+  - type: context-length-aware
+    parameters:
+      label: {{ $r.context_length.label | quote }}
+      enableFiltering: true
+  {{- end }}
+  {{- if $running }}
+  - type: running-requests-size-scorer
+  {{- end }}
+  - type: metrics-data-source
+    parameters:
+      scheme: http
+      path: /metrics
+  - type: core-metrics-extractor
+  - type: max-score-picker
+schedulingProfiles:
+  - name: default
+    plugins:
+      {{- if $context }}
+      - pluginRef: context-length-aware
+        weight: {{ ternary $r.weights.context_length 1 $mix }}
+      {{- end }}
+      {{- if $running }}
+      - pluginRef: running-requests-size-scorer
+        weight: {{ ternary $r.weights.running_requests 1 $mix }}
+      {{- end }}
+      - pluginRef: max-score-picker

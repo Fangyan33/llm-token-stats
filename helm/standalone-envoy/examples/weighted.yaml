@@ -1,0 +1,5 @@
+routing:
+  strategy: weighted
+  weights:
+    running_requests: 4
+    context_length: 8

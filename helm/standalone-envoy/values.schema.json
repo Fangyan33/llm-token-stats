@@ -1,0 +1,261 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "tag",
+        "pull_policy"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pull_policy": {
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "external": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
+    },
+    "weight": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    }
+  },
+  "type": "object",
+  "required": [
+    "replica_count",
+    "image",
+    "service",
+    "upstream",
+    "epp",
+    "observer",
+    "counter_service",
+    "routing",
+    "resources",
+    "node_selector",
+    "tolerations",
+    "image_pull_secrets"
+  ],
+  "properties": {
+    "replica_count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "image": {
+      "$ref": "#/definitions/image"
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "port"
+      ],
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    },
+    "upstream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "port",
+        "selector"
+      ],
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "selector": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/definitions/label"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
+          }
+        }
+      }
+    },
+    "epp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "image",
+        "service_account_name",
+        "resources"
+      ],
+      "properties": {
+        "image": {
+          "$ref": "#/definitions/image"
+        },
+        "service_account_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
+    },
+    "observer": {
+      "$ref": "#/definitions/external"
+    },
+    "counter_service": {
+      "$ref": "#/definitions/external"
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "strategy",
+        "context_length",
+        "weights",
+        "priority_queue"
+      ],
+      "properties": {
+        "strategy": {
+          "enum": [
+            "round_robin",
+            "running_requests",
+            "context_length",
+            "weighted"
+          ]
+        },
+        "context_length": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "label"
+          ],
+          "properties": {
+            "label": {
+              "$ref": "#/definitions/label"
+            }
+          }
+        },
+        "weights": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "running_requests",
+            "context_length"
+          ],
+          "properties": {
+            "running_requests": {
+              "$ref": "#/definitions/weight"
+            },
+            "context_length": {
+              "$ref": "#/definitions/weight"
+            }
+          }
+        },
+        "priority_queue": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "max_wait_seconds",
+            "max_requests",
+            "queue_depth_threshold",
+            "kv_cache_threshold",
+            "priorities"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "max_wait_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1797
+            },
+            "max_requests": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "queue_depth_threshold": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "kv_cache_threshold": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "priorities": {
+              "type": "object",
+              "required": [
+                "standard"
+              ],
+              "propertyNames": {
+                "pattern": "^[a-zA-Z0-9_-]+$"
+              },
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": -2147483648,
+                "maximum": 2147483647
+              }
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object"
+    },
+    "node_selector": {
+      "type": "object"
+    },
+    "tolerations": {
+      "type": "array"
+    },
+    "image_pull_secrets": {
+      "type": "array"
+    }
+  }
+}

@@ -17,6 +17,10 @@
 
 核对真实模型响应与上游错误透传、跨副本并发拒绝及跨池隔离、摘除时 SSE 完成和空池恢复、Token 额度拒绝、Doris 用量入库、两个 Wasm 文件缺失或损坏时的真实转发、Redis 停机放行。每个用例需要独立的 `--- PASS` 记录。退出时自动删除本次命名空间，诊断保存在 `dist/e2e/<命名空间>/`。若进程被强制中断，按本次输出的名称执行 `kubectl --context kind-kind delete namespaces <命名空间>`。
 
+### EPP 选址与回退
+
+用 `make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp PACKAGE_ARGS=--enable-epp` 打包，然后运行 `make k8s-test-standalone PACKAGE_DIR=dist/package-epp`。测试脚本读取包内镜像列表，两个池各启动一个 EPP，复用上述七个用例。另在 A 池加入一个上报 20 个运行请求的模型，两个网关分别发送短、长输入，验证上下文过滤，再将两实例的范围调整为相同，验证实际命中低负载模型。伪造的目标、优先级和实例固定请求头不得影响选址。比较模型接收的正文摘要，运行中关闭 EPP，验证已有流结束、DNS 回退和 EPP 重建后恢复。诊断目录包含 EPP 日志。
+
 ## Kubernetes 端到端测试
 
 入口为 `make k8s-test`。环境固定为 Kubernetes 1.22.17、Istio 1.13.5 控制面和 `istio/proxyv2:1.13.5` 数据面。无筛选参数时运行采集全量，双插件共存需单独选择。测试使用合成流量。

@@ -214,11 +214,11 @@ class DistributionTests(unittest.TestCase):
     def test_yaml_scalars_preserve_booleans_numeric_strings_and_multiline(self):
         text = bundle.yaml_text({'data': {'empty': '', 'bool': 'false', 'number': '9092',
                                           'config': 'a\nb\n'}, 'enabled': False, 'items': [1, {}]})
-        self.assertIn('"empty": ""\n', text)
-        self.assertIn('"bool": "false"\n', text)
-        self.assertIn('"number": "9092"\n', text)
-        self.assertIn('"config": |\n    a\n    b\n', text)
-        self.assertIn('"enabled": false\n', text)
+        self.assertIn('empty: ""\n', text)
+        self.assertIn('bool: "false"\n', text)
+        self.assertIn('number: "9092"\n', text)
+        self.assertIn('config: |\n    a\n    b\n', text)
+        self.assertIn('enabled: false\n', text)
 
     def test_omitted_hosts_default_all_and_explicit_hosts_replace_default(self):
         args = bundle.parser().parse_args([])
@@ -256,7 +256,7 @@ class DistributionTests(unittest.TestCase):
                 bundle.package(args)
             manifest = json.loads((args.output / 'manifest.json').read_text())
             self.assertEqual(manifest['observer_output_mode'], 'doris')
-            self.assertEqual(manifest['optional_manifests'], {'kafka': 'options/kafka', 'rate_limiter': 'options/rate-limiter'})
+            self.assertEqual(manifest['optional_manifests'], {'kafka': 'options/kafka'})
             def objects(directory):
                 resources = {}
                 for file in sorted(directory.glob('*.yaml')):
@@ -268,7 +268,15 @@ class DistributionTests(unittest.TestCase):
                             resources[key] = item
                 return resources
 
-            base = objects(args.output / 'k8s')
+            infra = objects(args.output / '00_nstruction')
+            apps = objects(args.output / '01_application')
+            self.assertIn(('ConfigMap', 'llm-token-stats-doris-migrations'), infra)
+            self.assertIn(('Job', 'llm-token-stats-doris-init'), infra)
+            self.assertIn(('Deployment', 'rate-limiter-redis'), infra)
+            self.assertIn(('Deployment', 'rate-limiter-counter-service'), apps)
+            self.assertIn(('StatefulSet', 'llm-token-stats-observer'), apps)
+            self.assertFalse(set(infra) & set(apps))
+            base = infra | apps
             optional = objects(args.output / 'options/kafka')
             observer = ('ConfigMap', 'llm-token-stats-observer')
             self.assertEqual(set(base) & set(optional), {observer})
@@ -296,10 +304,13 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(manifest['accepted_request_hosts'], ['api.corp.internal'])
             self.assertNotIn('gateway_pods', manifest)
             self.assertEqual(manifest['gateway_selector'], {'app': 'canary', 'istio': 'ingressgateway'})
-            filter_path = args.output / 'envoyfilter.yaml'
+            filter_path = args.output / '03_envoyfilter/envoyfilter.yaml'
             self.assertEqual(list(args.output.rglob('envoyfilter*.yaml')), [filter_path])
-            self.assertFalse((args.output / 'scripts').exists())
-            limiter_path = args.output / 'options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml'
+            for source in (ROOT / 'scripts/counter-service-client').iterdir():
+                copy = args.output / source.relative_to(ROOT)
+                self.assertEqual(copy.read_bytes(), source.read_bytes())
+                self.assertEqual(copy.stat().st_mode, source.stat().st_mode)
+            limiter_path = args.output / '03_envoyfilter/rate-limiter-plugin-envoyfilter.yaml'
             limiter = decode_yaml(limiter_path.read_text())
             self.assertEqual(limiter['metadata']['namespace'], 'offline-gateway')
             self.assertEqual(limiter['metadata']['name'], 'rate-limiter-plugin')
@@ -317,13 +328,12 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(limiter_settings['token_quota']['cluster'], 'rate-limiter-counter-service')
             self.assertEqual(limiter['spec']['priority'], 10)
             self.assertEqual(limiter['spec']['workloadSelector']['labels'], manifest['gateway_selector'])
-            self.assertEqual(set(manifest['wasm_artifacts']),
-                             {'wasm/gateway-observer-v1.wasm', 'wasm/rate-limiter-plugin.wasm'})
-            for filename, sha in manifest['wasm_artifacts'].items():
-                self.assertEqual(bundle.file_sha256(args.output / filename), sha)
-            self.assertIn(bundle.file_sha256(filter_path) + '  envoyfilter.yaml\n',
+            self.assertFalse(list(args.output.rglob('*.wasm')))
+            self.assertNotIn('wasm_artifacts', manifest)
+            self.assertEqual(manifest['rate_limiter_wasm_sha256'], bundle.file_sha256(wasm_file))
+            self.assertIn(bundle.file_sha256(filter_path) + '  03_envoyfilter/envoyfilter.yaml\n',
                           (args.output / 'SHA256SUMS').read_text())
-            gateway_config = (args.output / 'gateway-observer.json').read_text()
+            gateway_config = (args.output / '03_envoyfilter/config/gateway-observer.json').read_text()
             config = json.loads(gateway_config)
             self.assertEqual(config['accepted_request_hosts'], ['api.corp.internal'])
             self.assertEqual(config['extra_request_headers'], ['Content-Length'])
@@ -349,26 +359,40 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(remote['http_uri']['uri'], f'http://{dns}:9093/wasm/gateway-observer-v1.wasm')
             self.assertEqual(remote['http_uri']['cluster'], f'outbound|9093||{dns}')
             self.assertTrue(http['patch']['value']['config_discovery']['apply_default_config_without_warming'])
-            migrations = args.output / 'migrations'
+            migrations = args.output / '00_nstruction/migrations'
             self.assertEqual(sorted(path.name for path in migrations.glob('*.sql')), list(bundle.MIGRATIONS))
             expected_sql = {}
             for name in bundle.MIGRATIONS:
                 source = (ROOT / 'migrations/doris/metering' / name).read_text(encoding='utf-8')
                 expected_sql[name] = bundle.render_sql(source, 'offline_data')
                 self.assertEqual((migrations / name).read_text(encoding='utf-8'), expected_sql[name])
-                self.assertIn(bundle.file_sha256(migrations / name) + '  migrations/' + name,
+                self.assertIn(bundle.file_sha256(migrations / name) + '  00_nstruction/migrations/' + name,
                               (args.output / 'SHA256SUMS').read_text())
             parts = release.archive_package('v1.0.0', args.output, root / 'release')
-            self.assertIn('应用 package/envoyfilter.yaml', (root / 'release/DOWNLOAD.md').read_text())
+            self.assertIn('应用 package/03_envoyfilter/envoyfilter.yaml', (root / 'release/DOWNLOAD.md').read_text())
             with tarfile.open(parts[0], 'r:gz') as archive:
                 self.assertEqual(archive.extractfile('package/README.md').read(), (ROOT / 'docs/offline-deployment.md').read_bytes())
-                self.assertEqual(archive.extractfile('package/gateway-observer.json').read().decode(), gateway_config)
+                self.assertEqual(archive.extractfile('package/03_envoyfilter/config/gateway-observer.json').read().decode(), gateway_config)
                 for name, sql in expected_sql.items():
-                    self.assertEqual(archive.extractfile('package/migrations/' + name).read().decode('utf-8'), sql)
+                    self.assertEqual(archive.extractfile('package/00_nstruction/migrations/' + name).read().decode('utf-8'), sql)
                 self.assertIn('package/options/kafka/50-observer.yaml', archive.getnames())
-                self.assertEqual(archive.extractfile('package/envoyfilter.yaml').read(), filter_path.read_bytes())
-                self.assertFalse(any(name == 'package/scripts' or name.startswith('package/scripts/')
-                                     for name in archive.getnames()))
+                self.assertEqual(archive.extractfile('package/03_envoyfilter/envoyfilter.yaml').read(), filter_path.read_bytes())
+                self.assertFalse(any(name.endswith('.wasm') for name in archive.getnames()))
+                client = archive.getmember('package/scripts/counter-service-client/create-quotas.sh')
+                self.assertTrue(client.mode & 0o111)
+
+    def test_nested_multiline_yaml_round_trip(self):
+        data = {'scripts': ['\nfunction f()\nend\n', '  first\nsecond', 'a\n\n', '\n', 'a\r\nb']}
+        inner = bundle.yaml_text(data)
+        outer = bundle.yaml_text({'config.yaml': inner})
+        self.assertEqual(decode_yaml(outer)['config.yaml'], inner)
+        self.assertEqual(decode_yaml(inner), data)
+
+    def test_yaml_preserves_ambiguous_values(self):
+        data = {'name': 'llm-token-stats', 'yes': ['on', 'N', 'null', '001', '1e3', '2026-12-01', '*']}
+        rendered = bundle.yaml_text(data)
+        self.assertIn('name: llm-token-stats', rendered)
+        self.assertEqual(decode_yaml(rendered), data)
 
     def test_explicit_all_hosts_is_supported(self):
         args = self.args('--accepted-request-host', '*')

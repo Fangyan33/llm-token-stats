@@ -14,10 +14,12 @@ import sys
 import tempfile
 
 import standalone_envoy
+import standalone_epp
 from image_tag import resolve_image_tag
 from gateway_workload import DEFAULT_FILTER_NAME, filter_name, label, selector
 from render_doris_sql import MIGRATIONS, database_name, render_sql
 from wasm_artifact import checksum
+from yaml_block import yaml_block as yaml_text
 from validate_collection_contracts import load, normalize_request_host_pattern, validate_config
 from zoneinfo import ZoneInfo
 
@@ -40,28 +42,6 @@ def dns_name(value):
     if len(value) > 63 or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', value):
         raise argparse.ArgumentTypeError('名称必须为不超过 63 字符的 Kubernetes DNS 标签')
     return value
-
-
-def yaml_text(value, indent=0):
-    """只输出 JSON 数据类型的 YAML，不依赖目标环境安装 PyYAML。"""
-    def scalar(item):
-        return json.dumps(item, ensure_ascii=False)
-
-    def field(prefix, item):
-        if isinstance(item, (dict, list)) and item:
-            return prefix + '\n' + yaml_text(item, indent + 2)
-        if isinstance(item, str) and '\n' in item:
-            marker = '|' if item.endswith('\n') else '|-'
-            return prefix + ' ' + marker + '\n' + ''.join(
-                ' ' * (indent + 2) + line + '\n' for line in item.splitlines())
-        return prefix + ' ' + scalar(item) + '\n'
-
-    space = ' ' * indent
-    if isinstance(value, dict):
-        return ''.join(field(space + scalar(key) + ':', item) for key, item in value.items())
-    if isinstance(value, list):
-        return ''.join(field(space + '-', item) for item in value)
-    raise ValueError('YAML 根节点必须为对象或数组')
 
 
 def write_yaml(path, resources):
@@ -373,21 +353,28 @@ def render_kafka_option(args, images, output):
 
 def render_manifests(args, images, output, pool=None):
     ns = args.namespace
-    write_yaml(output / 'k8s/00-namespace.yaml', [{
+    infra = output / '00_nstruction'
+    app = output / '01_application'
+    write_yaml(infra / '00-namespace.yaml', [{
         'apiVersion': 'v1', 'kind': 'Namespace',
         'metadata': {'name': ns, 'labels': {'istio-injection': 'disabled'}}}])
     apps = applications(args, images)
     if pool:
         config, labels = pool
         apps = standalone_envoy.resources(args, images, apps[0], config, labels)
-    for filename, resources in (
-            ('10-infrastructure', infrastructure(args, images)),
-            ('20-config', configurations(args)), ('30-init', initialization(args, images)),
-            ('40-applications', apps),
-            ('50-usage-worker', summary_resources(args, images))):
-        write_yaml(output / 'k8s' / (filename + '.yaml'), resources)
+    write_yaml(infra / '10-doris.yaml', infrastructure(args, images))
+    app_configs = []
+    for config in configurations(args):
+        if config['metadata']['name'] == 'llm-token-stats-doris-migrations':
+            write_yaml(infra / '20-doris-migrations.yaml', [config])
+        else:
+            app_configs.append(config)
+    write_yaml(infra / '30-doris-init.yaml', initialization(args, images))
+    write_yaml(app / '20-config.yaml', app_configs)
+    write_yaml(app / '40-applications.yaml', apps)
+    write_yaml(app / '50-usage-worker.yaml', summary_resources(args, images))
     render_kafka_option(args, images, output)
-    migrations = output / 'migrations'
+    migrations = infra / 'migrations'
     migrations.mkdir(exist_ok=True)
     upgrade_dir = migrations / 'upgrades'
     upgrade_dir.mkdir(exist_ok=True)
@@ -398,11 +385,14 @@ def render_manifests(args, images, output, pool=None):
         (migrations / name).write_text(render_sql(sql, args.database), encoding='utf-8')
 
 
-def render_gateway_filter(args, labels, config_path):
+def render_gateway_filter(args, labels, gateway_config, directory):
+    config_path = directory / 'config/gateway-observer.json'
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
     observer_dns = f'llm-token-stats-observer.{args.namespace}.svc.cluster.local'
     command = [sys.executable, str(ROOT / 'scripts/render_gateway_filter.py'),
                '--enable', '--omit-proxy-match', '--config', str(config_path),
-               '--output', str(config_path.with_name('envoyfilter.yaml')),
+               '--output', str(directory / 'envoyfilter.yaml'),
                '--gateway-namespace', args.gateway_namespace,
                '--envoyfilter-name', args.envoyfilter_name,
                '--wasm-file', str(WASM_FILE),
@@ -415,8 +405,12 @@ def render_gateway_filter(args, labels, config_path):
 
 def render_rate_limiter(args, labels, images, output):
     standalone = args.mode == 'envoy'
-    destination = output / ('k8s' if standalone else 'options/rate-limiter')
-    destination.mkdir(parents=True, exist_ok=True)
+    destinations = {'rate-limiter-redis.yaml': '00_nstruction/11-redis.yaml'}
+    if not standalone:
+        destinations.update({
+            'rate-limiter-counter-service-deployment.yaml': '01_application/41-counter-service.yaml',
+            'rate-limiter-plugin-envoyfilter.yaml': '03_envoyfilter/rate-limiter-plugin-envoyfilter.yaml',
+        })
     with tempfile.TemporaryDirectory(prefix='limiter-manifests-', dir=output.parent) as staging:
         command = ['go', 'run', '-buildvcs=false', './cmd/render-rate-limiter-manifests',
                    '--output', staging, '--namespace', args.rate_limiter_namespace or args.namespace,
@@ -427,19 +421,12 @@ def render_rate_limiter(args, labels, images, output):
         if args.rate_limiter_legacy_source_names:
             command.append('--legacy-source-names')
         subprocess.run(command, cwd=ROOT, check=True)
-        for name in ('rate-limiter-redis.yaml', 'rate-limiter-counter-service-deployment.yaml',
-                     'rate-limiter-plugin-envoyfilter.yaml'):
-            if standalone and name != 'rate-limiter-redis.yaml':
-                continue
-            shutil.copyfile(Path(staging) / 'deploy/istio' / name,
-                            destination / ('11-redis.yaml' if standalone else name))
-    if standalone:
-        destination = output
-    shutil.copy2(ROOT / 'scripts/import-service-configs.sh', destination)
-    wasm_dir = output / 'wasm'
-    wasm_dir.mkdir()
-    shutil.copyfile(WASM_FILE, wasm_dir / 'gateway-observer-v1.wasm')
-    shutil.copyfile(RATE_LIMITER_WASM, wasm_dir / 'rate-limiter-plugin.wasm')
+        for name, destination in destinations.items():
+            shutil.copyfile(Path(staging) / 'deploy/istio' / name, output / destination)
+    scripts = output / 'scripts'
+    scripts.mkdir()
+    shutil.copy2(ROOT / 'scripts/import-service-configs.sh', scripts)
+    shutil.copytree(ROOT / 'scripts/counter-service-client', scripts / 'counter-service-client')
 
 
 def build_counter_image(args, image):
@@ -505,7 +492,7 @@ def package(args):
         gateway_config['enabled'] = True
         validate_config(gateway_config, release=True)
     else:
-        if args.pool_name or args.model_label or args.model_namespace:
+        if args.enable_epp or args.pool_name or args.model_label or args.model_namespace:
             raise ValueError('池配置仅用于 --mode envoy')
         labels = selector(args.gateway_label)
     tag = resolve_image_tag()
@@ -515,6 +502,9 @@ def package(args):
     if standalone:
         images['gateway'] = f'llm-token-stats-envoy:{tag}'
         components += ('gateway',)
+        if args.enable_epp:
+            images['epp'] = standalone_epp.IMAGE
+            components += ('epp',)
     archived_images = images if args.include_dependency_images else {
         name: images[name] for name in components}
     external_images = {name: image for name, image in images.items() if name not in archived_images}
@@ -526,9 +516,7 @@ def package(args):
             render_manifests(args, images, output, (gateway_config, labels))
         else:
             render_manifests(args, images, output)
-            config_path = output / 'gateway-observer.json'
-            config_path.write_text(json.dumps(gateway_config, indent=2) + '\n')
-            render_gateway_filter(args, labels, config_path)
+            render_gateway_filter(args, labels, gateway_config, output / '03_envoyfilter')
         render_rate_limiter(args, {} if standalone else labels, images, output)
         # 配置、工作负载标签、Wasm 校验全部通过后，才构建镜像并导出。
         records = prepare_images(args, archived_images)
@@ -540,9 +528,8 @@ def package(args):
                     'archived_images': archived_images, 'external_images': external_images,
                     'image_details': records, 'wasm_sha256': wasm_sha,
                     'doris_migrations': list(MIGRATIONS), 'observer_output_mode': output_mode(args),
-                    'optional_manifests': {'kafka': 'options/kafka', 'rate_limiter': 'options/rate-limiter'},
-                    'wasm_artifacts': {'wasm/gateway-observer-v1.wasm': wasm_sha,
-                                       'wasm/rate-limiter-plugin.wasm': limiter_sha},
+                    'optional_manifests': {'kafka': 'options/kafka'},
+                    'rate_limiter_wasm_sha256': limiter_sha,
                     'rate_limiter_namespace': args.rate_limiter_namespace or args.namespace,
                     'rate_limiter_filter_name': ('rate-limiter' if args.rate_limiter_legacy_source_names
                                                  else 'rate-limiter-plugin'),
@@ -556,8 +543,9 @@ def package(args):
             manifest.update(deploy_mode='envoy', gateway_namespace=args.namespace,
                             gateway_identity_source='node.metadata.NAMESPACE/NAME or GATEWAY_POD_NAMESPACE/GATEWAY_POD_NAME',
                             gateway_service=name, model_selector=labels, model_port=args.model_port,
-                            model_namespace=args.model_namespace or args.namespace,
-                            optional_manifests={'kafka': 'options/kafka'})
+                            model_namespace=args.model_namespace or args.namespace)
+            if args.enable_epp:
+                manifest['epp_service'] = name + '-epp'
         (output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
         guide = 'standalone-deployment.md' if standalone else 'offline-deployment.md'
         shutil.copyfile(ROOT / 'docs' / guide, output / 'README.md')
@@ -571,6 +559,7 @@ def package(args):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--mode', choices=['istio', 'envoy'], default='istio')
+    p.add_argument('--enable-epp', action='store_true', help='独立 Envoy 每池部署一个 llm-d-router EPP')
     p.add_argument('--pool-name', type=dns_name)
     p.add_argument('--model-namespace', type=dns_name)
     p.add_argument('--model-label', type=label, action='append', metavar='KEY=VALUE')

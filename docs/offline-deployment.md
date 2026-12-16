@@ -18,9 +18,12 @@ sha256sum -c SHA256SUMS
 docker load -i images/images.tar
 # sudo ctr -n k8s.io images import images/images.tar
 
-kubectl --context "$CONTEXT" apply -f k8s/
+kubectl --context "$CONTEXT" apply -f 00_nstruction/00-namespace.yaml -f 00_nstruction/10-doris.yaml \
+  -f 00_nstruction/20-doris-migrations.yaml -f 00_nstruction/30-doris-init.yaml
 kubectl --context "$CONTEXT" -n "$METERING_NAMESPACE" wait --for=condition=complete \
   job/llm-token-stats-doris-init --timeout=20m
+kubectl --context "$CONTEXT" apply -f 01_application/20-config.yaml \
+  -f 01_application/40-applications.yaml -f 01_application/50-usage-worker.yaml
 kubectl --context "$CONTEXT" -n "$METERING_NAMESPACE" rollout status \
   statefulset/llm-token-stats-observer --timeout=5m
 ```
@@ -35,7 +38,7 @@ kubectl --context "$CONTEXT" -n "$METERING_NAMESPACE" rollout status \
 kubectl --context "$CONTEXT" -n "$GATEWAY_NAMESPACE" set env \
   deployment/"$GATEWAY_DEPLOYMENT" ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false
 kubectl --context "$CONTEXT" -n "$GATEWAY_NAMESPACE" rollout status deployment/"$GATEWAY_DEPLOYMENT"
-kubectl --context "$CONTEXT" apply -f envoyfilter.yaml
+kubectl --context "$CONTEXT" apply -f 03_envoyfilter/envoyfilter.yaml
 python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context "$CONTEXT" \
   --gateway-namespace "$GATEWAY_NAMESPACE" --envoyfilter-name "$GATEWAY_FILTER"
 ```
@@ -44,15 +47,15 @@ python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context "$CONTEXT" \
 
 ## 停用与回退
 
-停用采集时执行 `kubectl --context "$CONTEXT" delete -f envoyfilter.yaml`，等待网关同步，并验证鉴权及业务路由。版本回退按目标版本恢复 Observer 镜像，再恢复匹配的 EnvoyFilter 并验证激活。保留 Observer PVC 以恢复已刷盘的积压。
+停用采集时执行 `kubectl --context "$CONTEXT" delete -f 03_envoyfilter/envoyfilter.yaml`，等待网关同步，并验证鉴权及业务路由。版本回退按目标版本恢复 Observer 镜像，再恢复匹配的 EnvoyFilter 并验证激活。保留 Observer PVC 以恢复已刷盘的积压。
 
 ## 按需部署并发限流和 Token 配额限流
 
-统一包的 `options/rate-limiter/` 包含限流所需的 Redis、Counter Service 和独立 EnvoyFilter。已有采集可以先按上节部署。需要并发限流或 Token 配额限流时应用以下清单。包内限流 Wasm 和 Counter Service 同时包含两种实现，插件配置直接内嵌在 EnvoyFilter 中，不再分发 `rate-limiter-plugin-config.yaml`。
+限流依次部署 Redis、Counter Service 和独立 EnvoyFilter。已有采集可以先按上节部署。需要并发限流或 Token 配额限流时应用以下清单。包内限流 Wasm 和 Counter Service 同时包含两种实现，插件配置直接内嵌在 EnvoyFilter 中，不再分发 `rate-limiter-plugin-config.yaml`。
 
 1. 检查 `manifest.json` 中的 `rate_limiter_namespace`、`gateway_namespace` 和 `gateway_selector`。网关侧请求顺序为鉴权、采集、限流、router。核对匹配工作负载和活动监听器中的顺序。
-2. 使用新 Redis 时，在限流服务命名空间创建 `rate-limiter-redis-secret`，用键 `redis-password` 提供实际密码。已有部署复用同一 Secret 和 PVC。按顺序应用 `rate-limiter-redis.yaml` 和 `rate-limiter-counter-service-deployment.yaml`。
-3. 等待 Counter Service 就绪。从管理网络通过 `/conn-quota` 或包内 `options/rate-limiter/import-service-configs.sh` 写入 Service 端口规则。共享规则先于具体 Key 的独立规则写入。确认 `/wasm/rate-limiter-plugin.wasm` 的 SHA-256 与 `manifest.json` 相符，再应用 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。
+2. 使用新 Redis 时，在限流服务命名空间创建 `rate-limiter-redis-secret`，用键 `redis-password` 提供实际密码。已有部署复用同一 Secret 和 PVC。按顺序应用 `00_nstruction/11-redis.yaml` 和 `01_application/41-counter-service.yaml`。
+3. 等待 Counter Service 就绪。从管理网络通过 `/conn-quota` 或包内 `scripts/import-service-configs.sh` 写入 Service 端口规则。共享规则先于具体 Key 的独立规则写入。确认 `/wasm/rate-limiter-plugin.wasm` 的 SHA-256 与 `manifest.json` 相符，再应用 `03_envoyfilter/rate-limiter-plugin-envoyfilter.yaml`。
 4. 关闭了 Agent Wasm 下载转换的网关，可使用同版本源码中的 `scripts/reload_gateway_filter.py` 重推限流 ECDS（`SOURCE_DIR` 为源码目录，工具不随分发包提供）。运行 `python3 "$SOURCE_DIR/scripts/reload_gateway_filter.py" --context <目标上下文> --gateway-namespace <网关命名空间> --rate-limiter`。旧源码部署需增加 `--envoyfilter-name rate-limiter`。网关需启用 `.*extension_config_discovery.*` 指标。使用真实路由验证放行及超限 429。单独停用限流可删除限流 EnvoyFilter。回滚限流时同时恢复对应版本的 Counter Service 镜像和 EnvoyFilter，保持 Redis 原卷及配置。Observer 有独立的升级和回滚入口。
 
 Token 配额限流还需要完成以下配置：
@@ -95,4 +98,10 @@ api_key_header:
   - Authorization
 ```
 
-优先直接读取 `x-sfe-api-key`；缺失或非法时尝试 `Authorization`，去掉 Bearer 前缀后取值。采集配置位于 `gateway-observer.json` 和 `envoyfilter.yaml`，限流配置位于 `options/rate-limiter/rate-limiter-plugin-envoyfilter.yaml`。调整时须保持两个插件的候选顺序一致。
+优先直接读取 `x-sfe-api-key`；缺失或非法时尝试 `Authorization`，去掉 Bearer 前缀后取值。采集配置位于 `03_envoyfilter/config/gateway-observer.json` 和 `03_envoyfilter/envoyfilter.yaml`，限流配置位于 `03_envoyfilter/rate-limiter-plugin-envoyfilter.yaml`。调整时须保持两个插件的候选顺序一致。
+
+## 配额管理脚本
+
+包内 `scripts/counter-service-client/README.md` 说明两组测试脚本的使用方法。运行前检查 `BASE_URL`、Service、端口和测试身份。示例会覆盖对应规则，仅在测试环境执行。批量导入工具位于 `scripts/import-service-configs.sh`。
+
+Wasm 随镜像交付，摘要见 `manifest.json`。独立 SQL 位于 `00_nstruction/migrations/`，初始化 Job 使用 `20-doris-migrations.yaml` 里的单副本 SQL。

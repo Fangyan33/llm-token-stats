@@ -149,7 +149,7 @@ revoke(hash):
 | 下载文件 | `auth-plugin.wasm`，构建后校验代理 ABI 和 SHA-256 |
 | 公共 Redis | `options/redis/rate-limiter-redis.yaml` |
 | 可选认证 | `options/auth/auth-service-deployment.yaml`、`options/auth/auth-plugin-envoyfilter.yaml` |
-| 可选限流 | `options/rate-limiter/` 下保留 Counter Service 与限流插件清单 |
+| 可选限流 | Counter Service 位于 `01_application/`，Istio 限流插件清单位于 `03_envoyfilter/` |
 
 1. 参考[限流模板](../../../deploy/rate-limiter/rate-limiter-envoyfilter.yaml)生成块 YAML。ECDS 独立加载，设置透传默认配置、`apply_default_config_without_warming: true`、`fail_open: true`、`vm_config.nack_on_code_cache_miss: true`。非法业务配置记录错误并禁用本功能，不能阻止监听器就绪。
 2. 固定认证 → 采集 → 限流 → router 的相对顺序。缺少任一可选插件时其余仍可运行。不能依靠清单应用顺序或仅匹配一个可能不存在的过滤器。核对多种安装先后、重启和更新后的实际监听器与 ECDS。

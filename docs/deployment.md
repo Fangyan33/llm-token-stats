@@ -60,17 +60,17 @@ make package PACKAGE_DIR=dist/package-with-dependencies \
   PACKAGE_ARGS='--accepted-request-host api.company.com --include-dependency-images'
 ```
 
-`make package` 构建两个 Wasm 和 Observer、Consumer、usage-worker、Counter Service 四个应用镜像。可分别用 `make wasm-observer` 和 `make wasm-limiter` 构建对应插件。两个独立 Wasm 位于 `wasm/`，应用镜像共用 `images/images.tar`，默认平台为 `linux/amd64`。增加 `--include-dependency-images` 时同时归档 Redis 8.6.1、Kafka 3.9.2、Doris 4.1.3 和 Istio proxyv2 1.13.5。
+`make package` 构建两个 Wasm 和 Observer、Consumer、usage-worker、Counter Service 四个应用镜像。可分别用 `make wasm-observer` 和 `make wasm-limiter` 构建对应插件。两个 Wasm 仅随镜像交付，应用镜像共用 `images/images.tar`，默认平台为 `linux/amd64`。增加 `--include-dependency-images` 时同时归档 Redis 8.6.1、Kafka 3.9.2、Doris 4.1.3 和 Istio proxyv2 1.13.5。
 
 默认部署使用 Doris 直写。Kafka 的 broker、Consumer 和切换配置随包放在 `options/kafka/`。应用镜像归档包含 Consumer，供离线启用 Kafka 选项。默认部署需要在目标节点准备 Doris 镜像，启用 Kafka 时再准备 Kafka 镜像。Istio 复用已有网关。`manifest.json` 记录镜像及可选清单路径。
 
-省略 `--accepted-request-host` 时，打包默认写入 `accepted_request_hosts: ["*"]`，匹配全部合法 DNS Host。显式提供参数时完整覆盖默认值，多个域名或模式重复传参，支持精确域名、`*.company.com`（任意层级子域名，不含根域名）和 `*`；通配符需加引号，避免被 Shell 展开。脚本在构建或导出镜像前校验并规范化名单，拒绝显式空名单、非法项、重复项、超限及非 ASCII 字符。规范化后的名单写入 `envoyfilter.yaml` 的插件配置、`gateway-observer.json` 和 `manifest.json`。
+省略 `--accepted-request-host` 时，打包默认写入 `accepted_request_hosts: ["*"]`，匹配全部合法 DNS Host。显式提供参数时完整覆盖默认值，多个域名或模式重复传参，支持精确域名、`*.company.com`（任意层级子域名，不含根域名）和 `*`；通配符需加引号，避免被 Shell 展开。脚本在构建或导出镜像前校验并规范化名单，拒绝显式空名单、非法项、重复项、超限及非 ASCII 字符。规范化后的名单写入 `03_envoyfilter/envoyfilter.yaml` 的插件配置、`03_envoyfilter/config/gateway-observer.json` 和 `manifest.json`。
 
 镜像构建使用本仓库 Kubernetes 测试所用的 host 网络，并传入代理环境变量；需要切换网络时可指定 `--build-network default`。服务镜像版本取自当前 Git tag / commit hash，Wasm 随 Observer 镜像分发。包内还包含镜像 ID、Wasm 摘要和全包文件校验和。输出目录非空时，打包脚本会拒绝覆盖，可通过 `PACKAGE_DIR` 指定新目录。
 
-包内 `k8s/` 提供默认部署所需的 Namespace、Doris、Observer StatefulSet、usage-worker 和各自的配置、凭据与初始化 Job。`options/kafka/` 提供 Kafka Service 和 StatefulSet、topic 初始化 Job、Consumer Deployment 及其 ConfigMap 和 Secret，并提供切换 Observer 的 ConfigMap。全部清单均已渲染。
+包内 `00_nstruction/` 包含 Namespace、Redis、Doris、建表配置和初始化 Job。`01_application/` 包含 Observer、Counter Service、usage-worker 和应用配置。配额管理示例见 `scripts/counter-service-client/`。`options/kafka/` 提供 Kafka Service 和 StatefulSet、topic 初始化 Job、Consumer Deployment 及其 ConfigMap 和 Secret，并提供切换 Observer 的 ConfigMap。全部清单均已渲染。
 
-包根目录 `migrations/` 提供按顺序执行的 `001_init.sql` 至 `004_observer_direct.sql`，以及 `upgrades/` 中的存量升级 SQL。库名按 `--database` 渲染，副本分配沿用目标库及集群策略。迁移与可选清单均纳入 `SHA256SUMS`。
+包内 `00_nstruction/migrations/` 提供按顺序执行的 `001_init.sql` 至 `004_observer_direct.sql`，以及 `upgrades/` 中的存量升级 SQL。库名按 `--database` 渲染，副本分配沿用目标库及集群策略。迁移与可选清单均纳入 `SHA256SUMS`。
 
 启用归属查询 API 时，`service_lookup.credential_env` 只填写环境变量名 `METERING_SERVICE_LOOKUP_TOKEN`，真实密钥放入 `llm-token-stats-observer-lookups` Secret 的同名键；不要将密钥直接填进 `credential_env`。客户查询同理使用 `METERING_CUSTOMER_LOOKUP_TOKEN`，URI 为空时无需提供凭据。修改 ConfigMap / Secret 后重启 Observer。
 
@@ -78,7 +78,7 @@ Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认
 
 部署复用目标集群已有的 Istio 和网关。打包不访问 Kubernetes，也不读取当前 context，不绑定 Pod 名称、UID 或副本数。通过 `--gateway-namespace` 和可重复的 `--gateway-label KEY=VALUE` 指定目标工作负载，默认 `istio-system`、`istio=ingressgateway`；显式标签替换默认选择器，多个标签同时匹配。部署步骤见[离线包部署手册](offline-deployment.md)。目标网关需显式设置 `ISTIO_AGENT_ENABLE_WASM_REMOTE_LOAD_CONVERSION=false` 并完成一次滚动，保留 Envoy outbound 集群的 mTLS 下载；此开关影响该网关上的所有 ECDS 远程 Wasm，部署前核对其他插件。
 
-包根目录的 `envoyfilter.yaml` 是启用采集的清单。目标命名空间、工作负载标签和资源名记录在 `manifest.json`，需要重新渲染时可使用 `gateway-observer.json`。包内清单按工作负载标签匹配。在 Istio 根配置命名空间部署时，其他命名空间的同标签网关也可能匹配。应用前确认所有匹配的网关代理均兼容 ECDS。
+包内的 `03_envoyfilter/envoyfilter.yaml` 是启用采集的清单。目标命名空间、工作负载标签和资源名记录在 `manifest.json`，需要重新渲染时可使用 `03_envoyfilter/config/gateway-observer.json`。包内清单按工作负载标签匹配。在 Istio 根配置命名空间部署时，其他命名空间的同标签网关也可能匹配。应用前确认所有匹配的网关代理均兼容 ECDS。
 
 ### GitHub Release 下载包
 
@@ -108,7 +108,7 @@ git push origin v0.1.0
 
 待发布 tag 必须包含发布工作流和脚本。发布参数从上述 Repository variables 读取，未设置的可选参数使用表中默认值；域名、工作负载标签和命名空间都按现有打包契约校验。
 
-成功后，在仓库 Releases 对应版本的 Assets 下载 `llm-token-stats-<tag>-linux-amd64.tgz`、`SHA256SUMS`、`manifest.json` 和 `DOWNLOAD.md`。解压后，服务清单位于 `package/k8s/`。GitHub Release 单个附件必须小于 2 GiB；压缩包超过 1900 MiB 时，工作流上传 `.tgz.part000`、`.tgz.part001` 等分卷。下载全部附件到同一空目录，按该 Release 的说明校验、合并和解压，再执行包内 `package/README.md` 中的部署命令。[附件大小限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas)
+成功后，在仓库 Releases 对应版本的 Assets 下载 `llm-token-stats-<tag>-linux-amd64.tgz`、`SHA256SUMS`、`manifest.json` 和 `DOWNLOAD.md`。解压后，按 `package/README.md` 中的顺序部署。GitHub Release 单个附件必须小于 2 GiB；压缩包超过 1900 MiB 时，工作流上传 `.tgz.part000`、`.tgz.part001` 等分卷。下载全部附件到同一空目录，按该 Release 的说明校验、合并和解压，再执行包内 `package/README.md` 中的部署命令。[附件大小限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas)
 
 工作流先创建草稿并上传全部附件，上传成功才发布；含短横线的 tag（如 `v0.1.0-rc.1`）标记为预发布。已有 Release 时拒绝覆盖。上传失败可能留下草稿，删除该草稿后可以重跑；已发布版本的变更使用新 tag。构建失败时查看 Actions 日志，发布成功不代表生产部署验收完成。
 
@@ -334,7 +334,7 @@ kubectl apply -f "$DEPLOY_DIR/envoyfilter.disabled.yaml"
 
 `gateway_instance_id` 由 Wasm 在插件启动时读取 Envoy 的 `node.metadata.NAMESPACE` 和 `node.metadata.NAME`，组合为 `namespace/pod-name`；配置 JSON 不再接受此字段。Istio 1.13.5 默认提供这两项元数据，身份读取无需额外修改网关 Pod 模板；ECDS 下载转换开关仍须按部署要求设置。多个副本共享同一 EnvoyFilter，各自读取实例名称，扩容或重建后无需重新渲染。标识不包含 Pod UID，同名 Pod 重建后标识不变；跨集群分析需结合 `cluster_name`。身份缺失、非法或组合后超过现有协议的 128 字节上限时停止该插件采集，增加 `metering_gateway_identity_unavailable_total`，业务继续放行；不截断名称、不回退到固定值，也不读取客户端请求头。
 
-从源码部署时，先渲染 [EnvoyFilter 模板](../deploy/gateway/envoyfilter.yaml) 再发布。使用离线包时，可在目标网关和 Observer 就绪后应用已渲染的 `envoyfilter.yaml`。
+从源码部署时，先渲染 [EnvoyFilter 模板](../deploy/gateway/envoyfilter.yaml) 再发布。使用离线包时，可在目标网关和 Observer 就绪后应用已渲染的 `03_envoyfilter/envoyfilter.yaml`。
 
 当前仅采集 `POST /v1/chat/completions`，不限制 VirtualService、HTTP 路由名或域名。入口使用以下规则，`route_name: "*"` 接受任意路由名及路由名不可读的情况，无需配置路由 metadata：
 

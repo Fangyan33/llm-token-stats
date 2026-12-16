@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from validate_collection_contracts import load, validate_config
 from wasm_artifact import remote_source
-from yaml_block import yaml_block
+from yaml_block import scalar, yaml_block
 from gateway_workload import DEFAULT_FILTER_NAME, filter_name, label, selector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,11 +52,11 @@ text = text.replace('REPLACE_ENVOYFILTER_NAME', args.envoyfilter_name)
 ecds_key = json.dumps([args.envoyfilter_name, args.gateway_namespace, config, remote], sort_keys=True)
 ecds_name = 'llm-token-stats-ecds-' + hashlib.sha256(ecds_key.encode()).hexdigest()[:16]
 text = text.replace('REPLACE_ECDS_NAME', ecds_name if args.enable else args.envoyfilter_name)
-text = text.replace('REPLACE_WASM_URL', json.dumps(remote['http_uri']['uri']))
-text = text.replace('REPLACE_WASM_CLUSTER', json.dumps(remote['http_uri']['cluster']))
-text = text.replace('REPLACE_WASM_SHA256', json.dumps(remote['sha256']))
+text = text.replace('REPLACE_WASM_URL', scalar(remote['http_uri']['uri']))
+text = text.replace('REPLACE_WASM_CLUSTER', scalar(remote['http_uri']['cluster']))
+text = text.replace('REPLACE_WASM_SHA256', scalar(remote['sha256']))
 text = text.replace('REPLACE_GATEWAY_LABELS', '\n'.join('      ' + line for line in yaml_block(labels).splitlines()))
-text = text.replace('REPLACE_GATEWAY_NAMESPACE', json.dumps(args.gateway_namespace))
+text = text.replace('REPLACE_GATEWAY_NAMESPACE', scalar(args.gateway_namespace))
 text = text.replace('REPLACE_PLUGIN_YAML', '\n'.join('                  ' + line for line in plugin_yaml.splitlines()))
 if not args.enable:
     start = text.index('    - applyTo: EXTENSION_CONFIG')

@@ -1,5 +1,4 @@
 import hashlib
-import json
 import re
 from pathlib import Path
 import subprocess
@@ -29,13 +28,14 @@ class WasmDistributionTests(unittest.TestCase):
                        '--wasm-url', url, '--wasm-cluster', 'download-http', '--output', str(output)]
             subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
             text = output.read_text()
-            self.assertIn('sha256: "' + hashlib.sha256(data).hexdigest() + '"', text)
-            self.assertIn('uri: ' + json.dumps(url), text)
-            self.assertIn('cluster: "download-http"', text)
-            self.assertIn('proxy:\n          metadata:\n            NAMESPACE: ' + json.dumps(namespace), text)
+            remote = decode_yaml(text)["spec"]["configPatches"][0]["patch"]["value"]["typed_config"]["config"]["vm_config"]["code"]["remote"]
+            self.assertEqual(remote["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertIn('uri: ' + url, text)
+            self.assertIn('cluster: download-http', text)
+            self.assertIn('proxy:\n          metadata:\n            NAMESPACE: ' + namespace, text)
             self.assertNotIn('            NAME:', text)
             self.assertEqual(decode_yaml(text)['spec']['workloadSelector']['labels'], {'app': 'ai-gateway'})
-            self.assertIn('namespace: ' + json.dumps(namespace), text)
+            self.assertIn('namespace: ' + namespace, text)
             self.assertNotIn('metering-instance', text)
             self.assertEqual(decode_yaml(text)['metadata']['name'], 'llm-token-stats-envoyfilter-wasm')
             self.assertNotIn('gateway_instance_id', text)
@@ -74,7 +74,7 @@ class WasmDistributionTests(unittest.TestCase):
                 subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
                 text = output.read_text()
                 name = decode_yaml(text)['metadata']['name']
-                self.assertIn('proxy:\n          metadata:\n            NAMESPACE: ' + json.dumps(namespace), text)
+                self.assertIn('proxy:\n          metadata:\n            NAMESPACE: ' + namespace, text)
                 self.assertNotIn('            NAME:', text)
                 return name, text
 

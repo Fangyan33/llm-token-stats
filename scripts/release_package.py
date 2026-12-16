@@ -111,9 +111,9 @@ def archive_package(tag, package_dir, output, max_bytes=ASSET_BYTES):
     if manifest.get('external_images'):
         external = '、'.join(labels.get(name, name) for name in manifest['external_images'])
         image_note += f'\n部署前请准备以下外部镜像。{external}。'
-    gateway_note = ('按 package/README.md 应用 package/envoyfilter.yaml、重推 ECDS 并验证实际采集。'
-                    if (package_dir / 'envoyfilter.yaml').is_file() else
-                    '可在对应版本的源码仓库中使用 package/gateway-observer.json 独立渲染 EnvoyFilter。')
+    gateway_note = ('按 package/README.md 应用 package/03_envoyfilter/envoyfilter.yaml、重推 ECDS 并验证实际采集。'
+                    if (package_dir / '03_envoyfilter/envoyfilter.yaml').is_file() else
+                    '按 package/README.md 部署并验证网关。')
     restore = ''
     if len(parts) > 1:
         restore = f'cat {archive.name}.part* > {archive.name}\n'
@@ -121,7 +121,7 @@ def archive_package(tag, package_dir, output, max_bytes=ASSET_BYTES):
 
 请下载本 Release 的全部附件到同一空目录。运行平台为 linux/amd64。
 包含已渲染的 Kubernetes 清单。{image_note}
-两个 Wasm 见 package/wasm/，也由各自的应用镜像提供下载。限流可通过 package/options/rate-limiter/ 单独启用。目标网关配置见 manifest.json。
+两个 Wasm 随镜像交付。目标网关配置见 manifest.json。
 Host 参数省略时默认匹配全部合法 DNS Host；可通过显式名单限制域名。
 {gateway_note}
 单节点基础设施采用开发配置；生产部署仍需完成 G0–G5 验收。

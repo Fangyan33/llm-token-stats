@@ -1,14 +1,14 @@
 # 独立 Envoy 推理池
 
-每个 release 部署独立发行包 `01_application/40-applications.yaml` 中的整套推理池。入口 Service、ConfigMap 和 StatefulSet 使用 release 名，两个 Headless Service 分别带 `-headless` 和 `-models` 后缀。每个 Pod 运行 Envoy、Observer 和 Counter Service，默认两个副本。智能选址或优先级排队额外部署带 `-epp` 后缀的单活 EPP。所有对象均在 release 命名空间内。
+每个 release 部署独立发行包 `01_application/40-applications.yaml` 中的整套推理池。入口 Service、ConfigMap 和 StatefulSet 使用 release 名，网关 Headless Service 带 `-headless` 后缀，成员 ConfigMap 带 `-upstreams` 后缀。每个 Pod 运行 Envoy、Observer、Counter Service 和 Discovery，默认两个副本。智能选址或优先级排队额外部署带 `-epp` 后缀的单活 EPP。所有对象均在 release 命名空间内。
 
 ## 安装
 
-使用 Helm 3，预先在目标命名空间准备独立 Envoy 发行包的公共资源，详见[独立部署手册](../../docs/standalone-deployment.md)。Chart 代替 40-applications.yaml，不要对同一池同时应用两者。
+使用 Helm 3，预先在目标命名空间准备独立 Envoy 发行包的公共资源，详见[独立部署手册](../../docs/standalone-deployment.md)。Chart 代替 10-rbac.yaml、30-upstreams.yaml 和 40-applications.yaml，不要对同一池同时应用两者。
 
 - 先部署公共 Redis 和 Doris，并应用 `01_application/20-config.yaml`。确保命名空间及依赖地址正确。默认引用 ConfigMap `llm-token-stats-observer`（键 observer.json，监听 127.0.0.1:9090）及 Secret `llm-token-stats-observer-doris`，可选引用 `llm-token-stats-observer-lookups` 和 `rate-limiter-redis-secret`。
-- 将发行包的三个项目镜像导入节点或分别设置 image、observer.image、counter_service.image 的 repository 和 tag。Envoy 镜像需包含两个 Wasm。
-- 启用 EPP 前准备 EPP 镜像，在目标命名空间应用独立发行包的 `01_application/10-rbac.yaml` 创建 ServiceAccount `sfe-inference-epp`，账号应具备本命名空间 Pod 的 get、list、watch 权限。
+- 将发行包的三个项目镜像导入节点或分别设置 image、observer.image、counter_service.image 的 repository 和 tag。Envoy 镜像需内置 /usr/local/bin/discovery 和三个 Wasm。
+- 启用 EPP 前准备 EPP 镜像。升级时移除旧的 epp.service_account_name 配置。
 
 从仓库根目录执行以下命令。
 
@@ -16,7 +16,7 @@
 kubectl -n ai label pod model-0 model-1 sfe-inference-pool=deepseek
 helm upgrade --install deepseek helm/standalone-envoy -n ai
 kubectl -n ai rollout status statefulset/deepseek
-kubectl -n ai get endpoints deepseek deepseek-models deepseek-headless
+kubectl -n ai get endpoints deepseek deepseek-headless
 ```
 
 默认入口为 `deepseek.ai.svc.cluster.local:8080`，上游端口为 8000。两个 Wasm 的业务身份为 `ai/deepseek` 和入口 Service 端口。以下示例修改公共配置引用和上游选择器。
@@ -32,11 +32,41 @@ upstream:
   selector:
     app: vllm
     model: deepseek
-epp:
-  service_account_name: shared-epp
 ```
 
-非空选择器整体替换默认标签，要求同时满足所有键值。标签值使用字符串。Chart 不安装模型、公共服务、凭据、存储或 RBAC。卸载使用 `helm uninstall deepseek -n ai`。
+非空选择器整体替换默认标签，要求同时满足所有键值。标签值使用字符串。Chart 不安装模型、公共服务、凭据、存储，自动创建池内 Discovery 只读权限。卸载使用 `helm uninstall deepseek -n ai`。
+
+### 热更新上游实例
+
+`upstream.members` 整体替换默认的 selector 和 port 规则。Pod 必须位于 release 命名空间。每条规则可独立设置 health_check，省略或设置 enabled 为 false 时不主动探测。修改探针随成员配置热更新。
+
+```yaml
+upstream:
+  members:
+    pods:
+      - name: model-0
+        port: 8000
+        health_check:
+          enabled: true
+          type: http
+          port: 8080
+          path: /health
+          interval: 5s
+          timeout: 2s
+          healthy_threshold: 2
+          unhealthy_threshold: 3
+      - selector:
+          tier: long
+        port: 8100
+    external:
+      - host: inference.example.com
+        port: 9000
+        health_check:
+          type: tcp
+          interval: 10s
+```
+
+日常拉入拉出执行 `kubectl -n ai edit configmap deepseek-upstreams`，修改 upstreams.yaml。Envoy 和可选 EPP 分别通过本地文件更新，无需滚动。将变更同步到 Helm values，避免后续升级覆盖。去重、空池和故障规则见[成员管理](../../docs/standalone-deployment.md#成员管理与验证)。
 
 ### 本地存储和升级
 

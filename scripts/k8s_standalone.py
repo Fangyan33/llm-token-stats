@@ -18,6 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib, json, socket, time
 class Model(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/ready' and self.server.server_port == 8181:
+            import os
+            self.send_response(503 if os.path.exists('/tmp/unhealthy') else 200)
+            self.end_headers()
+            return
         if self.path != '/metrics':
             self.send_error(404)
             return
@@ -47,6 +52,9 @@ class Model(BaseHTTPRequestHandler):
             time.sleep(int(stream))
             payload = b'data: ' + payload + b'\\n\\ndata: [DONE]\\n\\n'
         self.wfile.write(payload)
+import threading
+probe = ThreadingHTTPServer(('0.0.0.0', 8181), Model)
+threading.Thread(target=probe.serve_forever, daemon=True).start()
 ThreadingHTTPServer(('0.0.0.0', 8000), Model).serve_forever()
 '''
 
@@ -99,8 +107,6 @@ class Suite:
     def deploy(self):
         args = bundle.parser().parse_args(['--mode', 'envoy', '--namespace', self.ns])
         args.enable_epp = self.epp
-        if self.epp:
-            self.apply(bundle.standalone_epp.shared_rbac(self.ns))
         configs = bundle.configurations(args)
         observer = configs[0]['data']
         cfg = json.loads(observer['observer.json'])
@@ -143,10 +149,10 @@ class Suite:
         self.apply(init)
         self.k('wait', '--for=condition=complete', 'job/llm-token-stats-doris-init', '--timeout=210s')
 
-    def add_model(self, suffix, labels):
+    def add_model(self, suffix, labels, port=8000):
         model = bundle.resource('Pod', self.model + '-' + suffix, self.ns, spec={'containers': [{
             'name': 'model', 'image': 'python:3.10-slim', 'imagePullPolicy': 'Never',
-            'command': ['python3', '-c', FIXTURE]}]})
+            'command': ['python3', '-c', FIXTURE.replace('8000', str(port))]}]})
         if suffix == 'busy':
             model['spec']['containers'][0]['readinessProbe'] = {
                 'exec': {'command': ['sh', '-c', 'test ! -e /tmp/unready']},
@@ -186,6 +192,8 @@ class Suite:
             wait(lambda: hits(port, suffix))
         check(call(a, **{'x-status': '503'})[:2] == (503, self.model + '-a'), '上游错误未透传')
         print('--- PASS: TestStandaloneForward')
+        self.discovery_cases(b, call)
+
         if self.epp:
             self.epp_cases(a, other, call)
         service = self.ns + '/' + self.app
@@ -247,6 +255,105 @@ class Suite:
         self.k('wait', '--for=delete', 'pod', '-l', 'app=rate-limiter-redis', '--timeout=60s')
         wait(lambda: hits(a, 'a'))
         print('--- PASS: TestStandaloneRedisFailure')
+
+    def discovery_cases(self, port, call):
+        pool = self.pool_prefix + 'b'
+        cm = pool + '-upstreams'
+        original = json.loads(self.k('get', 'cm', cm, '-o', 'json'))['data']['upstreams.yaml']
+        pod = self.model + '-alternate'
+        self.add_model('alternate', {'fixture': 'alternate'}, 8123)
+        self.apply([bundle.resource('Service', pod, self.ns, spec={
+            'selector': {'fixture': 'alternate'}, 'ports': [{'port': 9123, 'targetPort': 8123}]})])
+        self.k('wait', '--for=condition=Ready', 'pod/' + pod, '--timeout=60s')
+        ip = self.k('get', 'pod', pod, '-o', 'jsonpath={.status.podIP}')
+
+        def update(raw):
+            self.k('patch', 'cm', cm, '--type=merge', '-p', json.dumps({'data': {'upstreams.yaml': raw}}))
+
+        def hit():
+            return call(port)[:2] == (200, pod)
+
+        def state():
+            obj = json.loads(self.k('get', 'pod', pool + '-0', '-o', 'json'))
+            return obj['metadata']['uid'], [c['restartCount'] for c in obj['status']['containerStatuses']]
+
+        before = state()
+        dns = f'{pod}.{self.ns}.svc.cluster.local.:9123'
+        update(f'pods: [{{name: {self.model}-b, port: 8000}}]\nexternal: [{dns}]')
+        seen = set()
+
+        def mixed():
+            status, model, _ = call(port, '/native')
+            if status == 200:
+                seen.add(model)
+            return seen == {pod, self.model + '-b'}
+
+        wait(mixed)
+        update(f'external: [{dns}]')
+        wait(lambda: all(hit() for _ in range(4)))
+        print('--- PASS: TestStandaloneMixedUpstreams')
+        update('external: []')
+        wait(lambda: call(port)[0] == 503)
+        update(f'pods: [{{name: {pod}, port: 8123}}]')
+        wait(hit)
+        checked = f"""external:
+  - host: {ip}
+    port: 8123
+    health_check:
+      enabled: true
+      type: http
+      port: 8181
+      path: /ready
+      interval: 1s
+      timeout: 500ms
+      healthy_threshold: 2
+      unhealthy_threshold: 3
+"""
+        # The TCP member has a listening business port but a closed probe port.
+        other = f"""pods:
+  - name: {self.model}-b
+    port: 8000
+    health_check:
+      type: tcp
+      port: 8182
+      interval: 500ms
+      healthy_threshold: 1
+"""
+        update(other + checked)
+        wait(lambda: all(hit() for _ in range(4)))
+        self.k('exec', pod, '--', 'touch', '/tmp/unhealthy')
+        wait(lambda: call(port)[0] == 503)
+        update(other.replace('8182', '8181') + checked)
+        wait(lambda: call(port)[:2] == (200, self.model + '-b'))
+        update(checked.replace('enabled: true', 'enabled: false'))
+        wait(hit)
+        update(checked)
+        wait(lambda: call(port)[0] == 503)
+        self.k('exec', pod, '--', 'rm', '/tmp/unhealthy')
+        wait(hit)
+        print('--- PASS: TestStandalonePerEndpointProbes')
+        update('pods: [')
+        wait(lambda: 'invalid upstreams.yaml' in self.k('logs', pool + '-0', '-c', 'discovery'))
+        check(hit(), '非法配置丢失已有成员')
+        self.k('exec', pod, '--', 'touch', '/tmp/unhealthy')
+        wait(lambda: call(port)[0] == 503)
+        self.k('exec', pod, '--', 'rm', '/tmp/unhealthy')
+        wait(hit)
+        print('--- PASS: TestStandaloneHealthRecovery')
+        stream = call(port, **{'x-stream': '10'})
+        check(stream.readline().startswith(b'data:'), 'EDS SSE 未开始')
+        update('pods: []\nexternal: []')
+        wait(lambda: call(port)[0] == 503, 7)
+        check(stream.read().endswith(b'[DONE]\n\n'), 'EDS 摘除中断 SSE')
+        update(f'external: [{ip}:8123]')
+        wait(hit)
+        self.k('delete', 'cm', cm)
+        wait(lambda: self.k('logs', pool + '-0', '-c', 'discovery').count('invalid upstreams.yaml') >= 2)
+        check(hit(), 'ConfigMap 误删导致已有成员丢失')
+        self.apply([bundle.resource('ConfigMap', cm, self.ns, data={'upstreams.yaml': original})])
+        wait(lambda: call(port)[:2] == (200, self.model + '-b'))
+        check(state() == before, 'EDS 更新导致网关重启')
+        print('--- PASS: TestStandaloneEDSHotUpdate')
 
     def epp_cases(self, a, other, call):
         deploy = 'deployment/' + self.app + '-epp'
@@ -336,9 +443,9 @@ class Suite:
                     if self.epp:
                         with (self.out / (suffix + '-epp.log')).open('w') as log:
                             subprocess.run(['kubectl', '--context', 'kind-kind', '-n', self.ns, 'logs',
-                                            'deployment/' + self.pool_prefix + suffix + '-epp', '--tail=100'],
+                                            'deployment/' + self.pool_prefix + suffix + '-epp', '-c', 'epp', '--tail=100'],
                                            stdout=log, stderr=log, timeout=30)
-                    for container in ('envoy', 'observer', 'counter-service'):
+                    for container in ('envoy', 'observer', 'counter-service', 'discovery'):
                         with (self.out / (suffix + '-' + container + '.log')).open('w') as log:
                             subprocess.run(['kubectl', '--context', 'kind-kind', '-n', self.ns, 'logs',
                                             '-l', 'app=' + self.pool_prefix + suffix + '-spool',

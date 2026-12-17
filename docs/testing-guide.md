@@ -63,6 +63,10 @@ python3 scripts/k8s_collection.py test --list-tests
 | 预期通过的用例 | 核对内容 |
 | --- | --- |
 | `TestStandaloneForward` | 模型响应和上游错误原样透传 |
+| `TestStandaloneMixedUpstreams` | 不同端口的指定 Pod 和域名同池转发，域名由集群内测试 Service 模拟 |
+| `TestStandalonePerEndpointProbes` | 同池 HTTP 独立端口与 TCP 探针，热改端口、禁用和重新启用 |
+| `TestStandaloneHealthRecovery` | HTTP 探针失败后摘除，恢复后继续转发 |
+| `TestStandaloneEDSHotUpdate` | 按名和外部 IP 切换、错误配置与误删保护、空池、SSE 排空、网关不重启 |
 | `TestStandalonePoolCharge` | 首次扣减 5 个 Token，同池另一副本拒绝，另一池放行 |
 | `TestStandaloneQuotaAndDrain` | 跨副本并发拒绝、跨池隔离、标签摘除时 SSE 完成、空池恢复 |
 | `TestStandaloneTokenQuota` | Token 额度拒绝 |
@@ -74,7 +78,7 @@ python3 scripts/k8s_collection.py test --list-tests
 
 ### EPP 选址与回退
 
-用 `make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp PACKAGE_ARGS=--enable-epp` 打包，然后运行 `make k8s-test-standalone PACKAGE_DIR=dist/package-epp`。测试脚本读取包内镜像列表，两个池各启动一个 EPP，复用上述八个用例。另在 A 池加入一个上报 20 个运行请求的模型，两个网关分别发送短、长输入，验证上下文过滤，再将两实例的范围调整为相同，验证实际命中低负载模型。伪造的目标、优先级和实例固定请求头不得影响选址。比较模型接收的正文摘要，运行中关闭 EPP，验证已有流结束、DNS 回退和 EPP 重建后恢复。诊断目录包含 EPP 日志。
+用 `make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp PACKAGE_ARGS=--enable-epp` 打包，然后运行 `make k8s-test-standalone PACKAGE_DIR=dist/package-epp`。测试脚本读取包内镜像列表，两个池各启动一个 EPP，复用上述十二个用例。另在 A 池加入一个上报 20 个运行请求的模型，两个网关分别发送短、长输入，验证上下文过滤，再将两实例的范围调整为相同，验证实际命中低负载模型。伪造的目标、优先级和实例固定请求头不得影响选址。比较模型接收的正文摘要，运行中关闭 EPP，验证已有流结束、EDS 回退和 EPP 重建后恢复。诊断目录包含 EPP 日志。
 
 EPP 包还要逐项核对 `TestEPPContextAcrossGateways`、`TestEPPReadiness`、`TestEPPRunningRequests`、`TestEPPInvalidPayload`、`TestEPPFallback`、`TestEPPRecovery`、`TestEPPSingleObservation`，覆盖跨网关选址、就绪、负载、异常正文、回退、恢复和单次采集。
 

@@ -33,7 +33,15 @@ flowControl:
       orderingPolicyRef: fcfs-ordering-policy
     {{- end }}
 {{- end }}
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
 plugins:
+  - type: file-discovery
+    parameters:
+      path: /eds/endpoints.yaml
+      watchFile: true
   {{- if $q.enabled }}
   - type: utilization-detector
     parameters:

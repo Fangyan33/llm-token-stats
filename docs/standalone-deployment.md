@@ -1,6 +1,6 @@
 # 独立 Envoy 推理池部署
 
-适用于 Kubernetes 1.22.17。每个池有一个入口 Service、一个模型 Headless Service、一个 StatefulSet。每个副本在同一 Pod 内运行 Envoy、Observer、Counter Service。Envoy 1.40.2 镜像内置认证、限流、采集三个 Wasm，分别通过本地文件 ECDS 加载，未加载时用 Lua 透传。默认关闭 EPP，启用后也无需 Istio 或推理 CRD，离线清单不提供 TLS 或优先级排队。仅向可信网络开放入口。
+适用于 Kubernetes 1.22.17。每个池有一个入口 Service、一个成员 ConfigMap、一个 StatefulSet。每个副本在同一 Pod 内运行 Envoy、Observer、Counter Service 和 Discovery。Envoy 1.40.2 镜像内置认证、限流、采集三个 Wasm，分别通过本地文件 ECDS 加载，未加载时用 Lua 透传。默认关闭 EPP，启用后也无需 Istio 或推理 CRD，离线清单不提供 TLS 或优先级排队。仅向可信网络开放入口。
 
 ## 制作与导入
 
@@ -30,26 +30,88 @@ kubectl apply -f 00_nstruction/30-doris-init.yaml
 kubectl -n metering wait --for=condition=complete job/llm-token-stats-doris-init --timeout=20m
 kubectl apply -f 01_application/10-rbac.yaml
 kubectl apply -f 01_application/20-config.yaml
+kubectl apply -f 01_application/30-upstreams.yaml
 kubectl apply -f 01_application/40-applications.yaml
 kubectl apply -f 01_application/50-usage-worker.yaml
 kubectl -n metering rollout status statefulset/llm-token-stats-pool-default
 ```
 
-默认 Observer 本地 SQLite 落盘后直写 Doris。切换 Kafka 前先部署 options/kafka 的 10 至 40 清单并确认 Kafka 初始化完成、Consumer 就绪，再应用 50-observer.yaml 并重启使用该配置的所有池。不同池复用同一组 Redis、Doris 和 Observer 连接配置。新增池时使用唯一 --pool-name，只部署新包的 01_application/40-applications.yaml。推理池 StatefulSet 不申请 PVC，Observer 的 SQLite 使用每个 Pod 独立的 emptyDir，--observer-storage 仅用于 Istio 模式。容器重启保留文件，Pod 删除、重建或滚动升级会丢失尚未投递的记录。
+默认 Observer 本地 SQLite 落盘后直写 Doris。切换 Kafka 前先部署 options/kafka 的 10 至 40 清单并确认 Kafka 初始化完成、Consumer 就绪，再应用 50-observer.yaml 并重启使用该配置的所有池。不同池复用同一组 Redis、Doris 和 Observer 连接配置。新增池时使用唯一 --pool-name，依次部署新包 01_application 下的 10-rbac.yaml、30-upstreams.yaml、40-applications.yaml。推理池 StatefulSet 不申请 PVC，Observer 的 SQLite 使用每个 Pod 独立的 emptyDir，--observer-storage 仅用于 Istio 模式。容器重启保留文件，Pod 删除、重建或滚动升级会丢失尚未投递的记录。
 
 旧版带 volumeClaimTemplates 的 StatefulSet 无法原地移除该字段。建议先部署新池并切换流量，等待旧池请求结束、积压投递完成后再下线。需要沿用原名时，在维护窗口排空后重建 StatefulSet。旧 PVC 不会被新 Pod 使用，单独确认数据后再处理。
 
 ## 成员管理与验证
 
-默认选择与网关同命名空间、标签为 inference-pool=default 的就绪 Pod。省略 --model-label 时标签值跟随 --pool-name。多次传入 --model-label 表示同时满足。端口为模型 Pod 实际监听端口。请使用独立的成员标签，不要修改模型控制器自身选择器。需要重建后保留的标签请写入模型工作负载模板。
+独立池只用 ConfigMap 管理成员。初始文件为 `01_application/30-upstreams.yaml`。以下示例同时使用标签、Pod 名、外部 IPv4 和域名。
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-token-stats-pool-default-upstreams
+  namespace: metering
+data:
+  upstreams.yaml: |
+    pods:
+      - namespace: metering
+        selector:
+          inference-pool: default
+        port: 8000
+      - name: model-special-0
+        port: 8100
+        health_check:
+          enabled: true
+          type: http
+          port: 8080
+          path: /health
+          interval: 5s
+          timeout: 2s
+          healthy_threshold: 2
+          unhealthy_threshold: 3
+    external:
+      - inference.example.com:9000
+      - host: 192.168.1.100
+        port: 8001
+        health_check:
+          type: tcp
+          interval: 10s
+          timeout: 1s
+```
+
+修改成员后只执行 `kubectl apply -f 01_application/30-upstreams.yaml`，也可以用 `kubectl -n metering edit configmap llm-token-stats-pool-default-upstreams`。升级前保存在线成员配置，避免重新应用初始文件覆盖修改。旧模型 Headless Service 在新网关全部接管后可单独下线。旧镜像缺少 Discovery，升级需同步更换镜像和清单。
+
+- 每个池监听一个模型命名空间，由 `--model-namespace` 指定，默认与网关相同。规则省略 namespace 时取该命名空间。每条规则使用 name 或非空 selector，端口取实际监听端口。只纳入 Ready 且未进入删除流程的 Pod。所有规则取并集，相同 IP 和端口去重。同一 Pod 命中不同端口时会产生多个端点。
+- `--model-label` 和 `--model-port` 仅生成初始规则。默认标签为 inference-pool=池名，多项标签必须同时满足。请用独立的成员标签，需要在重建后保留的标签写入模型工作负载模板。
+- 外部服务使用可从网关访问的 HTTP 地址，域名每 5 秒解析 IPv4，解析失败时沿用该域名上一次成功结果。要下线请从 ConfigMap 删除该条目。限制 ConfigMap 写权限，避免将业务请求及凭据发给不可信地址。不要把网关自身配置为上游。
+- Discovery 监听 Pod 和指定的 ConfigMap，原子替换共享卷中的端点文件。非法配置或误删 ConfigMap 时，运行中的 Discovery 保留上一次有效规则。显式设置 `pods: []` 和 `external: []` 清空池，空池返回 503。首次启动尚无有效快照时也是空池。各副本异步收敛，停机前须确认所有副本不再分配新请求，并等待在途 SSE 结束。
+
+### 实例健康检查
+
+在每条 Pod 或外部服务规则内配置 `health_check`。上例中 model-special-0 的业务端口为 8100，探测端口为 8080。外部 IPv4 实例通过 TCP 检查自己的 8001 端口。未配置探针的实例仅受成员规则和 Pod Ready 约束。外部服务需要探针时使用 host 和 port 分字段写法。
+
+| 字段 | 含义与默认值 |
+| --- | --- |
+| enabled | 省略整个 health_check 或设置 false 时不探测。写了 health_check 后默认开启 |
+| type | 开启时必填，http 或 tcp |
+| port | 默认使用业务端口，范围 1 到 65535 |
+| path | HTTP 必填，以 / 开头。GET 返回 200 视为成功，不跟随重定向。TCP 只检查连接，不填 path |
+| interval | 默认 5s，每个实例最多一个在途探测 |
+| timeout | 默认 2s，超时计一次失败 |
+| healthy_threshold | 默认连续成功 2 次后加入或恢复 |
+| unhealthy_threshold | 默认连续失败 3 次后摘除 |
+
+修改探针只需更新成员 ConfigMap。间隔、超时和阈值必须为正。相同 IP 和业务端口只探测一次，先处理 pods，再处理 external，重复匹配时取最后一条规则的探针配置。按标签匹配多个 Pod 时各自独立计数。新加入或更换探针的实例先等待健康确认，未变更的实例保持原状态。仅剩一个实例时，更换探针可能短暂返回 503。已有 SSE 流自然结束。停用探针后，符合成员规则的地址直接可用。
+
+网关和可选 EPP 的每个 Discovery 副本独立探测并发布可用端点。探测流量随副本数量增加。升级旧版池级探针时，移除旧的 `--model-probe` 或 Helm 的 `upstream.probe`，将检查参数写入对应的规则。首次升级需要更换镜像并同步更新部署清单。
+
 
 ```sh
 kubectl -n metering label pod model-0 inference-pool=default
-kubectl -n metering get endpointslice -l kubernetes.io/service-name=llm-token-stats-pool-default-models
+kubectl -n metering logs llm-token-stats-pool-default-0 -c discovery
 kubectl -n metering port-forward service/llm-token-stats-pool-default 18080:8080
 ```
 
-在另一终端请求 127.0.0.1:18080，使用合法 DNS Host 和 POST /v1/chat/completions 检查真实响应。模型端和网关端都需检查。Envoy 通过 STRICT_DNS 每 5 秒刷新地址，按本代理活跃请求数选择实例。执行 `kubectl -n metering label pod model-0 inference-pool-` 摘除，等待 DNS 缓存和所有代理收敛，确认不再有新请求后等已有流结束，再停机。DNS 失败时可能保留旧地址，不能仅按固定秒数判断摘除完成。
+在另一终端请求 127.0.0.1:18080，使用合法 DNS Host 和 POST /v1/chat/completions 核对模型实际命中。执行 `kubectl -n metering label pod model-0 inference-pool-` 摘除前检查其他规则是否仍匹配该实例。
 
 Envoy 路由引用 `models`，采集插件连接 `observer`。认证、采集和限流插件的 `vm_config.configuration.value` 必须指定同一入口 Service。即使模型在其他命名空间或监听其他端口，也要使用推理池入口的命名空间和端口。
 
@@ -72,7 +134,7 @@ make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp \
   PACKAGE_ARGS='--enable-epp --pool-name deepseek --model-namespace ai --model-label inference-pool=deepseek --model-port 8000 --replicas 2'
 ```
 
-沿用上面的首次部署步骤。独立包始终生成 10-rbac.yaml。同命名空间的 EPP 共用其中的 ServiceAccount 和 Role `sfe-inference-epp`，RoleBinding 为 `sfe-inference-ep`，每个网关命名空间只需应用一次。跨命名空间时，40-applications.yaml 另含池专属账号和权限，目标命名空间 ai 需要预先存在。网关使用同一池内 Service 访问一个 Recreate 单副本 EPP。只有 EPP 的 ServiceAccount 需要目标命名空间的 Pod get/list/watch 权限。EPP 使用明文 gRPC 并接收推理请求正文副本，限可信网络使用。Kubernetes 1.22 使用 TCP 就绪探针，Envoy 另做 gRPC 健康检查。确认 Pod Ready 后再核对实际选址。
+沿用上面的首次部署步骤。每池的 10-rbac.yaml 授予 Discovery 对指定 ConfigMap 和模型命名空间 Pod 的 list/watch 权限。EPP Pod 中的 Discovery 读取同一份成员配置，生成 /eds/endpoints.yaml，EPP 通过 file-discovery 热加载。Envoy 通过文件 EDS 独立更新，各 Discovery 独立维护探测结果。EPP 使用明文 gRPC 并接收推理请求正文副本，限可信网络使用。Kubernetes 1.22 使用 TCP 就绪探针，Envoy 另做 gRPC 健康检查。确认 Pod Ready 后再核对实际选址。
 
 ```sh
 kubectl -n metering rollout status deployment/llm-token-stats-pool-deepseek-epp
@@ -85,9 +147,9 @@ kubectl -n ai label pod model-1 inference-pool=deepseek llm-d.ai/context-length-
 
 Envoy 只为具有 Content-Length、未压缩、非空且不超过 8 MiB 的 POST 请求调度，路径包括 /v1/chat/completions、/v1/completions、/v1/embeddings、/v1/responses。其他请求直接按池内 LEAST_REQUEST 转发。网关 Lua 过滤器会缓冲符合条件的正文并向本机专用监听器发起一次选址请求，只提供方法、路径和固定的 JSON 类型，不复制客户凭据或查询参数。该监听器通过 FULL_DUPLEX_STREAMED ext_proc 调用 EPP，不连接模型。原始请求保留在网关，实际模型响应和 SSE 不经过 EPP。此方式增加内存和复制开销，8 MiB 是单次调度的正文上限，生产需按并发压测。
 
-2 秒内未获得有效选址、EPP 主动报错、目标不在 DNS 成员中或 EPP 不可用时，使用相同池内的负载均衡。模型请求至多下发一次。实例必须可安全互相兜底，标签范围不提供硬隔离。需要硬性模型授权或上下文隔离时请分池。优先级、Flow Control 排队和依赖真实响应的调度插件未开启。
+2 秒内未获得有效选址、EPP 主动报错、目标不在 可用 EDS 成员中或 EPP 不可用时，使用相同池内的负载均衡。模型请求至多下发一次。实例必须可安全互相兜底，标签范围不提供硬隔离。需要硬性模型授权或上下文隔离时请分池。优先级、Flow Control 排队和依赖真实响应的调度插件未开启。
 
-关闭时使用相同参数去掉 --enable-epp，重新打包并应用新的 40-applications.yaml。等待网关滚动完成，再从旧清单中只删除该池的 EPP Deployment、Service、ConfigMap、ServiceAccount 和模型命名空间中的 RoleBinding、Role。保留 10-rbac.yaml 的公共账号和授权，不要删除共用基础设施、模型 Service 或旧版网关 PVC。
+关闭时使用相同参数去掉 --enable-epp，重新打包并应用新的 40-applications.yaml。等待网关滚动完成，再从旧清单中只删除该池的 EPP Deployment、Service、ConfigMap。保留池的 Discovery 账号、角色和成员 ConfigMap。
 
 ## 配额管理脚本
 

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 
+import standalone_discovery
 import standalone_envoy
 import standalone_epp
 from image_tag import resolve_image_tag
@@ -361,11 +362,13 @@ def render_manifests(args, images, output, pool=None):
         'apiVersion': 'v1', 'kind': 'Namespace',
         'metadata': {'name': ns, 'labels': {'istio-injection': 'disabled'}}}])
     apps = applications(args, images)
-    if args.mode == 'envoy':
-        write_yaml(app / '10-rbac.yaml', standalone_epp.shared_rbac(ns))
     if pool:
         config, labels = pool
         apps = standalone_envoy.resources(args, images, apps[0], config, labels)
+        write_yaml(app / '30-upstreams.yaml', [apps.pop(0)])
+        access = [item for item in apps if item['kind'] in ('Role', 'RoleBinding', 'ServiceAccount')]
+        write_yaml(app / '10-rbac.yaml', access)
+        apps = [item for item in apps if item not in access]
     write_yaml(infra / '10-doris.yaml', infrastructure(args, images))
     app_configs = []
     for config in configurations(args):
@@ -447,6 +450,7 @@ def build_counter_image(args, image):
 def prepare_images(args, images):
     if args.mode == 'envoy':
         with tempfile.TemporaryDirectory(prefix='gateway-', dir=ROOT / 'dist') as staging:
+            standalone_discovery.build(staging, args.platform.split('/')[1])
             for path in (WASM_FILE, RATE_LIMITER_WASM, AUTH_WASM):
                 shutil.copyfile(path, Path(staging) / path.name)
             run(['docker', 'build', '--platform', args.platform, '--network', args.build_network,

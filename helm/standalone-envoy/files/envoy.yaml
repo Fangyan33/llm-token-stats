@@ -98,7 +98,7 @@ static_resources:
                             {{ if ne .Values.routing.strategy "least_request" }}
                             if result and result[":status"] == "204" then
                               local target = result["x-gateway-destination-endpoint"]
-                              if target and target:match("^%d+%.%d+%.%d+%.%d+:{{ .Values.upstream.port }}$") then
+                              if target and target:match("^%d+%.%d+%.%d+%.%d+:%d+$") then
                                 h:setUpstreamOverrideHost(target, false)
                               end
                             end
@@ -208,20 +208,12 @@ static_resources:
     -
       name: models
       connect_timeout: "2s"
-      type: STRICT_DNS
-      load_assignment:
-        cluster_name: models
-        endpoints:
-          -
-            lb_endpoints:
-              -
-                endpoint:
-                  address:
-                    socket_address:
-                      address: {{ .Release.Name }}-models.{{ .Release.Namespace }}.svc.cluster.local.
-                      port_value: {{ .Values.upstream.port }}
-      dns_refresh_rate: "5s"
-      dns_lookup_family: V4_ONLY
+      type: EDS
+      eds_cluster_config:
+        eds_config:
+          resource_api_version: V3
+          path_config_source:
+            path: /eds/models.yaml
       lb_policy: {{ ternary "LEAST_REQUEST" "ROUND_ROBIN" (eq .Values.routing.strategy "least_request") }}
     -
       name: observer

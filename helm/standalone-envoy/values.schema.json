@@ -35,6 +35,84 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 100
+    },
+    "health_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "type": {
+          "enum": [
+            "http",
+            "tcp"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/[^ #]*$"
+        },
+        "interval": {
+          "type": "string",
+          "pattern": "^([0-9]+([.][0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        },
+        "timeout": {
+          "type": "string",
+          "pattern": "^([0-9]+([.][0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        },
+        "healthy_threshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unhealthy_threshold": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "const": false
+            }
+          }
+        },
+        {
+          "required": [
+            "type",
+            "path"
+          ],
+          "properties": {
+            "type": {
+              "const": "http"
+            }
+          }
+        },
+        {
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "tcp"
+            }
+          },
+          "not": {
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ]
     }
   },
   "type": "object",
@@ -99,6 +177,92 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
           }
+        },
+        "members": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "pods": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "namespace": {
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "health_check": {
+                    "$ref": "#/definitions/health_check"
+                  }
+                },
+                "required": [
+                  "port"
+                ],
+                "oneOf": [
+                  {
+                    "required": [
+                      "name"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "selector"
+                    ]
+                  }
+                ]
+              }
+            },
+            "external": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "host": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535
+                      },
+                      "health_check": {
+                        "$ref": "#/definitions/health_check"
+                      }
+                    },
+                    "required": [
+                      "host",
+                      "port"
+                    ]
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9.-]+:[0-9]{1,5}$"
+                  }
+                ]
+              }
+            }
+          }
         }
       }
     },
@@ -107,16 +271,11 @@
       "additionalProperties": false,
       "required": [
         "image",
-        "service_account_name",
         "resources"
       ],
       "properties": {
         "image": {
           "$ref": "#/definitions/image"
-        },
-        "service_account_name": {
-          "type": "string",
-          "minLength": 1
         },
         "resources": {
           "type": "object"

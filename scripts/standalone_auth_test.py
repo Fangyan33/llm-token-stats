@@ -12,6 +12,8 @@ import threading
 import time
 import unittest
 
+import standalone_discovery
+
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +62,7 @@ class StandaloneAuth(unittest.TestCase):
         with tempfile.TemporaryDirectory() as stage:
             for name in ("auth-plugin.wasm", "gateway-observer-v1.wasm", "rate-limiter-plugin.wasm"):
                 shutil.copyfile(ROOT / "dist" / name, Path(stage) / name)
+            standalone_discovery.build(stage)
             cls.image = subprocess.check_output([
                 "docker", "build", "-q", "-f", ROOT / "deploy/standalone/Dockerfile", stage
             ], text=True).strip()
@@ -92,6 +95,13 @@ class StandaloneAuth(unittest.TestCase):
         resources["clusters"] = [c for c in resources["clusters"] if c["name"] != "epp"]
         for cluster in resources["clusters"]:
             role = cluster["name"]
+            if role == "models":
+                cluster["eds_cluster_config"]["eds_config"]["path_config_source"]["path"] = "/etc/llm-gateway/models.yaml"
+                address = {"socket_address": {"address": "127.0.0.1", "port_value": servers[role].server_port}}
+                files["models.yaml"] = yaml.safe_dump({"version_info": "1", "resources": [{
+                    "@type": "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment",
+                    "cluster_name": "models", "endpoints": [{"lb_endpoints": [{"endpoint": {"address": address}}]}]}]})
+                continue
             addr = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]
             if role != "auth-service":
                 addr["endpoint"]["address"]["socket_address"].update(

@@ -1,61 +1,32 @@
-"""Pool-local llm-d-router with native Kubernetes Pod discovery."""
+"""Pool-local llm-d-router with file discovery."""
 import hashlib
 
+from standalone_discovery import mount_discovery
 from yaml_block import yaml_block
 
 IMAGE = 'ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0'
 GRPC = 9002
 HEALTH = 9003
-SHARED_ACCOUNT = 'sfe-inference-epp'
 
 
-def pod_access(namespace, models, account, role, binding):
-    group = 'rbac.authorization.k8s.io'
-    return [
-        {'apiVersion': 'v1', 'kind': 'ServiceAccount',
-         'metadata': {'name': account, 'namespace': namespace}},
-        {'apiVersion': group + '/v1', 'kind': 'Role',
-         'metadata': {'name': role, 'namespace': models},
-         'rules': [{'apiGroups': [''], 'resources': ['pods'], 'verbs': ['get', 'list', 'watch']}]},
-        {'apiVersion': group + '/v1', 'kind': 'RoleBinding',
-         'metadata': {'name': binding, 'namespace': models},
-         'subjects': [{'kind': 'ServiceAccount', 'name': account, 'namespace': namespace}],
-         'roleRef': {'apiGroup': group, 'kind': 'Role', 'name': role}},
-    ]
-
-
-def shared_rbac(namespace):
-    return pod_access(namespace, namespace, SHARED_ACCOUNT, SHARED_ACCOUNT, 'sfe-inference-ep')
-
-
-def resources(args, pool, selector, image):
+def resources(args, pool, selector, images):
     namespace = args.namespace
     models = args.model_namespace or namespace
     name = pool + '-epp'
     labels = {'app': name}
     if models == namespace and set(selector.items()) <= set(labels.items()):
         raise ValueError('模型选择器不能选中 EPP 自身')
-    # Cross-namespace pools keep dedicated identities to avoid sharing access to other namespaces.
-    account = SHARED_ACCOUNT
-    access = []
-    if models != namespace:
-        account = name
-        role = name + '-' + hashlib.sha256(namespace.encode()).hexdigest()[:8]
-        access = pod_access(namespace, models, account, role, role)
-
     def obj(kind, **fields):
         return {'apiVersion': 'v1', 'kind': kind,
                 'metadata': {'name': name, 'namespace': namespace}, **fields}
 
     flags = [
-        '--endpoint-selector=' + ','.join(f'{k}={v}' for k, v in sorted(selector.items())),
-        f'--endpoint-target-ports={args.model_port}', '--pool-namespace=' + models,
         '--config-file=/config/plugins.yaml', f'--grpc-port={GRPC}', f'--grpc-health-port={HEALTH}',
         '--secure-serving=false', '--enable-pprof=false', '--metrics-endpoint-auth=false', '--tracing=false',
     ]
     config = yaml_block(plugins())
     container = {
-        'name': 'epp', 'image': image, 'imagePullPolicy': 'IfNotPresent', 'args': flags,
+        'name': 'epp', 'image': images['epp'], 'imagePullPolicy': 'IfNotPresent', 'args': flags,
         'ports': [{'name': 'grpc', 'containerPort': GRPC}, {'name': 'health', 'containerPort': HEALTH}],
         'env': [{'name': key, 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.' + field}}}
                 for key, field in [('POD_NAME', 'name'), ('NAMESPACE', 'namespace')]],
@@ -66,13 +37,14 @@ def resources(args, pool, selector, image):
     template = {'metadata': {'labels': labels, 'annotations': {
         'sidecar.istio.io/inject': 'false',
         'checksum/config': hashlib.sha256(config.encode()).hexdigest()}},
-        'spec': {'serviceAccountName': account, 'containers': [container],
+        'spec': {'containers': [container],
                  'volumes': [{'name': 'plugins', 'configMap': {'name': name}}]}}
+    mount_discovery(template['spec'], images['gateway'], namespace, models, pool, picker=True)
     deployment = obj('Deployment', spec={
         'replicas': 1, 'strategy': {'type': 'Recreate'},
         'selector': {'matchLabels': labels}, 'template': template})
     deployment['apiVersion'] = 'apps/v1'
-    return access + [
+    return [
         obj('ConfigMap', data={'plugins.yaml': config}),
         obj('Service', spec={'selector': labels, 'ports': [
             {'name': 'grpc', 'port': GRPC, 'targetPort': GRPC},
@@ -89,9 +61,11 @@ def plugins():
     configured.extend([
         {'type': 'metrics-data-source', 'parameters': {'scheme': 'http', 'path': '/metrics'}},
         {'type': 'core-metrics-extractor'}, {'type': 'max-score-picker'}])
+    configured.append({'type': 'file-discovery', 'parameters': {'path': '/eds/endpoints.yaml', 'watchFile': True}})
     profile = [{'pluginRef': name, 'weight': weight} for name, weight in scores]
     profile.append({'pluginRef': 'max-score-picker'})
     return {'apiVersion': 'llm-d.ai/v1', 'kind': 'EndpointPickerConfig', 'plugins': configured,
+            'dataLayer': {'discovery': {'endpoints': {'pluginRef': 'file-discovery'}}},
             'schedulingProfiles': [{'name': 'default', 'plugins': profile}]}
 
 
@@ -126,7 +100,7 @@ function envoy_on_request(h)
   }, body:getBytes(0, size), 2000)
   if result and result[":status"] == "204" then
     local target = result["x-gateway-destination-endpoint"]
-    if target and target:match("^%d+%.%d+%.%d+%.%d+:MODEL_PORT$") then
+    if target and target:match("^%d+%.%d+%.%d+%.%d+:%d+$") then
       h:setUpstreamOverrideHost(target, false)
     end
   end

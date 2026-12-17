@@ -1,6 +1,7 @@
 """Standalone Envoy pool. No Istio control plane or EPP dependencies."""
 import hashlib
 
+import standalone_discovery
 import standalone_epp as epp
 from yaml_block import yaml_block
 
@@ -70,7 +71,7 @@ def envoy_files(args, name, observer):
             'cluster': COUNTER, 'timeout_ms': 5000, 'lease_ttl_ms': 30000,
             'acquire_path': '/acquire', 'release_path': '/release', 'renew_path': '/renew'}},
         error_response={'status_code': 429, 'message': 'Concurrent request limit exceeded'})
-    # Quotas are keyed by the entry Service, never the DNS discovery Service.
+    # Quotas are keyed by the entry Service, independent of model membership.
     identity = {'upstream_service': f'{args.namespace}/{name}', 'upstream_port': ENTRY_PORT}
     filters, files = [], {}
     for plugin, root, filename, config in (
@@ -82,11 +83,10 @@ def envoy_files(args, name, observer):
         filters.append(item)
         files[plugin + '.yaml'] = content
     filters.append({'name': 'envoy.filters.http.router', 'typed_config': {'@type': HTTP + 'router.v3.Router'}})
-    # Absolute name avoids ndots search paths and external resolver timeouts.
-    domain = f'{name}-models.{args.model_namespace or args.namespace}.svc.cluster.local.'
     clusters = [
-        cluster(MODELS, domain, args.model_port, type='STRICT_DNS', dns_refresh_rate='5s',
-                dns_lookup_family='V4_ONLY', lb_policy='LEAST_REQUEST'),
+        {'name': MODELS, 'connect_timeout': '2s', 'type': 'EDS', 'lb_policy': 'LEAST_REQUEST',
+         'eds_cluster_config': {'eds_config': {'resource_api_version': 'V3',
+                                               'path_config_source': {'path': '/eds/models.yaml'}}}},
         cluster(observer['observer_cluster'], '127.0.0.1', 9090, http2_protocol_options={}),
         cluster(COUNTER, '127.0.0.1', 8081)]
     if getattr(args, 'auth_host', None):
@@ -127,9 +127,6 @@ def resources(args, images, workload, config, labels):
         return {'apiVersion': 'v1', 'kind': kind, 'metadata': {
             'name': name + suffix, 'namespace': namespace}, **fields}
 
-    discovery = obj('Service', '-models', args.model_namespace or ns, spec={
-        'clusterIP': 'None', 'publishNotReadyAddresses': False, 'selector': labels,
-        'ports': [{'name': 'http', 'port': args.model_port, 'targetPort': args.model_port}]})
     entry = obj('Service', spec={'ports': [{'name': 'http', 'port': ENTRY_PORT, 'targetPort': 8080}]})
     workload['metadata']['name'] = name
     spec = workload['spec']
@@ -162,11 +159,12 @@ def resources(args, images, workload, config, labels):
                            'name': 'rate-limiter-redis-secret', 'key': 'redis-password', 'optional': True}}}]}
     pod['containers'] = [envoy, obs, counter]
     files = envoy_files(args, name, config)
-    items = [discovery, obj('ConfigMap', data=files), entry, headless, workload]
+    discovery, *access = standalone_discovery.configure(args, name, labels, pod, images['gateway'])
+    items = [discovery, obj('ConfigMap', data=files), entry, headless, workload, *access]
+    template['metadata'].setdefault('annotations', {})['checksum/envoy'] = hashlib.sha256(
+        files['envoy.yaml'].encode()).hexdigest()
     if args.enable_epp:
-        template['metadata'].setdefault('annotations', {})['checksum/envoy'] = hashlib.sha256(
-            files['envoy.yaml'].encode()).hexdigest()
-        items.extend(epp.resources(args, name, labels, images['epp']))
+        items.extend(epp.resources(args, name, labels, images))
     return items
 
 
@@ -178,7 +176,7 @@ def enable_epp(listeners, clusters, filters, args, name):
     # Lua body() buffers only known-size requests within this budget. Larger
     # and chunked requests stay streaming on the original pool route.
     listeners[0]['per_connection_buffer_limit_bytes'] = epp.PICK_LIMIT
-    pick = epp.PICK.replace('MAX_BYTES', str(epp.PICK_LIMIT)).replace('MODEL_PORT', str(args.model_port))
+    pick = epp.PICK.replace('MAX_BYTES', str(epp.PICK_LIMIT))
     filters.insert(-1, lua(pick))
     clusters.append(cluster('epp-pick', '127.0.0.1', epp.PICK_PORT))
     domain = f'{name}-epp.{args.namespace}.svc.cluster.local.'

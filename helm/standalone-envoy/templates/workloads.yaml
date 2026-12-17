@@ -1,10 +1,5 @@
 {{- $v := .Values }}
 {{- $pool := .Release.Name }}
-{{- $selector := include "pool.selector" . | fromYaml }}
-{{- $pairs := list }}
-{{- range $k, $val := $selector }}
-  {{- $pairs = append $pairs (printf "%s=%s" $k $val) }}
-{{- end }}
 {{- range $component := list "envoy" "epp" }}
 {{- $epp := eq $component "epp" }}
 {{- if or (not $epp) (include "pool.epp" $) }}
@@ -73,14 +68,25 @@ spec:
         sidecar.istio.io/inject: "false"
         checksum/config: {{ include (printf "%s/%s.yaml" $.Template.BasePath (ternary "epp-config" "config" $epp)) $ | sha256sum | quote }}
     spec:
-      {{- if $epp }}
-      serviceAccountName: {{ $v.epp.service_account_name | quote }}
-      {{- else }}
       securityContext:
         fsGroup: 65532
+      serviceAccountName: llm-token-stats-{{ $pool }}-discovery
       automountServiceAccountToken: false
+      initContainers:
+        - name: init-eds
+          image: {{ printf "%s:%s" $v.image.repository $v.image.tag | quote }}
+          imagePullPolicy: {{ $v.image.pull_policy }}
+          command: ["/usr/local/bin/discovery", "init"]
+          env:
+            - name: PICKER
+              value: {{ $epp | quote }}
+          securityContext:
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: eds
+              mountPath: /eds
       terminationGracePeriodSeconds: 90
-      {{- end }}
       imagePullSecrets:
         {{- toYaml $v.image_pull_secrets | nindent 8 }}
       nodeSelector:
@@ -95,9 +101,6 @@ spec:
             {{- toYaml $settings.resources | nindent 12 }}
           {{- if $epp }}
           args:
-            - {{ printf "--endpoint-selector=%s" (join "," $pairs) | quote }}
-            - --endpoint-target-ports={{ $v.upstream.port }}
-            - --pool-namespace={{ $.Release.Namespace }}
             - --config-file=/config/plugins.yaml
             - --grpc-port=9002
             - --grpc-health-port=9003
@@ -152,10 +155,52 @@ spec:
             - name: config
               mountPath: {{ ternary "/config" "/etc/llm-gateway" $epp }}
               readOnly: true
+            - name: eds
+              mountPath: /eds
+              readOnly: true
         {{- if not $epp }}
         {{- include "pool.sidecars" $ | nindent 8 }}
         {{- end }}
+        - name: discovery
+          image: {{ printf "%s:%s" $v.image.repository $v.image.tag | quote }}
+          imagePullPolicy: {{ $v.image.pull_policy }}
+          command: ["/usr/local/bin/discovery"]
+          securityContext:
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+          env:
+            - name: PICKER
+              value: {{ $epp | quote }}
+            - name: CONFIG_MAP
+              value: {{ $pool }}-upstreams
+            - name: NAMESPACE
+              value: {{ $.Release.Namespace | quote }}
+            - name: MODEL_NAMESPACE
+              value: {{ $.Release.Namespace | quote }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          volumeMounts:
+            - name: eds
+              mountPath: /eds
+            - name: discovery-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
       volumes:
+        - name: eds
+          emptyDir: {}
+        - name: discovery-api
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
         {{- if not $epp }}
         - name: observer-config
           configMap:

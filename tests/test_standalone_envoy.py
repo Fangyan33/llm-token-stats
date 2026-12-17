@@ -22,19 +22,21 @@ class StandaloneTests(unittest.TestCase):
         config = dict(package.gateway_configuration(args), enabled=True)
         images = dict(package.RUNTIME_IMAGES, observer='obs', **{'counter-service': 'counter'})
         workload = package.applications(args, images)[0]
-        models, cm, entry, headless, sts = gateway.resources(args, images, workload, config, labels)
-        self.assertEqual(models['metadata']['namespace'], 'models')
-        self.assertEqual(models['spec']['selector'], {'ai.test/model': 'qwen', 'tier': 'long'})
-        self.assertFalse(models['spec']['publishNotReadyAddresses'])
-        self.assertEqual(models['spec']['clusterIP'], 'None')
+        models, cm, entry, headless, sts, *access = gateway.resources(args, images, workload, config, labels)
+        members = decode_yaml(models['data']['upstreams.yaml'])
+        self.assertEqual(members['pods'], [{'namespace': 'models', 'port': 9000,
+                                            'selector': {'ai.test/model': 'qwen', 'tier': 'long'}}])
+        self.assertEqual(access[1]['rules'][0]['resourceNames'], [name + '-upstreams'])
+        self.assertEqual(access[3]['metadata']['namespace'], 'models')
         self.assertEqual(sts['spec']['serviceName'], headless['metadata']['name'])
         self.assertEqual(sts['spec']['replicas'], 3)
         self.assertEqual(sts['spec']['selector']['matchLabels'], entry['spec']['selector'])
         self.assertEqual(sts['kind'], 'StatefulSet')
         pod = sts['spec']['template']['spec']
         self.assertFalse(pod['automountServiceAccountToken'])
-        envoy, obs, counter = pod['containers']
-        self.assertEqual([c['name'] for c in pod['containers']], ['envoy', 'observer', 'counter-service'])
+        envoy, obs, counter, sidecar = pod['containers']
+        self.assertEqual([c['name'] for c in pod['containers']], ['envoy', 'observer', 'counter-service', 'discovery'])
+        self.assertEqual(sidecar['image'], envoy['image'])
         self.assertNotIn('readinessProbe', obs)
         self.assertNotIn('readinessProbe', counter)
         self.assertNotIn('volumeClaimTemplates', sts['spec'])
@@ -47,10 +49,9 @@ class StandaloneTests(unittest.TestCase):
         upstream, grpc, http = static['clusters']
         self.assertEqual([c['name'] for c in static['clusters']], ['models', 'observer', 'counter-service'])
         self.assertNotIn('outbound|', str(files))
-        self.assertEqual(upstream['type'], 'STRICT_DNS')
-        addr = upstream['load_assignment']['endpoints'][0]['lb_endpoints'][0]['endpoint']['address']
-        self.assertEqual(addr['socket_address'], {'address': name + '-models.models.svc.cluster.local.',
-                                                  'port_value': 9000})
+        self.assertEqual(upstream['type'], 'EDS')
+        self.assertNotIn('health_checks', upstream)
+        self.assertEqual(upstream['eds_cluster_config']['eds_config']['path_config_source']['path'], '/eds/models.yaml')
         self.assertIn('http2_protocol_options', grpc)
         hcm = static['listeners'][0]['filter_chains'][0]['filters'][0]['typed_config']
         self.assertEqual(hcm['route_config']['virtual_hosts'][0]['routes'][0]['route']['cluster'], 'models')
@@ -129,21 +130,15 @@ class StandaloneTests(unittest.TestCase):
                 self.assertFalse((args.output / '03_envoyfilter').exists())
                 rendered = (args.output / '01_application/40-applications.yaml').read_text()
                 rbac = (args.output / '01_application/10-rbac.yaml').read_text()
-                sa, role, binding = map(decode_yaml, rbac.split('\n---\n'))
-                account = 'sfe-inference-epp'
-                for obj, kind, name in [(sa, 'ServiceAccount', account), (role, 'Role', account),
-                                        (binding, 'RoleBinding', 'sfe-inference-ep')]:
-                    self.assertEqual(obj['kind'], kind)
-                    self.assertEqual(obj['metadata'], {'namespace': 'custom', 'name': name})
-                self.assertEqual(role['rules'], [{'apiGroups': [''], 'resources': ['pods'],
-                                                  'verbs': ['get', 'list', 'watch']}])
-                self.assertEqual(binding['subjects'], [{'kind': 'ServiceAccount', 'name': account,
-                                                        'namespace': 'custom'}])
-                self.assertEqual(binding['roleRef'], {'apiGroup': 'rbac.authorization.k8s.io',
-                                                      'kind': 'Role', 'name': account})
+                sa, role, binding, pod_role, pod_binding = map(decode_yaml, rbac.split('\n---\n'))
+                account = 'llm-token-stats-pool-default-discovery'
+                self.assertEqual(sa['metadata']['name'], account)
+                self.assertEqual(role['rules'][0]['resourceNames'], ['llm-token-stats-pool-default-upstreams'])
+                self.assertEqual(pod_role['rules'][0]['resources'], ['pods'])
+                for item in (binding, pod_binding):
+                    self.assertEqual(item['subjects'][0]['name'], account)
                 self.assertNotIn('kind: Role', rendered)
-                self.assertNotIn('kind: ServiceAccount', rendered)
-                self.assertEqual('serviceAccountName: sfe-inference-epp' in rendered, '--enable-epp' in options)
+                self.assertIn('upstreams.yaml', (args.output / '01_application/30-upstreams.yaml').read_text())
                 self.assertNotIn('EnvoyFilter', rendered)
                 self.assertNotIn(r'\n', rendered)
                 self.assertIn('value: |\n', rendered)
@@ -160,7 +155,7 @@ class StandaloneTests(unittest.TestCase):
         images = dict(package.RUNTIME_IMAGES, observer='obs', epp='epp', **{'counter-service': 'counter'})
         workload = package.applications(args, images)[0]
         resources = gateway.resources(args, images, workload, package.gateway_configuration(args), labels)
-        models, env, _, _, sts, sa, role, binding, config, service, deployment = resources
+        models, env, _, _, sts, sa, _, _, role, binding, config, service, deployment = resources
         self.assertEqual(sts['spec']['replicas'], 4)
         self.assertEqual(deployment['spec']['replicas'], 1)
         self.assertEqual(deployment['spec']['strategy'], {'type': 'Recreate'})
@@ -170,17 +165,17 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(role['metadata']['namespace'], 'models')
         self.assertEqual(binding['metadata']['namespace'], 'models')
         self.assertEqual(role['rules'], [{'apiGroups': [''], 'resources': ['pods'],
-                                          'verbs': ['get', 'list', 'watch']}])
+                                          'verbs': ['list', 'watch']}])
         self.assertEqual(binding['roleRef']['name'], role['metadata']['name'])
         self.assertEqual(binding['subjects'][0]['namespace'], args.namespace)
         flags = pod['spec']['containers'][0]['args']
-        self.assertIn('--pool-namespace=models', flags)
-        self.assertIn('--endpoint-target-ports=8999', flags)
-        self.assertIn('--endpoint-selector=ai.test/key=value,tier=test', flags)
+        self.assertFalse(any(arg.startswith('--endpoint-') for arg in flags))
+        self.assertEqual(pod['spec']['containers'][1]['name'], 'discovery')
         self.assertFalse(any(arg.split('=')[0] == '--pool-name' for arg in flags))
-        self.assertEqual(models['spec']['selector'], labels)
+        self.assertEqual(decode_yaml(models['data']['upstreams.yaml'])['pods'][0]['selector'], labels)
         plugins = decode_yaml(config['data']['plugins.yaml'])
         self.assertNotIn('flowControl', plugins)
+        self.assertEqual(plugins['dataLayer']['discovery']['endpoints']['pluginRef'], 'file-discovery')
         self.assertEqual([x['pluginRef'] for x in plugins['schedulingProfiles'][0]['plugins']],
                          ['context-length-aware', 'running-requests-size-scorer', 'queue-scorer',
                           'kv-cache-utilization-scorer', 'max-score-picker'])
@@ -188,7 +183,7 @@ class StandaloneTests(unittest.TestCase):
         main, picker = static['listeners']
         self.assertEqual(picker['address']['socket_address']['address'], '127.0.0.1')
         self.assertNotIn('ORIGINAL_DST', str(static))
-        self.assertEqual(static['clusters'][0]['type'], 'STRICT_DNS')
+        self.assertEqual(static['clusters'][0]['type'], 'EDS')
         self.assertIn(name + '-epp.metering.svc.cluster.local.', str(static['clusters'][-1]))
         chain = main['filter_chains'][0]['filters'][0]['typed_config']['http_filters']
         self.assertEqual([f['name'] for f in chain], ['rate-limiter-wasm', 'gateway-observer',

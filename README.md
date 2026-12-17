@@ -48,7 +48,7 @@ python3 scripts/local_collection.py stop
 
 ## 构建与部署
 
-- `make package DEPLOY_MODE=envoy` 生成[独立 Envoy 部署包](docs/standalone-deployment.md)，使用标签选择模型实例，无需 Istio。追加 `PACKAGE_ARGS='--enable-epp'` 可启用每池共享的 llm-d-router。
+- `make package DEPLOY_MODE=envoy` 生成[独立 Envoy 部署包](docs/standalone-deployment.md)，通过 ConfigMap 热更新不同端口的 Pod 和外部 HTTP 服务，按需配置健康探针，无需 Istio。追加 `PACKAGE_ARGS='--enable-epp'` 可启用每池共享的 llm-d-router。
 - `make package` 默认使用 `DEPLOY_MODE=istio`，生成离线包，默认 Doris 直写，按部署顺序提供 `00_nstruction/`、`01_application/` 和 `03_envoyfilter/`，Kafka 与 Consumer 位于 `options/kafka/`，配额示例位于 `scripts/counter-service-client/`。 [打包参数、发布及源码部署](docs/deployment.md)
 - 解压后按包内 README 部署，再按启用的能力验证 Wasm 激活、业务转发、限流策略和事件入库。 [离线包部署手册](docs/offline-deployment.md)
 - 生产上线前按实际基础设施、版本、故障场景和容量要求完成验收。 [生产验收清单](docs/production-acceptance.md)

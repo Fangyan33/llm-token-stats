@@ -2,7 +2,7 @@ replica_count: 2
 # 启用认证时须使用额外内置 auth-plugin.wasm 的镜像
 image:
   repository: llm-token-stats-envoy
-  tag: "e1a3cad7f2e9"
+  tag: "fe651c68f0db"
   pull_policy: IfNotPresent
 service:
   port: 8080
@@ -14,6 +14,26 @@ auth:
   timeout_ms: 100
   log_level: info
 upstream:
+  # 每条规则独立配置 health_check，省略时不主动探测。
+  # 显式配置 members 会替换下面的默认 Pod 规则。
+  # members:
+  #   pods:
+  #     - name: model-0
+  #       port: 8000
+  #       health_check:
+  #         enabled: true
+  #         type: http
+  #         port: 8080
+  #         path: /health
+  #         interval: 5s
+  #         timeout: 2s
+  #         healthy_threshold: 2
+  #         unhealthy_threshold: 3
+  #   external:
+  #     - host: model.example.com
+  #       port: 9000
+  #       health_check:
+  #         type: tcp
   port: 8000
   # 空映射使用 sfe-inference-pool=<release 名>，非空时整体替换
   selector: {}
@@ -51,8 +71,6 @@ epp:
     repository: ghcr.io/llm-d/llm-d-router-endpoint-picker
     tag: "v1.1.0"
     pull_policy: IfNotPresent
-  # 已有账号，需对本命名空间 Pod 有 get/list/watch 权限
-  service_account_name: sfe-inference-epp
   resources: {}
 
 routing:

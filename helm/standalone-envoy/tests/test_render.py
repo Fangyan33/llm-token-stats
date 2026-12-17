@@ -32,14 +32,16 @@ class ChartTests(unittest.TestCase):
                                   "routing.priority_queue.enabled=" + str(queue).lower())
                     epp = queue or mode not in ("round_robin", "least_request")
                     resources = {(d["kind"], d["metadata"]["name"]): d for d in docs}
-                    expected = {("Service", "deepseek-models"), ("Service", "deepseek-headless"),
+                    expected = {("ConfigMap", "deepseek-upstreams"), ("Service", "deepseek-headless"),
                                 ("Service", "deepseek"), ("ConfigMap", "deepseek"), ("StatefulSet", "deepseek")}
+                    expected.update((k, "llm-token-stats-deepseek-discovery")
+                                    for k in ("ServiceAccount", "Role", "RoleBinding"))
                     if epp:
                         expected.update((k, "deepseek-epp") for k in ("Service", "Deployment", "ConfigMap"))
                     self.assertEqual(len(docs), len(expected))
                     self.assertEqual(set(resources), expected)
                     self.assertTrue(all(d["metadata"]["namespace"] == "ai" for d in docs))
-                    models = resources["Service", "deepseek-models"]["spec"]
+                    models = yaml.safe_load(resources["ConfigMap", "deepseek-upstreams"]["data"]["upstreams.yaml"])["pods"][0]
                     self.assertEqual(models["selector"], {"sfe-inference-pool": "deepseek"})
                     data = resources["ConfigMap", "deepseek"]["data"]
                     for key in ("rate-limiter-wasm.yaml", "gateway-observer.yaml"):
@@ -99,7 +101,7 @@ class ChartTests(unittest.TestCase):
 
     def test_default_pool(self):
         docs = render()
-        self.assertEqual(len(docs), 5)
+        self.assertEqual(len(docs), 8)
         sts, = [d["spec"] for d in docs if d["kind"] == "StatefulSet"]
         self.assertEqual(sts["serviceName"], "deepseek-headless")
         headless, = [d["spec"] for d in docs if d["metadata"]["name"] == sts["serviceName"]]
@@ -107,14 +109,14 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(headless["selector"], sts["selector"]["matchLabels"])
         self.assertNotIn("volumeClaimTemplates", sts)
         pod = sts["template"]["spec"]
-        self.assertEqual([c["name"] for c in pod["containers"]], ["envoy", "observer", "counter-service"])
+        self.assertEqual([c["name"] for c in pod["containers"]], ["envoy", "observer", "counter-service", "discovery"])
         self.assertIn({"name": "llm-token-stats-spool", "emptyDir": {}}, pod["volumes"])
         self.assertIn({"name": "llm-token-stats-spool", "mountPath": "/var/lib/llm-token-stats/observer"},
                       pod["containers"][1]["volumeMounts"])
         self.assertNotIn("persistentVolumeClaim", str(pod))
         self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
         volumes = {v["name"]: v for v in pod["volumes"]}
-        _, observer, counter = pod["containers"]
+        _, observer, counter, discovery = pod["containers"]
         mount = next(v["name"] for v in observer["volumeMounts"] if v["mountPath"] == "/config")
         self.assertEqual(volumes[mount]["configMap"]["name"], "llm-token-stats-observer")
         self.assertEqual(observer["args"], ["--config", "/config/observer.json"])
@@ -126,21 +128,57 @@ class ChartTests(unittest.TestCase):
         docs = render("upstream.selector.team=ai", "upstream.selector.model=qwen",
                       "image.repository=registry.io/envoy", "image.tag=v2", "observer.image.tag=v3",
                       "counter_service.image.tag=v4", "redis.host=shared", "redis.port=6380",
-                      "routing.strategy=weighted", "epp.service_account_name=shared")
+                      "routing.strategy=weighted")
         resources = {(d["kind"], d["metadata"]["name"]): d for d in docs}
-        self.assertEqual(resources["Service", "deepseek-models"]["spec"]["selector"],
+        self.assertEqual(yaml.safe_load(resources["ConfigMap", "deepseek-upstreams"]["data"]["upstreams.yaml"])["pods"][0]["selector"],
                          {"team": "ai", "model": "qwen"})
         gateway = resources["StatefulSet", "deepseek"]["spec"]["template"]["spec"]
         self.assertEqual([c["image"] for c in gateway["containers"]], ["registry.io/envoy:v2",
-                         "llm-token-stats-observer:v3", "llm-token-stats-counter-service:v4"])
+                         "llm-token-stats-observer:v3", "llm-token-stats-counter-service:v4", "registry.io/envoy:v2"])
         for container, key in zip(gateway["containers"][1:], ("TOKEN_QUOTA_REDIS_ADDR", "REDIS_ADDR")):
             self.assertIn({"name": key, "value": "shared:6380"}, container["env"])
         epp = resources["Deployment", "deepseek-epp"]["spec"]["template"]["spec"]
-        self.assertEqual(epp["serviceAccountName"], "shared")
-        self.assertIn("--endpoint-selector=model=qwen,team=ai", epp["containers"][0]["args"])
+        self.assertEqual(epp["serviceAccountName"], gateway["serviceAccountName"])
+        self.assertEqual(epp["containers"][1]["name"], "discovery")
+
+    def test_discovery(self):
+        pod = "upstream.members.pods[0]."
+        external = "upstream.members.external[0]."
+        docs = render(pod + "name=model-0", pod + "port=8000",
+                      pod + "health_check.type=http", pod + "health_check.port=8080",
+                      pod + "health_check.path=/health", pod + "health_check.interval=5s",
+                      external + "host=model.example.com", external + "port=9000",
+                      external + "health_check.type=tcp")
+        data = {d["metadata"]["name"]: d["data"] for d in docs if d["kind"] == "ConfigMap"}
+        members = yaml.safe_load(data["deepseek-upstreams"]["upstreams.yaml"])
+        self.assertEqual(members["pods"][0]["health_check"],
+                         {"port": 8080, "type": "http", "interval": "5s", "path": "/health"})
+        self.assertEqual(members["external"][0]["health_check"], {"type": "tcp"})
+        models = yaml.safe_load(data["deepseek"]["envoy.yaml"])["static_resources"]["clusters"][0]
+        self.assertEqual(models["type"], "EDS")
+        self.assertNotIn("health_checks", models)
+        for invalid in ("type=http", "type=unknown", "port=0", "healthy_threshold=0"):
+            render(pod + "name=model-0", pod + "port=8000", pod + "health_check." + invalid, invalid=True)
+
+    def test_member_changes_do_not_roll_pods(self):
+        def workloads(port):
+            docs = render("routing.strategy=weighted", "upstream.members.external[0].host=example.org",
+                          "upstream.members.external[0].port=8000", "upstream.members.external[0].health_check.type=tcp",
+                          f"upstream.members.external[0].health_check.port={port}")
+            return [doc["spec"]["template"] for doc in docs if doc["kind"] in ("StatefulSet", "Deployment")]
+
+        before = workloads(8000)
+        self.assertEqual(len(before), 2)
+        self.assertEqual(before, workloads(8100))
+        for template in before:
+            spec = template["spec"]
+            self.assertFalse(spec["automountServiceAccountToken"])
+            mounted = [c["name"] for c in spec["containers"]
+                       if any(v["name"] == "discovery-api" for v in c.get("volumeMounts", []))]
+            self.assertEqual(mounted, ["discovery"])
 
     def test_invalid(self):
-        for bad in ("upstream.port=0", "routing.strategy=unknown", "routing.weights.context_length=0",
+        for bad in ("upstream.probe=http", "upstream.port=0", "routing.strategy=unknown", "routing.weights.context_length=0",
                     "routing.priority_queue.priorities.high=0",
                     "routing.priority_queue.priorities.other=10",
                     r"upstream.selector.app\.kubernetes\.io/instance=deepseek"):

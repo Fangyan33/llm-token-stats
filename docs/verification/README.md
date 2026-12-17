@@ -4,6 +4,8 @@
 
 ## 网关、事件与发布
 
+- [独立 Envoy 上游热更新与健康探针](standalone-eds.md)
+
 - [独立 Envoy 与真实 EPP 出队顺序](standalone-epp-queue.md)
 
 - [采集链路历次验证](gateway-collection-verification.md)、[大上下文响应采集](gateway-response-collection-verification.md)、[观察时长](observation-duration-verification.md)

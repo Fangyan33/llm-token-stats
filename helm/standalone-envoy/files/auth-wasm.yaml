@@ -1,0 +1,37 @@
+version_info: "1"
+resources:
+  -
+    "@type": type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig
+    name: auth-wasm
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+      config:
+        name: auth-wasm
+        root_id: auth-root
+        fail_open: true
+        vm_config:
+          vm_id: auth-wasm
+          runtime: envoy.wasm.runtime.v8
+          nack_on_code_cache_miss: true
+          configuration:
+            "@type": type.googleapis.com/google.protobuf.Struct
+            value:
+              upstream_service: {{ .Release.Namespace }}/{{ .Release.Name }}
+              upstream_port: {{ .Values.service.port }}
+          code:
+            local:
+              filename: /opt/wasm/auth-plugin.wasm
+        configuration:
+          "@type": type.googleapis.com/google.protobuf.Struct
+          value:
+            enabled: true
+            auth_service_cluster: auth-service
+            authority: {{ printf "%s:%d" .Values.auth.host (int .Values.auth.port) | quote }}
+            timeout_ms: {{ .Values.auth.timeout_ms }}
+            log_level: {{ .Values.auth.log_level }}
+            api_key_header:
+              - x-sfe-api-key
+              - Authorization
+            user_id_header:
+              - x-sfe-user-id
+            priority_queue_enabled: {{ .Values.routing.priority_queue.enabled }}

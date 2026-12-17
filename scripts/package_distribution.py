@@ -27,6 +27,7 @@ BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 ROOT = Path(__file__).resolve().parents[1]
 WASM_FILE = ROOT / 'dist/gateway-observer-v1.wasm'
+AUTH_WASM = ROOT / 'dist/auth-plugin.wasm'
 RATE_LIMITER_WASM = ROOT / 'dist/rate-limiter-plugin.wasm'
 PROJECT_COMPONENTS = ('observer', 'consumer', 'usage-worker', 'counter-service')
 RUNTIME_IMAGES = {'redis': 'redis:8.6.1','kafka': 'apache/kafka:3.9.2', 'doris': 'apache/doris:all-in-one-4.1.3',
@@ -446,7 +447,7 @@ def build_counter_image(args, image):
 def prepare_images(args, images):
     if args.mode == 'envoy':
         with tempfile.TemporaryDirectory(prefix='gateway-', dir=ROOT / 'dist') as staging:
-            for path in (WASM_FILE, RATE_LIMITER_WASM):
+            for path in (WASM_FILE, RATE_LIMITER_WASM, AUTH_WASM):
                 shutil.copyfile(path, Path(staging) / path.name)
             run(['docker', 'build', '--platform', args.platform, '--network', args.build_network,
                  '-f', 'deploy/standalone/Dockerfile', '-t', images['gateway'], staging], capture=False)
@@ -491,11 +492,12 @@ def package(args):
     limiter_sha = checksum(RATE_LIMITER_WASM)
     standalone = args.mode == 'envoy'
     if standalone:
+        auth_sha = checksum(AUTH_WASM)
         name, labels = standalone_envoy.pool_settings(args)
         gateway_config['enabled'] = True
         validate_config(gateway_config, release=True)
     else:
-        if args.enable_epp or args.pool_name or args.model_label or args.model_namespace:
+        if args.auth_host or args.enable_epp or args.pool_name or args.model_label or args.model_namespace:
             raise ValueError('池配置仅用于 --mode envoy')
         labels = selector(args.gateway_label)
     tag = resolve_image_tag()
@@ -544,6 +546,7 @@ def package(args):
             for key in ('gateway_filter_name', 'rate_limiter_filter_name', 'gateway_selector'):
                 del manifest[key]
             manifest.update(deploy_mode='envoy', gateway_namespace=args.namespace,
+                            auth_wasm_sha256=auth_sha, auth_enabled=bool(args.auth_host),
                             gateway_identity_source='node.metadata.NAMESPACE/NAME or GATEWAY_POD_NAMESPACE/GATEWAY_POD_NAME',
                             gateway_service=name, model_selector=labels, model_port=args.model_port,
                             model_namespace=args.model_namespace or args.namespace)
@@ -562,6 +565,8 @@ def package(args):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--mode', choices=['istio', 'envoy'], default='istio')
+    p.add_argument('--auth-host', help='独立 Envoy 外部认证服务 DNS 名或 IPv4，省略时关闭认证')
+    p.add_argument('--auth-port', type=int, default=8080, help='外部认证服务 HTTP 端口')
     p.add_argument('--enable-epp', action='store_true', help='独立 Envoy 每池部署一个 llm-d-router EPP')
     p.add_argument('--pool-name', type=dns_name)
     p.add_argument('--model-namespace', type=dns_name)

@@ -82,18 +82,18 @@ v1.1.0 的 [Kubernetes 发现模式](https://github.com/llm-d/llm-d-router/blob/
 
 ### 认证与请求头
 
-拟在 [API Key 认证](api-key-auth.md) 的授权成功响应中增加可选字符串字段 `priority`，保留 `allowed=true` 和 `reason=authorized`。该字段尚未实现，不改变授权判定规则。
+[API Key 认证](api-key-auth.md) 的授权成功响应（`allowed=true` 且 `reason=authorized`）支持可选字符串字段 `inference_tier`。等级仅影响排队，不改变授权判定。
 
-| 认证返回的 priority | x-inference-tier | EPP 优先级 | 适用流量 |
+| 认证返回的 inference_tier | x-inference-tier | EPP 优先级 | 适用流量 |
 |---|---|---:|---|
-| premium | premium | 100 | 高优先级交互 |
-| standard | standard | 0 | 普通请求 |
-| batch | batch | -10 | 后台任务 |
-| 缺失或未知 | standard | 0 | 默认等级 |
+| high | high | 100 | 高优先级交互 |
+| middle | middle | 0 | 普通请求 |
+| low | low | -10 | 后台任务 |
+| 缺失或未知 | middle | 0 | 默认等级 |
 
-1. Envoy 在认证前清除客户端传入的 `x-inference-tier`、`x-llm-d-inference-fairness-id` 和 `x-llm-d-inference-objective` 的全部值。只有可信授权成功结果可以提升等级。认证故障按既有规则放行时使用普通等级，明确拒绝的请求不入队。
+1. 同时启用认证和排队时，Envoy 在认证前清除客户端传入的 `x-inference-tier` 和 `x-llm-d-inference-fairness-id`。调度 Lua 还会清除 `x-llm-d-inference-objective`。只有可信授权成功结果可以提升等级。认证故障按既有规则放行时使用普通等级，明确拒绝的请求不入队。
 2. 认证 Wasm 写入 `x-inference-tier`。对已认证的 Key，将其 SHA-256 摘要写入 `x-llm-d-inference-fairness-id`。缺少可信身份时使用固定公共身份，避免伪造多个身份抢占轮询机会。业务请求头中的明文密钥不用于 EPP 调度或日志。
-3. EPP 用 `teamHeader` 读取等级，用独立的 Fairness ID 区分同等级的 Key。只配置少量等级，无需逐个登记 Key。仅变更 Key 的等级时，在认证缓存更新后对新请求生效，已排队的请求保留原等级。新增等级时需要同步更新认证允许值、插件映射和优先级队列。
+3. EPP 用 `teamHeader` 读取等级，用独立的 Fairness ID 区分同等级的 Key。只配置少量等级，无需逐个登记 Key。仅变更 Key 的等级时，在外部认证服务返回新等级后对新请求生效，已排队的请求保留原等级。新增等级时需要同步更新认证允许值、插件映射和优先级队列。
 4. 同池优先下发数值更高的队列。同等级按 Key 轮询，同 Key 内先到先服务。假设池已满，普通请求 C1 先入队，随后两个高等级 Key 分别提交 A1、A2 和 B1。若先轮到 A，释放位置后的顺序为 A1、B1、A2、C1。已运行的普通 SSE 继续执行。持续的高等级流量可能使低等级请求长期等待，按请求轮询也不保证按 Token 或 GPU 时间均分。
 
 ### EPP 配置示例
@@ -110,21 +110,21 @@ plugins:
       mode: enforce-limits
       teamHeader: x-inference-tier
       classes:
-        - name: premium
+        - name: high
           priority: 100
-        - name: standard
+        - name: middle
           priority: 0
-        - name: batch
+        - name: low
           priority: -10
       defaultTeam:
-        class: standard
+        class: middle
       teams:
-        - id: premium
-          class: premium
-        - id: standard
-          class: standard
-        - id: batch
-          class: batch
+        - id: high
+          class: high
+        - id: middle
+          class: middle
+        - id: low
+          class: low
   - type: round-robin-fairness-policy
   - type: fcfs-ordering-policy
   - type: concurrency-detector

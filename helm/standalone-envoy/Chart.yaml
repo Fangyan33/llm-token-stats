@@ -2,4 +2,4 @@ apiVersion: v2
 name: standalone-envoy
 description: 独立 Envoy 推理池，支持 llm-d EPP 调度
 type: application
-version: 0.2.0
+version: 0.3.0

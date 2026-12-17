@@ -1,11 +1,18 @@
 replica_count: 2
-# 镜像须内置采集和限流 Wasm
+# 启用认证时须使用额外内置 auth-plugin.wasm 的镜像
 image:
   repository: llm-token-stats-envoy
   tag: "e1a3cad7f2e9"
   pull_policy: IfNotPresent
 service:
   port: 8080
+auth:
+  enabled: false
+  # 外部 Auth Service，仅填写主机名或 IPv4
+  host: ""
+  port: 8080
+  timeout_ms: 100
+  log_level: info
 upstream:
   port: 8000
   # 空映射使用 sfe-inference-pool=<release 名>，非空时整体替换
@@ -57,17 +64,17 @@ routing:
     running_requests: 4
     context_length: 8
   priority_queue:
-    # 仅允许可信入口访问，入口须覆盖等级和脱敏身份头
+    # 启用 auth 后由网关注入等级和身份，关闭 auth 时须由可信入口覆盖
     enabled: false
     max_wait_seconds: 10
     max_requests: 500
     queue_depth_threshold: 5
     kv_cache_threshold: 0.8
-    # 保留 standard 作为默认等级，数值越大优先级越高
+    # 保留 middle 作为默认等级，数值越大优先级越高
     priorities:
-      premium: 100
-      standard: 0
-      batch: -10
+      high: 100
+      middle: 0
+      low: -10
 
 resources: {}
 image_pull_secrets: []

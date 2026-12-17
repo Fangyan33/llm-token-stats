@@ -51,7 +51,7 @@ plugins:
           priority: {{ get $q.priorities (get $bands $key) | int }}
         {{- end }}
       defaultTeam:
-        class: standard
+        class: middle
       teams:
         {{- range $name, $_ := $q.priorities }}
         - id: {{ $name | quote }}

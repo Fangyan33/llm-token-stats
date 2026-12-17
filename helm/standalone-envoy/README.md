@@ -42,6 +42,25 @@ epp:
 
 Observer 将 SQLite 写入每个 Pod 自己的 emptyDir，不创建 PVC。容器重启时保留，Pod 删除或滚动更新会清空本地数据。升级前请排空未投递记录。旧版带 PVC 的 StatefulSet 需要重建，旧 PVC 请在确认数据后另行处理。由旧 Chart 的单容器 Deployment 迁移时，先准备好公共配置和 Secret，建议通过新 release 验证并切流。
 
+## 外部认证
+
+默认关闭。启用前用当前源码构建包含 `/opt/wasm/auth-plugin.wasm` 的 Envoy 镜像并指定新 tag。旧版默认镜像缺少插件时会透传请求。外部服务需提供 [POST /authorize](../../docs/spec/api-key-auth.md)，仅在可信网络内使用 HTTP。
+
+```yaml
+auth:
+  enabled: true
+  host: auth.ai.svc.cluster.local
+  port: 8080
+  timeout_ms: 100
+  log_level: info
+```
+
+认证先于限流和采集。认证请求通过 `service` 标识推理池入口，例如 `ai/deepseek`，不传 `port` 或 `upstream_cluster`。`auth.port` 是连接外部认证服务的 HTTP 端口。401/403 仅由明确拒绝产生。加载失败、超时或服务异常会放行业务，部署后务必使用已知拒绝样例核对。离线包可使用 `make package DEPLOY_MODE=envoy PACKAGE_ARGS='--pool-name deepseek --auth-host auth.ai.svc.cluster.local --auth-port 8080'`，构建后将其中 Envoy 镜像的 tag 填入 Chart 的 `image.tag`。
+
+同时开启排队时，网关清除客户端传入的两个调度头。授权通过可返回 `{"allowed":true,"reason":"authorized","inference_tier":"high"}`，Wasm 写入 `x-inference-tier` 和 SHA-256 摘要形式的 `x-llm-d-inference-fairness-id`。未知或缺失等级使用 middle，豁免及故障使用 middle 和 anonymous。调度头不会转发到模型。
+
+从仓库根目录执行 `make test-standalone-auth`，需安装 Helm 3 和 PyYAML。该测试用 Docker 启动独立 Envoy，以回环 HTTP mock 验证认证、限流、picker 和模型请求，不验证 EPP 内部出队顺序。
+
 ## 选址策略
 
 | routing.strategy | 行为 |
@@ -63,14 +82,14 @@ routing:
   priority_queue:
     enabled: true
     priorities:
-      premium: 100
-      standard: 0
-      batch: -10
+      high: 100
+      middle: 0
+      low: -10
 ```
 
 ## 排队和故障处理
 
-只允许可信入口访问启用排队的网关。入口必须清除客户端自带的调度头，认证后写入 `x-inference-tier` 和 `x-llm-d-inference-fairness-id`（脱敏的 Key 身份），并防止绕过入口直连。缺失或未知等级使用 standard，缺失身份使用公共身份。等级值必须互异，数值越大越先出队。同级按身份轮询，同一身份先进先出。已运行的请求不被抢占。多个网关同时获得选址结果时，网络时延可能影响模型接收顺序。
+关闭内置认证且启用排队时，只允许可信入口访问网关。入口必须清除客户端自带的调度头，认证后写入 `x-inference-tier` 和 `x-llm-d-inference-fairness-id`（脱敏的 Key 身份），并防止绕过入口直连。缺失或未知等级使用 middle，缺失身份使用公共身份。等级值必须互异，数值越大越先出队。同级按身份轮询，同一身份先进先出。已运行的请求不被抢占。多个网关同时获得选址结果时，网络时延可能影响模型接收顺序。
 
 开启排队会为 llm-d-router v1.1.0 启用实验插件 qos-contract。EPP 对每个实例取等待数与阈值之比、KV 缓存使用率与阈值之比中的较大值，再按池内实例求平均。默认使用 vllm:num_requests_waiting 和 vllm:kv_cache_usage_perc，阈值分别为 5 和 0.8。指标缺失或过期可能导致等待。默认排队上限为 500 个请求、1 GiB 和 10 秒，内存用量还包括 Envoy 正文副本等开销。队列满、超时或调度失败时回退池内原生策略，回退请求可能先于排队请求到达模型。
 

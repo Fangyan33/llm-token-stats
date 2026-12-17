@@ -89,6 +89,18 @@ def envoy_files(args, name, observer):
                 dns_lookup_family='V4_ONLY', lb_policy='LEAST_REQUEST'),
         cluster(observer['observer_cluster'], '127.0.0.1', 9090, http2_protocol_options={}),
         cluster(COUNTER, '127.0.0.1', 8081)]
+    if getattr(args, 'auth_host', None):
+        if not 1 <= args.auth_port <= 65535:
+            raise ValueError('认证服务端口必须为 1..65535')
+        auth = {key: observer[key] for key in ('api_key_header', 'user_id_header')}
+        auth.update(enabled=True, auth_service_cluster='auth-service', timeout_ms=100,
+                    authority=f'{args.auth_host}:{args.auth_port}')
+        item, files['auth-wasm.yaml'] = extension(
+            'auth-wasm', 'auth-root', 'auth-plugin.wasm',
+            {'@type': TYPE + 'google.protobuf.Struct', 'value': auth}, identity)
+        filters.insert(0, item)
+        clusters.append(cluster('auth-service', args.auth_host, args.auth_port,
+                                type='STRICT_DNS', dns_lookup_family='V4_ONLY'))
     route = {'name': 'inference', 'match': {'prefix': '/'},
              'route': {'cluster': MODELS, 'timeout': '0s'}}
     hcm = {'@type': TYPE + 'envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',

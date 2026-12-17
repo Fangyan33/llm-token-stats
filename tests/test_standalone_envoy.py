@@ -79,6 +79,21 @@ class StandaloneTests(unittest.TestCase):
             self.assertEqual(value['api_key_header'], ['x-sfe-api-key', 'Authorization'])
         self.assertNotIn('ext_proc', json.dumps(static))
 
+    def test_external_auth(self):
+        args = package.parser().parse_args([
+            '--mode', 'envoy', '--namespace', 'metering', '--pool-name', 'qwen',
+            '--auth-host', 'auth.internal', '--auth-port', '9100'])
+        name, _ = gateway.pool_settings(args)
+        files = gateway.envoy_files(args, name, package.gateway_configuration(args))
+        static = decode_yaml(files['envoy.yaml'])['static_resources']
+        hcm = static['listeners'][0]['filter_chains'][0]['filters'][0]['typed_config']
+        self.assertEqual(hcm['http_filters'][0]['name'], 'auth-wasm')
+        auth = decode_yaml(files['auth-wasm.yaml'])['resources'][0]['typed_config']['config']
+        self.assertEqual(auth['vm_config']['configuration']['value'],
+                         {'upstream_service': 'metering/' + name, 'upstream_port': 8080})
+        self.assertEqual(auth['configuration']['value']['authority'], 'auth.internal:9100')
+        self.assertTrue(auth['fail_open'])
+
     def test_options(self):
         parser = package.parser()
         self.assertEqual(parser.parse_args([]).mode, 'istio')

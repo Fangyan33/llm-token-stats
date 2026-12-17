@@ -4,6 +4,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('artifact', type=Path)
 parser.add_argument('--rate-limiter', action='store_true')
+parser.add_argument('--auth', action='store_true')
 args = parser.parse_args()
 b=args.artifact.read_bytes()
 assert b[:8]==b'\x00asm\x01\x00\x00\x00'
@@ -31,7 +32,7 @@ while i<len(b):
    elif t==2:flags,p=var(section,p);_,p=var(section,p);p=var(section,p)[1] if flags&1 else p
    elif t==3:p+=2
 required_exports = {'_start', 'proxy_abi_version_0_2_0', 'proxy_on_tick'}
-if args.rate_limiter:
+if args.rate_limiter or args.auth:
     required_exports |= {'proxy_on_request_headers', 'proxy_on_http_call_response', 'proxy_on_done'}
     required_imports = {'proxy_http_call', 'proxy_continue_stream', 'proxy_send_local_response'}
 else:

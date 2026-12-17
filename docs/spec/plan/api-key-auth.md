@@ -1,12 +1,12 @@
 # API Key 认证与服务授权实现计划
 
-2026-12-15 · 待实现，尚无本方案的测试或生产验收结论。接口和权限语义以[功能规格](../api-key-auth.md)为准。以下路径包含拟新增文件。
+2026-12-17 · 已接入独立 Envoy 的认证 Wasm、外部服务地址与 Helm 排队头，测试入口为 `scripts/standalone_auth_test.py`。服务端、Istio 和生产验收仍为规划。接口和权限语义以[功能规格](../api-key-auth.md)为准。以下路径包含拟新增文件。
 
 ## 1. 组件与交付顺序
 
 | 阶段 | 代码位置 | 交付与检查 |
 | --- | --- | --- |
-| 共享规则 | `pkg/credentials/`、`pkg/requestmeta/`、`pkg/upstreamservice/` | 复用候选选择、摘要、用户和 Service 解析。新增状态返回时保持旧调用方行为 |
+| 共享规则 | `pkg/credentials/`、`pkg/requestmeta/`、`pkg/upstreamservice/` | 复用候选选择、摘要、用户和 Service 解析 |
 | 存储 | `internal/authservice/redis/` | 共享 Redis 独立键空间、真实 Redis 并发与故障测试 |
 | 服务 | `cmd/auth-service/`、`internal/authservice/` | HTTP 处理器、判定、配置、日志、指标、探针和 Wasm 静态下载 |
 | 网关 | `plugins/auth/` | 独立 Go 模块、TinyGo 构建、Wasm ABI 检查、异步调用与恢复 |
@@ -44,17 +44,16 @@ Hash 保存授权事实，Set 用于按 Key 反查与撤销。配置和索引均
 
 ```text
 authorize(req):
-    校验协议，状态与摘要不一致时返回协议错误
-    service, port, ok = ParseUpstreamCluster(req.upstream_cluster, clusterDomain)
-    if !ok: return bypass(unrecognized_cluster)
-    config, grant, err = read(service, port, req.api_key_status, req.api_key_hash)
+    校验协议，若提供 api_key_hash 则校验摘要格式
+    service = req.service
+    port = 该推理池已知的固定入口端口
+    config, grant, err = read(service, port, req.api_key_hash)
     if err: return dependencyError
     if config 缺失: return bypass(unconfigured)
     if config 非法: return dependencyError
     if !config.enabled: return bypass(disabled)
     if 路径和方法命中任一豁免: return bypass(excluded_path)
-    if status == missing: return deny(missing_api_key)
-    if status == invalid: return deny(invalid_api_key)
+    if api_key_hash 缺失: return deny(missing_api_key)
     if grant 缺失: return deny(service_not_allowed)
     if grant 非法: return dependencyError
     if 用户列表为空: return allow(authorized)
@@ -113,9 +112,9 @@ revoke(hash):
 
 参考[限流请求处理](../../../plugins/rate-limiter/internal/plugin/root.go)及[超时恢复](../../../plugins/rate-limiter/internal/plugin/renewal.go)，独立注册认证插件，去除 Host 白名单、租约、续约、释放和配额状态。
 
-- 复用 [credentials](../../../pkg/credentials/headers.go) 的选择规则。现有 FromHeaders 仅返回选中值，需要在共享选择逻辑中保留“任一候选存在”和“读取异常”信息，旧接口可包装新函数。验证头不存在、显式空值、重复、非法 Bearer、后备头和真正宿主错误。
-- 复用 [requestmeta.UserID](../../../pkg/requestmeta/metadata.go) 对原始用户头选择唯一合法候选。摘要由 Wasm 计算，原始凭证不进入异步状态。读取 `cluster_name`、`:method` 和去掉 Query 的 `:path`，按 JSON 规则转义，禁止静默截断后匹配豁免路径。
-- 服务端复用 [ParseUpstreamCluster](../../../pkg/upstreamservice/service.go)。不能把 Cluster 名直接当 HTTP authority。使用认证服务的 DNS 和端口构造内部请求，目标 Cluster 来自部署配置，业务 Cluster 仅作为 JSON 数据传递。
+- 复用 [credentials](../../../pkg/credentials/headers.go) 的选择规则。宿主读取请求头失败时直接放行。读取成功后用 FromHeaders 选择首个合法 Key，未选中时省略摘要并继续请求认证服务。验证头不存在、显式空值、重复、非法 Bearer、后备头和真正宿主错误。
+- 复用 [requestmeta.UserID](../../../pkg/requestmeta/metadata.go) 对原始用户头选择唯一合法候选。摘要由 Wasm 计算，原始凭证不进入异步状态。独立 Envoy 从 VM 配置取得推理池入口 Service，读取 `:method` 和去掉 Query 的 `:path`，按 JSON 规则转义，禁止静默截断后匹配豁免路径。
+- 认证 Wasm 在 VM 启动时复用 [PoolCluster 和 ParseUpstreamCluster](../../../pkg/upstreamservice/service.go) 取得入口 Service 和端口。请求体仅用 `service` 标识推理池，端口保留给本地指标。HTTP authority 使用外部认证服务的主机名和端口。
 
 ### 3.3 请求状态机
 
@@ -174,7 +173,7 @@ revoke(hash):
 
 | 编号 | 场景 | 必须验证 |
 | --- | --- | --- |
-| A01 | 单测及协议 | 三插件候选选择一致，缺失、空、重复、非法、宿主故障可区分。严格拒绝响应解析和本地错误格式 |
+| A01 | 单测及协议 | 三插件候选选择一致，无合法候选时省略摘要，宿主故障直接放行。严格拒绝响应解析和本地错误格式 |
 | A02 | 真实 Redis 与管理 API | 完整替换、空白名单、前置配置、409、开启时直接删除空配置、分页、重复撤销、并发创建与删除、索引一致性和故障恢复 |
 | A03 | 授权矩阵 | 同 Key 多服务、同服务多 Key、端口隔离、不同白名单、五种拒绝、关闭再开启、外部撤销、跨副本立即生效 |
 | A04 | 实际路由 | 多域名、不同命名空间、subset、加权分支与真实模型标记对应，外部 Cluster 跳过，后续改投边界 |

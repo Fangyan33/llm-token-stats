@@ -4,7 +4,9 @@ metadata:
   name: {{ .Release.Name | quote }}
   namespace: {{ .Release.Namespace | quote }}
 data:
-{{- range $file := list "envoy.yaml" "gateway-observer.yaml" "rate-limiter-wasm.yaml" }}
+{{- $files := list "envoy.yaml" "gateway-observer.yaml" "rate-limiter-wasm.yaml" }}
+{{- if .Values.auth.enabled }}{{ $files = append $files "auth-wasm.yaml" }}{{ end }}
+{{- range $file := $files }}
   {{ $file }}: |
     {{- tpl ($.Files.Get (printf "files/%s" $file)) $ | nindent 4 }}
 {{- end }}

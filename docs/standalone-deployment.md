@@ -1,6 +1,6 @@
 # 独立 Envoy 推理池部署
 
-适用于 Kubernetes 1.22.17。每个池有一个入口 Service、一个模型 Headless Service、一个 StatefulSet。每个副本在同一 Pod 内运行 Envoy、Observer、Counter Service。Envoy 1.40.2 镜像内置两个 Wasm，分别通过本地文件 ECDS 加载，未加载时用 Lua 透传。默认关闭 EPP，启用后也无需 Istio 或推理 CRD，不提供认证、TLS 或优先级排队。仅向可信网络开放入口。
+适用于 Kubernetes 1.22.17。每个池有一个入口 Service、一个模型 Headless Service、一个 StatefulSet。每个副本在同一 Pod 内运行 Envoy、Observer、Counter Service。Envoy 1.40.2 镜像内置认证、限流、采集三个 Wasm，分别通过本地文件 ECDS 加载，未加载时用 Lua 透传。默认关闭 EPP，启用后也无需 Istio 或推理 CRD，离线清单不提供 TLS 或优先级排队。仅向可信网络开放入口。
 
 ## 制作与导入
 
@@ -10,6 +10,8 @@
 make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/envoy \
   PACKAGE_ARGS='--namespace metering --pool-name deepseek --model-namespace ai --model-label inference-pool=deepseek --model-port 8000 --replicas 2 --include-dependency-images'
 ```
+
+认证默认关闭。在 PACKAGE_ARGS 中追加 `--auth-host auth.metering.svc.cluster.local --auth-port 8080` 即可启用外部 HTTP 认证，服务端需自行提供。插件先于限流和采集调用 `POST /authorize`，超时 100 ms。上述 deepseek 池的认证请求使用 `"service": "metering/llm-token-stats-pool-deepseek"`，不传端口或 Cluster。插件加载失败、配置不可用及服务故障均放行，请通过已知应拒绝的请求验证认证生效。
 
 从这里起在制品根目录操作。执行 `sha256sum -c SHA256SUMS`，再用 `docker load -i images/images.tar` 导入，并将镜像同步至所有目标节点或内网仓库，使用仓库时同步修改清单镜像地址。默认归档网关、Observer、Counter Service、Consumer 和 usage-worker。Redis、Doris 和可选 Kafka 需按 manifest.json 的 external_images 另行提供，加上示例中的依赖开关可一并归档。
 
@@ -49,7 +51,7 @@ kubectl -n metering port-forward service/llm-token-stats-pool-default 18080:8080
 
 在另一终端请求 127.0.0.1:18080，使用合法 DNS Host 和 POST /v1/chat/completions 检查真实响应。模型端和网关端都需检查。Envoy 通过 STRICT_DNS 每 5 秒刷新地址，按本代理活跃请求数选择实例。执行 `kubectl -n metering label pod model-0 inference-pool-` 摘除，等待 DNS 缓存和所有代理收敛，确认不再有新请求后等已有流结束，再停机。DNS 失败时可能保留旧地址，不能仅按固定秒数判断摘除完成。
 
-Envoy 路由引用 `models`，采集插件连接 `observer`。采集和限流插件各自的 `vm_config.configuration.value` 均指定入口 Service，两个插件必须一致。即使模型在其他命名空间或监听其他端口，也要使用推理池入口的命名空间和端口。
+Envoy 路由引用 `models`，采集插件连接 `observer`。认证、采集和限流插件的 `vm_config.configuration.value` 必须指定同一入口 Service。即使模型在其他命名空间或监听其他端口，也要使用推理池入口的命名空间和端口。
 
 ```yaml
 upstream_service: metering/llm-token-stats-pool-default

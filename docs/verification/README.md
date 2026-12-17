@@ -4,6 +4,8 @@
 
 ## 网关、事件与发布
 
+- [独立 Envoy 与真实 EPP 出队顺序](standalone-epp-queue.md)
+
 - [采集链路历次验证](gateway-collection-verification.md)、[大上下文响应采集](gateway-response-collection-verification.md)、[观察时长](observation-duration-verification.md)
 - [ECDS 故障与恢复](envoyfilter-ecds-verification.md)、[请求标识](request-id-verification.md)、[请求头](request-header-verification.md)、[请求模型](request-model-verification.md)
 - [请求输入估算正式事件](request-body-token-event-verification.md)、[请求输入估算原型](request-body-token-prototype-verification.md)、[TTFT 和 TPOT](request-performance-verification.md)

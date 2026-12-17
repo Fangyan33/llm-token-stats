@@ -23,13 +23,29 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: gateway
                 http_filters:
+{{- $plugins := list "rate-limiter-wasm" "gateway-observer" }}
+{{- if .Values.auth.enabled }}
+{{- $plugins = prepend $plugins "auth-wasm" }}
+{{- if $q.enabled }}
+                  - name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+                          function envoy_on_request(h)
+                            h:headers():remove("x-inference-tier")
+                            h:headers():remove("x-llm-d-inference-fairness-id")
+                          end
+{{- end }}
+{{- end }}
+{{- range $plugin := $plugins }}
                   -
-                    name: rate-limiter-wasm
+                    name: {{ $plugin }}
                     config_discovery:
                       config_source:
                         resource_api_version: V3
                         path_config_source:
-                          path: /etc/llm-gateway/rate-limiter-wasm.yaml
+                          path: /etc/llm-gateway/{{ $plugin }}.yaml
                       apply_default_config_without_warming: true
                       type_urls:
                         - type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
@@ -38,21 +54,7 @@ static_resources:
                         "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
                         default_source_code:
                           inline_string: "function envoy_on_request(handle) end"
-                  -
-                    name: gateway-observer
-                    config_discovery:
-                      config_source:
-                        resource_api_version: V3
-                        path_config_source:
-                          path: /etc/llm-gateway/gateway-observer.yaml
-                      apply_default_config_without_warming: true
-                      type_urls:
-                        - type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
-                        - type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
-                      default_config:
-                        "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
-                        default_source_code:
-                          inline_string: "function envoy_on_request(handle) end"
+{{- end }}
 {{ if $pick }}
                   -
                     name: envoy.filters.http.lua
@@ -64,7 +66,7 @@ static_resources:
                           function envoy_on_request(h)
                             local headers = h:headers()
                             {{ if $q.enabled }}
-                            local tier = headers:get("x-inference-tier") or "standard"
+                            local tier = headers:get("x-inference-tier") or "middle"
                             local identity = headers:get("x-llm-d-inference-fairness-id") or "anonymous"
                             {{ end }}
                             local remove = {}
@@ -188,6 +190,21 @@ static_resources:
                             status: 503
 {{ end }}
   clusters:
+{{- if .Values.auth.enabled }}
+    - name: auth-service
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: "2s"
+      load_assignment:
+        cluster_name: auth-service
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: {{ required "启用认证必须设置 auth.host" .Values.auth.host | quote }}
+                      port_value: {{ .Values.auth.port }}
+{{- end }}
     -
       name: models
       connect_timeout: "2s"

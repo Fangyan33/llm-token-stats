@@ -51,7 +51,8 @@
     "node_selector",
     "tolerations",
     "image_pull_secrets",
-    "redis"
+    "redis",
+    "auth"
   ],
   "properties": {
     "replica_count": {
@@ -254,10 +255,16 @@
             "priorities": {
               "type": "object",
               "required": [
-                "standard"
+                "high",
+                "middle",
+                "low"
               ],
               "propertyNames": {
-                "pattern": "^[a-zA-Z0-9_-]+$"
+                "enum": [
+                  "high",
+                  "middle",
+                  "low"
+                ]
               },
               "additionalProperties": {
                 "type": "integer",
@@ -307,6 +314,44 @@
         "password_key": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "host",
+        "port",
+        "timeout_ms",
+        "log_level"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9.-]*$"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000
+        },
+        "log_level": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ]
         }
       }
     }

@@ -9,7 +9,7 @@ ARCH ?= amd64
 OUTPUT_DIR ?= $(CURDIR)/dist
 .PHONY: build-rate-limiter counter-service test-rate-limiter
 RATE_LIMITER_E2E_IMAGE = llm-token-stats-counter-service:$(shell python3 scripts/image_tag.py)-e2e
-.PHONY: build wasm wasm-observer wasm-limiter test k8s-test-rate-limiter generate local-infra-up local-up k8s-test-build k8s-test k8s-clean manifest package summary-test local-summary capacity-build capacity-test collection-regression collection-fault-test
+.PHONY: build wasm wasm-observer wasm-limiter wasm-auth test k8s-test-rate-limiter generate local-infra-up local-up k8s-test-build k8s-test k8s-clean manifest package summary-test local-summary capacity-build capacity-test collection-regression collection-fault-test
 build:
 	mkdir -p dist
 	CGO_ENABLED=0 go build -trimpath -o dist/observer ./cmd/observer
@@ -21,7 +21,7 @@ build-rate-limiter: counter-service wasm-limiter
 counter-service:
 	mkdir -p "$(OUTPUT_DIR)"
 	CGO_ENABLED=0 GOOS=linux GOARCH="$(ARCH)" go build -trimpath $(COUNTER_SERVICE_BUILD_TAGS) -o "$(OUTPUT_DIR)/rate-limiter-counter-service" ./cmd/counter-service
-wasm: wasm-observer wasm-limiter
+wasm: wasm-observer wasm-limiter wasm-auth
 wasm-observer:
 	mkdir -p dist
 	cd plugins/gateway-observer && tinygo build -target=wasi -buildmode=wasi-legacy -scheduler=none -o ../../dist/gateway-observer-v1.wasm .
@@ -31,7 +31,17 @@ wasm-limiter:
 	mkdir -p dist
 	cd plugins/rate-limiter && tinygo build -target=wasi -buildmode=wasi-legacy -scheduler=none -o ../../dist/rate-limiter-plugin.wasm .
 	python3 scripts/check_wasm_abi.py dist/rate-limiter-plugin.wasm --rate-limiter
+wasm-auth:
+	mkdir -p dist
+	cd plugins/auth && tinygo build -target=wasi -buildmode=wasi-legacy -scheduler=none -o ../../dist/auth-plugin.wasm .
+	python3 scripts/check_wasm_abi.py dist/auth-plugin.wasm --auth
+.PHONY: test-standalone-auth
+test-standalone-auth: wasm
+	helm lint --strict helm/standalone-envoy
+	python3 -m unittest discover -s helm/standalone-envoy/tests
+	python3 scripts/standalone_auth_test.py
 test:
+	cd plugins/auth && go test -race ./...
 	python3 scripts/validate_collection_contracts.py
 	python3 -m unittest discover -s tests -p 'test_*.py'
 	go test -race ./...

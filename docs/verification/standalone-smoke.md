@@ -21,3 +21,21 @@
 - `make test` 通过，包含 159 项 Python 测试及 Go 模块测试。
 - 独立发行包回归首次遇到默认 ServiceAccount 尚未就绪，增加就绪等待后，`make k8s-test-standalone PACKAGE_DIR=dist/eds-final` 的 19 个用例全部通过。Helm 双池回归 7 个用例全部通过。对应日志为 `dist/e2e/smoke-regression2.log` 和 `dist/e2e/smoke-helm-regression.log`。
 - 并行启动两个 Doris 时出现过主机 inotify 实例不足。释放本次测试用完的资源后，隔离池按先初始化 Doris、再安装网关的顺序验证。
+
+## 已有池故障注入与 Envoy 选址计数复测
+
+在 kind-kind 的独立临时命名空间安装双副本 Helm Release 并配置两个模拟模型，通过 existing 模式运行。未对用户的 default/llm-pool 注入故障。
+
+- `GROUPS=routing,queue STRICT=true` 通过 Release 和 least_request，未开启优先级排队，Queue 为 N/A。通过 Envoy 实例计数确认 12 个请求中 2 个进入正在处理 SSE 的成员。报告目录为 `dist/smoke/909f38b8d8124a40a76cd758047cdc64`。
+- `GROUPS=fault ENABLE_FAULT_TEST=true STRICT=true` 的 Release、基线、Observer 连接失败、Counter Service 连接失败、Wasm 加载失败、配置恢复、恢复后转发共 7 项通过。报告目录为 `dist/smoke/ffb6c1a1ad64433b85d1c0e6ca5446c2`。恢复后检查 Envoy 对依赖的调用和模型转发，未在本组复验 Doris 持久化。
+- 首次切换配置后强制终止测试进程组，运行恢复命令，核对原始配置挂载与两个副本就绪状态。恢复报告目录为 `dist/smoke/42b5a93b6a8746179b88bed12f62fa0b`。
+- `make test` 通过，含 163 项 Python 测试及 Go 模块测试。
+
+## 已有池临时启用 EPP 排队
+
+在 kind-kind 的临时命名空间，用 existing 模式检查原先关闭排队和认证的双副本 Helm Release。使用真实 Envoy 和 EPP，两个模拟模型在 SSE 活跃时将 KV Cache 指标从 0 提升到 0.15。未对 default/llm-pool 加压，未验证真实 GPU 或外部认证服务。
+
+- `GROUPS=queue ENABLE_QUEUE_TEST=true STRICT=true` 共 5 项通过。L1、M1、A1、A2、B1 依次入队，实际出队为 A1、B1、A2、M1、L1。EPP 记录了 RejectedCapacity 和 EvictedTTL，两次回退均收到正常模型响应，超时请求耗时 10.518 秒。报告见 `dist/smoke/39e20ea65c2640feb11f98977c2eaf40/report.md`。
+- 设置 `SMOKE_QUEUE_KV_THRESHOLD=1` 后未达到饱和，测试按预期失败，Cleanup.queue 通过。报告见 `dist/smoke/16dc6dd9f97242b69d3107096a6f8f85/report.md`。
+- 最终两个副本均挂载原 ConfigMap，均为 4/4 Ready，未残留带 smoke-run 标签的 Deployment、Service 或 ConfigMap。诊断见 `dist/e2e/queue-live-final-pods.txt`。
+- `make test` 通过，含 166 项 Python 测试及 Go 模块测试。

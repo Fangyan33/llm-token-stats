@@ -11,16 +11,79 @@ LABEL = 'llm-d.ai/context-length-range'
 LONG = 'word ' * 1024
 
 
-def existing_route(client, port, target):
-    """Use only Pod-backed members and verifiable model identities in an existing pool."""
+def model_hosts(admin):
     from .target import get
-    admin = target.forward(target.pods[0], 9901)
     data = json.loads(get(admin, '/clusters?format=json'))
     cluster = next(c for c in data['cluster_statuses'] if c['name'] == 'models')
-    members = [host['address']['socket_address'] for host in cluster.get('host_statuses', [])]
+    return cluster.get('host_statuses', [])
+
+
+def counters(hosts):
+    # Address and port identify a member even when the model emits no instance header.
+    result = {}
+    for host in hosts:
+        address = host['address']['socket_address']
+        stats = {s['name']: int(s.get('value', 0)) for s in host['stats']}
+        if 'rq_total' not in stats or 'rq_active' not in stats:
+            raise Skip('Envoy 未提供实例请求计数')
+        result[address['address'], address['port_value']] = stats['rq_total'], stats['rq_active']
+    if len(result) != len(hosts):
+        raise Skip('模型成员地址重复')
+    return result
+
+
+def attributed_hit(before, after):
+    if before.keys() != after.keys():
+        raise Skip('采样期间成员变化')
+    changes = [k for k in before if before[k][0] != after[k][0]]
+    if len(changes) != 1 or after[changes[0]][0] - before[changes[0]][0] != 1:
+        raise Skip('上游请求计数变化不唯一，无法归属本次请求')
+    return changes[0]
+
+
+def native_route(client, port, admin, strategy, report):
+    def snapshot():
+        return counters(model_hosts(admin))
+
+    before = snapshot()
+    if any(active for _, active in before.values()):
+        raise Skip('存在其他活跃请求，无法隔离选址样本')
+    hits = Counter()
+    if strategy == 'round_robin':
+        for _ in range(4 * len(before)):
+            client.request(port)
+            after = snapshot()
+            hits[attributed_hit(before, after)] += 1
+            before = after
+        check(hits.keys() == before.keys() and max(hits.values()) - min(hits.values()) <= 2,
+              '轮询分布异常')
+        return
+    with client.stream(port):
+        active = snapshot()
+        busy = attributed_hit(before, active)
+        for _ in range(12):
+            if active[busy][1] != 1:
+                raise Skip('SSE 持续时间不足，无法验证最少请求选址')
+            client.request(port)
+            after = snapshot()
+            hits[attributed_hit(active, after)] += 1
+            active = after
+        if active[busy][1] != 1:
+            raise Skip('采样结束前 SSE 已释放')
+    report.meta['least_request'] = dict(samples=12, busy_hits=hits[busy], members=len(before))
+    check(hits[busy] < 12 / len(before), '繁忙实例仍获得过多请求')
+
+
+def existing_route(client, port, target):
+    """Use Envoy endpoint counters for native routing and model identity for EPP."""
+    from .target import get
+    admin = target.forward(target.pods[0], 9901)
+    members = [h['address']['socket_address'] for h in model_hosts(admin)]
     if not 2 <= len(members) <= 8:
         raise Skip('需要 2 至 8 个可区分的模型成员')
     strategy = target.strategy
+    if strategy in ('least_request', 'round_robin'):
+        return native_route(client, port, admin, strategy, target.report)
     if not client.request(port).model:
         raise Skip('模型未返回 x-model 实例标识')
     pods = {p['status'].get('podIP'): p['metadata'] for p in
@@ -30,20 +93,6 @@ def existing_route(client, port, target):
     servers = {pods[m['address']]['name']: m['port_value'] for m in members}
     if len(servers) != len(members):
         raise Skip('同一实例有多个端口')
-    if strategy == 'round_robin':
-        hits = Counter(client.request(port).model for _ in range(4 * len(servers)))
-        check(hits.keys() == servers.keys() and max(hits.values()) - min(hits.values()) <= 2,
-              '轮询分布异常')
-        return
-    if strategy == 'least_request':
-        with client.stream(port) as stream:
-            hits = [client.request(port).model for _ in range(12)]
-            if stream.model not in servers or not set(hits) <= servers.keys():
-                raise Skip('x-model 无法对应实际 Pod')
-            if stream.isclosed():
-                raise Skip('流式请求已结束')
-            check(hits.count(stream.model) < 12 / len(servers), '繁忙实例仍获得过多请求')
-        return
     if strategy == 'context_length':
         key = target.routing['context_length']['label']
         bands = {pod['name']: pod.get('labels', {}).get(key) for pod in pods.values()
@@ -147,9 +196,9 @@ def routes(pool):
     metrics(pool, 'a')
 
 
-def verify_order(enqueued, dispatched):
+def verify_order(enqueued, dispatched, keys=None):
     check(len(enqueued) == 5, '应捕获五个入队事件')
-    check(all(e['flowKey'].split(':')[0] == digest(k) for e, k in zip(enqueued, 'LMAAB')), '身份不一致')
+    check(all(e['flowKey'].split(':')[0] == digest(keys[k] if keys else k) for e, k in zip(enqueued, 'LMAAB')), '身份不一致')
     index = {event['requestID']: i for i, event in enumerate(enqueued)}
     check(len(index) == 5, '入队请求 ID 重复')
     order = [index[e['requestID']] for e in dispatched if e['requestID'] in index]

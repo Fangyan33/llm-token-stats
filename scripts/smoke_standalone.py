@@ -25,7 +25,7 @@ def options():
     if not args.groups <= GROUPS or args.mode not in ('existing', 'full'):
         parser.error('MODE 或 GROUPS 不正确')
     for name, flag in [('private', 'ENABLE_QUOTA_TEST'), ('shared', 'ENABLE_SHARED_QUOTA_TEST'),
-                       ('strict', 'STRICT')]:
+                       ('fault', 'ENABLE_FAULT_TEST'), ('queue', 'ENABLE_QUEUE_TEST'), ('strict', 'STRICT')]:
         value = os.getenv(flag, 'false')
         if value not in ('true', 'false'):
             parser.error(flag + ' 必须为 true 或 false')
@@ -37,8 +37,6 @@ def options():
         args.restore = os.getenv('RUN_ID', '')
         if not re.fullmatch('[0-9a-f]{32}', args.restore) or args.mode != 'existing':
             parser.error('恢复需要 RUN_ID 和 existing 模式')
-    elif args.mode == 'existing' and not args.model:
-        parser.error('请指定 MODEL')
     return args
 
 

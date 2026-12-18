@@ -19,7 +19,7 @@ class Client:
         self.model, self.key, self.user, self.fixture = model, key, user, fixture
 
     def send(self, target, stream=False, key=None, user=None, prompt='hi', headers=None,
-             path='/v1/chat/completions', seconds=4):
+             path='/v1/chat/completions', seconds=4, stream_tokens=256):
         url = urlsplit(target if isinstance(target, str) else f'http://127.0.0.1:{target}')
         check(url.scheme in ('http', 'https') and url.hostname and not url.username
               and not url.query and not url.fragment, '入口 URL 无效')
@@ -29,8 +29,10 @@ class Client:
         fields = {'Connection': 'close', 'Content-Type': 'application/json', 'x-sfe-request-id': rid,
                   'x-sfe-api-key': self.key if key is None else key,
                   'x-sfe-user-id': self.user if user is None else user}
-        data = dict(model=self.model, messages=[dict(role='user', content=prompt)],
-                    stream=stream, max_tokens=256 if stream else 16)
+        data = dict(messages=[dict(role='user', content=prompt)],
+                    stream=stream, max_tokens=stream_tokens if stream else 16)
+        if self.model:
+            data['model'] = self.model
         if stream:
             data['stream_options'] = {'include_usage': True}
             if self.fixture:

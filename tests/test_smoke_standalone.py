@@ -15,7 +15,10 @@ from standalone_testing.quota import Journal, digest
 from standalone_testing.client import Client
 from standalone_testing.probes import Probes, verify_events
 from standalone_testing.report import Report
-from standalone_testing.routing import verify_order
+from standalone_testing.routing import verify_order, attributed_hit, counters
+from standalone_testing.report import Skip
+from standalone_testing.live_queue import identities, restore_queue, saturation
+from standalone_testing.fault import broken_config, switch, volume
 
 
 class Rules:
@@ -52,11 +55,62 @@ class SmokeTests(unittest.TestCase):
                 smoke.options()
             sys.argv += ['--release', 'one']
             opts = smoke.options()
-            self.assertFalse(opts.private or opts.shared)
+            self.assertFalse(opts.private or opts.shared or opts.queue or opts.fault)
+            os.environ['ENABLE_QUEUE_TEST'] = 'true'
+            self.assertTrue(smoke.options().queue)
+            self.assertFalse(smoke.options().fault)
             self.assertEqual(opts.mode, 'existing')
             os.environ['ENABLE_QUOTA_TEST'] = 'true'
             self.assertTrue(smoke.options().private)
             self.assertFalse(smoke.options().shared)
+
+    def test_queue_effective_saturation(self):
+        metric = 'llm_d_epp_flow_control_pool_saturation'
+        raw = metric + '{stage="raw"} 2'
+        self.assertIsNone(saturation(raw))
+        self.assertEqual(saturation(raw + '\n' + metric + '{pool="a",stage="effective"} 1.25'), 1.25)
+
+    def test_queue_identities(self):
+        keys = identities(False, 'run')
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                identities(True, 'run')
+            os.environ.update({'SMOKE_QUEUE_KEY_' + k: v for k, v in keys.items()})
+            self.assertEqual(identities(True, 'run'), keys)
+            os.environ['SMOKE_QUEUE_KEY_B'] = keys['A']
+            with self.assertRaises(RuntimeError):
+                identities(True, 'run')
+        events = [dict(requestID=i, flowKey=digest(keys[k]) + ':0') for i, k in enumerate('LMAAB')]
+        order = [2, 4, 3, 1, 0]
+        self.assertEqual(verify_order(events, [events[i] for i in order], keys), order)
+        with self.assertRaises(RuntimeError):
+            verify_order(events, events, keys)
+
+    def test_queue_restore_conflict(self):
+        target = MagicMock(identity=self.target, app='app')
+        self.path.write_text(json.dumps(dict(target=self.target, uid='sts')))
+        target.resource.return_value = dict(spec=dict(template=dict(spec=dict(
+            volumes=[dict(name='config', configMap=dict(name='another'))]))))
+        with self.assertRaises(RuntimeError):
+            restore_queue(target, self.path)
+        target.k.assert_not_called()
+
+    def test_optional_model(self):
+        env = dict(CONTEXT='cluster', NAMESPACE='ai', RELEASE='one')
+        for model in (None, '', 'deepseek-v3'):
+            if model is not None:
+                env['MODEL'] = model
+            with self.subTest(model=model), patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, 'argv', ['smoke']), patch('http.client.HTTPConnection') as http:
+                client = Client(smoke.options().model, '', 'user')
+                for stream in (False, True):
+                    client.send(8080, stream=stream)
+                    body = json.loads(http.return_value.request.call_args.args[2])
+                    self.assertEqual(body['stream'], stream)
+                    if model:
+                        self.assertEqual(body['model'], model)
+                    else:
+                        self.assertNotIn('model', body)
 
     def test_recover_after_interruption(self):
         old = dict(self.key, enabled=False, description='original',
@@ -116,6 +170,42 @@ class SmokeTests(unittest.TestCase):
         for data in [rows * 2, rows[:1], [rows[0], rows[1][:5] + [4]]]:
             with self.assertRaises(RuntimeError):
                 verify(data)
+
+    def test_native_hit_without_response_header(self):
+        host = dict(address=dict(socket_address=dict(address='127.0.0.1', port_value=8000)),
+                    stats=[dict(name='rq_total', value='2'), dict(name='rq_active')])
+        key = ('127.0.0.1', 8000)
+        before = counters([host])
+        self.assertEqual(before[key], (2, 0))
+        self.assertEqual(attributed_hit(before, {key: (3, 1)}), key)
+        for after in (before, {}, {key: (4, 0)}, {key: (1, 0)}):
+            with self.assertRaises(Skip):
+                attributed_hit(before, after)
+
+    def test_fault_is_scoped(self):
+        raw = {name + '.yaml': 'filename: /opt/wasm/test.wasm'
+               for name in ('gateway-observer', 'rate-limiter-wasm', 'auth-wasm')}
+        raw['envoy.yaml'] = '\n    -'.join('cluster_name: ' + name + '\n  address: "127.0.0.1"'
+                                          for name in ('observer', 'counter-service'))
+        for name in ('observer', 'counter-service'):
+            result = broken_config(raw, name)
+            self.assertEqual(result['envoy.yaml'].count('127.0.0.2'), 1)
+            self.assertIn(name + '\n  address: "127.0.0.2"', result['envoy.yaml'])
+        result = broken_config(raw, 'wasm')
+        self.assertEqual(result['auth-wasm.yaml'], raw['auth-wasm.yaml'])
+        self.assertNotIn('missing', str(raw))
+        self.assertEqual(str(result).count('/missing.wasm'), 2)
+
+    def test_fault_refuses_foreign_state(self):
+        target = MagicMock()
+        sts = dict(metadata=dict(uid='one'), spec=dict(template=dict(spec=dict(
+            volumes=[dict(name='config', configMap=dict(name='current'))]))))
+        target.resource.return_value = sts
+        self.assertEqual(volume(sts)[1], 'current')
+        for uid, expected in [('wrong', 'current'), ('one', 'changed')]:
+            with self.assertRaises(RuntimeError):
+                switch(target, dict(uid=uid), expected, 'new')
+        target.k.assert_not_called()
 
     def test_queue_correlation_and_order(self):
         requests = [dict(requestID=str(i), flowKey=digest(key) + ':0')

@@ -96,9 +96,21 @@ class Target(Cluster):
     def existing(self, groups):
         opts, report = self.options, self.report
         if opts.restore:
-            api = Counter(self.forward(self.pods[0], 8081))
+            from .fault import restore_fault
+            queue = report.out.parent / opts.restore / 'queue.json'
+            if queue.exists():
+                from .live_queue import restore_queue
+                with report.case('Restore.queue', fatal=True):
+                    restore_queue(self, queue)
+            fault = report.out.parent / opts.restore / 'fault.json'
+            if fault.exists():
+                with report.case('Restore.fault', fatal=True):
+                    restore_fault(self, fault)
             files = [report.out.parent / opts.restore / (g + '.json') for g in ('concurrency', 'token')]
+            if (fault.exists() or queue.exists()) and not any(f.exists() for f in files):
+                return
             check(any(f.exists() for f in files), '未找到恢复记录')
+            api = Counter(self.forward(self.pods[0], 8081))
             for path in files:
                 if path.exists():
                     with report.case('Restore.' + path.stem):
@@ -138,12 +150,25 @@ class Target(Cluster):
             with report.case('Routing.' + self.strategy):
                 from .routing import existing_route
                 existing_route(client, probes.a, self)
-        if 'queue' in groups:
-            report.add('Queue', 'SKIP' if self.queue else 'N/A', '真实池不主动制造饱和')
         if 'discovery' in groups:
             with report.case('Discovery.Members'):
                 check(self.resource('cm', self.app + '-upstreams')['data']['upstreams.yaml'], '缺少成员配置')
                 for port in ports:
                     client.request(port)
+        if 'queue' in groups:
+            if opts.queue:
+                from .live_queue import existing_queue
+                self.close()
+                with report.case('Queue.Existing', fatal=True):
+                    existing_queue(self, client)
+            elif self.queue:
+                report.add('Queue', 'SKIP', '未开启 ENABLE_QUEUE_TEST')
+            else:
+                report.add('Queue', 'N/A', '未启用 routing.priority_queue.enabled')
         if 'fault' in groups:
-            report.add('Fault', 'N/A', '已有池禁止故障注入')
+            if opts.fault:
+                from .fault import existing_faults
+                self.close()
+                existing_faults(self, client)
+            else:
+                report.add('Fault', 'N/A', '未开启 ENABLE_FAULT_TEST')

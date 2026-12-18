@@ -52,37 +52,59 @@ python3 scripts/k8s_collection.py test --list-tests
 
 ## 独立 Envoy 部署后冒烟测试
 
-在仓库根目录使用 Python 3.10+、Helm 3 和 kubectl。每次明确指定集群、命名空间和推理池 Release。脚本校验 Chart、资源归属和副本状态，不会自动选池。下例中的 ai、deepseek 和模型名请替换成实际值。
+在仓库根目录使用 Python 3.10+、Helm 3 和 kubectl。每次明确指定集群、命名空间和推理池 Release。脚本校验 Chart、资源归属和副本状态，不会自动选池。下例中的 ai 和 deepseek 请替换成实际值。
 
 ### 检查指定 Release
 
 ```sh
-export CONTEXT=my-cluster NAMESPACE=ai RELEASE=deepseek MODEL=deepseek-v3
+export CONTEXT=my-cluster NAMESPACE=ai RELEASE=deepseek
 make smoke-test-standalone
 make smoke-test-standalone GROUPS=basic,forward BASE_URL=https://deepseek.ai.example.com
 ```
+
+`MODEL` 可省略或留空。两种情况下，普通请求和 SSE 请求都不发送 `model` 字段，由上游选择默认模型。如果上游要求指定模型名，请在命令中加上 `MODEL=deepseek-v4-flash-0731`。
 
 默认 `MODE=existing`。需要读取 Helm release 记录、StatefulSet、Service、Pod、ConfigMap、EPP Deployment 及转发 Pod 端口的权限。默认分别直连各 Envoy Pod，使用 DNS 格式的 Host，真实推理会消耗用量并留下采集记录。可选 `BASE_URL` 追加一次外部入口检查，地址填写可信入口的根 URL，脚本会附加 `/v1/chat/completions` 并发送测试凭据。模型需支持 OpenAI Chat Completions 和 SSE，流式请求要求返回 usage 以校验用量。
 
 通过已安全注入的环境变量提供专用 `SMOKE_API_KEY`、`SMOKE_USER_ID` 和可选的无效认证 Key `SMOKE_INVALID_KEY`。验证采集还需 Go 1.25 和只读 `SMOKE_DORIS_DSN`，使用从执行机可达、带库名的 MySQL DSN。脚本按独立的 x-sfe-request-id 查询 events_raw，校验同一 observation 的开始和结果事件、网关身份和模型上报的输入输出 Token。Doris 直写及 Kafka 经 Consumer 写入均检查最终可见结果。等待上限为配置的刷新间隔加 90 秒。
 
-### 限流测试和恢复
+### 如何执行完整限流测试？
 
-默认只查询规则和用量。使用无人共用且没有已有独立或 Token 规则的测试 Key。下面第一条命令会写入专用 Key 规则，第二条还会修改整个入口的共享规则。
+仅设置 `SMOKE_API_KEY` 时，脚本使用该 Key 查询规则和用量。`ReadOnly` 通过表示查询成功，即使没有配置规则也能通过。`[N/A] ...Reject 未开启临时规则` 表示本次没有主动触发拒绝，无法据此确认限流是否生效。
+
+| 开关 | 默认值 | 启用后验证的行为 |
+|---|---|---|
+| `ENABLE_QUOTA_TEST` | `false` | 为专用 Key 临时设置独立并发和 Token 规则，验证槽位占用、释放、扣费及 Token 拒绝 |
+| `ENABLE_SHARED_QUOTA_TEST` | `false` | 临时创建或修改共享并发规则，验证共享槽满额时的拒绝及释放后的恢复 |
+
+**只在无业务或维护窗口同时开启两项测试。共享并发上限会暂时降至 1，该 Service 端口上的其他请求也可能收到 429。** 共享槽已有占用时脚本停止该项。管理 API 不支持按版本写入，测试期间请暂停其他程序对目标规则的修改。
+
+以 `kind-kind` 集群的 `default/llm-pool` 为例，先通过环境变量注入专用 `SMOKE_API_KEY`，该 Key 应无人共用且没有已有独立并发或 Token 规则。以下命令只执行并发和 Token 两组，无需配置 Doris 连接。
 
 ```sh
-make smoke-test-standalone GROUPS=concurrency,token ENABLE_QUOTA_TEST=true
-
-# 只在无业务或维护窗口使用
-make smoke-test-standalone GROUPS=concurrency,token \
+: "${SMOKE_API_KEY:?请先设置专用测试 Key}"
+export SMOKE_API_KEY SMOKE_USER_ID=smoke-test-user
+make smoke-test-standalone \
+  CONTEXT=kind-kind NAMESPACE=default RELEASE=llm-pool \
+  MODEL=deepseek-v4-flash-0731 GROUPS=concurrency,token \
   ENABLE_QUOTA_TEST=true ENABLE_SHARED_QUOTA_TEST=true
 ```
 
-**共享规则对该 Service 端口的所有 Key 生效，测试期间其他请求可能被拒绝。** 两个开关默认关闭，可以分别启用。共享槽已有占用时停止该项。执行期间禁止其他管理程序同时改规则，管理 API 没有版本条件写入能力。建议使用维护窗口冻结写入。
+如需同时检查转发、采集和其他适用功能，先设置只读 `SMOKE_DORIS_DSN`，再去掉 `GROUPS`。下面的示例适用于支持默认模型的上游。
+
+```sh
+make smoke-test-standalone \
+  CONTEXT=kind-kind NAMESPACE=default RELEASE=llm-pool MODEL= \
+  ENABLE_QUOTA_TEST=true ENABLE_SHARED_QUOTA_TEST=true
+```
+
+两个开关可以单独使用。只允许修改专用 Key 规则时，去掉 `ENABLE_SHARED_QUOTA_TEST=true`。
 
 - 共享测试将上限暂设为 1，通过 SSE 占用共享槽，从另一副本验证并发 429 及其错误信息，等待释放后再次请求。单副本只验证本副本。模型响应过快，三次仍无法观察到重叠时报告失败。
 - 专用 Key 测试验证独立槽占用和释放。无共享配置且未开启共享测试时跳过该项。双开时再验证独立槽用尽后借用共享槽，第三个请求被拒。
 - Token 测试核对真实扣费，调整临时额度到零，验证 429、Token 拒绝信息和 Retry-After，删除临时规则后验证恢复。
+
+### 恢复限流规则
 
 脚本先写入本地恢复记录，结束或收到 SIGINT、SIGTERM 时先删除临时独立规则，再恢复原来的启用状态、时段、上限及说明。原来没有共享规则时删除临时规则。并发组和 Token 组各有 120 秒执行上限，超时后启动恢复。服务端更新时间由管理 API 重新生成。保留 `dist/smoke/<RUN_ID>/`，进程被强制终止或清理失败时，在原工作目录运行以下命令。
 
@@ -92,6 +114,34 @@ make smoke-test-standalone-restore CONTEXT=my-cluster NAMESPACE=ai \
 ```
 
 恢复校验目标 Service UID 和当前规则。发现冲突时不覆盖他人的规则，请先核对当前配置和恢复记录。无未恢复项目时重复执行不会再次修改规则。
+
+### 如何在已有池制造饱和并验证 EPP 排队？
+
+**仅在维护窗口执行。** 先排空业务和待投递的采集记录，暂停其他发布及配置同步。测试会让整个 Release 的网关滚动更新两次，期间可能中断长连接、延迟其他请求或短时不可用。Observer 使用 emptyDir 时，重建 Pod 会丢弃尚未投递的数据。测试会产生真实推理用量。即使当前没有启用排队，也可以显式运行以下命令。
+
+```sh
+make smoke-test-standalone CONTEXT=kind-kind NAMESPACE=default RELEASE=llm-pool \
+  GROUPS=queue ENABLE_QUEUE_TEST=true STRICT=true
+```
+
+- 按正常推理要求通过环境变量提供 `SMOKE_API_KEY`、`SMOKE_USER_ID` 和可选的 `MODEL`。已开启认证时，另需四个不同的测试 Key，通过 `SMOKE_QUEUE_KEY_L`、`SMOKE_QUEUE_KEY_M`、`SMOKE_QUEUE_KEY_A`、`SMOKE_QUEUE_KEY_B` 注入，认证服务应依次返回 low、middle、high、high。未开启认证时，脚本通过调度头模拟四个身份。确保已有配额允许并发测试，排队开关不会修改限流规则。
+- 需要创建和删除临时 ConfigMap、Service、Deployment，修改并观察 StatefulSet，读取 EPP 日志和转发 Pod 端口的权限。仅支持无分区的 RollingUpdate。原网关配置必须与仓库 Chart 使用该 Release Values 渲染的结果一致。
+- 脚本新建临时 EPP，读取原成员列表和模型指标。切换网关配置后，直连第一个 Envoy Pod，分两轮各发一个流式请求（每个最多 1024 个输出 Token）。只调低临时 EPP 判定饱和的阈值，不修改模型指标。等待队列深度阈值为 1，KV Cache 阈值默认为 0.0001。若空闲时已有缓存，可设置 `SMOKE_QUEUE_KV_THRESHOLD`，取值大于 0 且不超过 1，使空闲时有效饱和度低于 1、负载期间达到或超过 1。
+- `Queue.PriorityFairnessAndOverflow` 依次让 L、M、A、A、B 填满五个位置，验证额外请求触发 `RejectedCapacity` 且仍能获得模型响应。关闭负载流后，按 EPP 请求 ID 检查高等级优先、同等级跨身份轮询和同身份先进先出。`Queue.Timeout` 验证低优先级请求等待 10 秒后触发 `EvictedTTL` 并正常转发。两项均需模型支持持续 SSE 和及时释放资源。指标缺失、恒为零、生成过快或无法维持饱和时会失败，不会自动增加并发。
+- `Cleanup.queue` 切回原配置并删除临时资源，随后复验转发。原 Helm Values、原 EPP 和模型成员不变。强制中断或清理失败时，保留 `dist/smoke/<RUN_ID>/queue.json`，使用上文恢复命令并指定原 RUN_ID。
+
+### 已有池的故障注入
+
+默认关闭。仅在维护窗口执行，先排空业务和待投递的采集记录，暂停其他发布和配置同步。**整个 Release 的网关 StatefulSet 会依次滚动更新四次**，长连接可能中断，采集可能丢失，限流可能暂时失效。Observer 使用 emptyDir 时，Pod 重建会丢弃尚未投递的本地数据。
+
+```sh
+make smoke-test-standalone CONTEXT=kind-kind NAMESPACE=default RELEASE=llm-pool \
+  GROUPS=fault ENABLE_FAULT_TEST=true
+```
+
+按正常业务请求提供测试身份和可选的模型名。除读权限外，还需要创建和删除临时 ConfigMap、patch 和观察 StatefulSet、读取 Pod 日志的权限。脚本先逐副本检查基线，再通过临时配置分别让 Envoy 无法连接本 Pod 的 Observer、Counter Service，最后让采集和限流 Wasm 指向不存在的文件。每轮检查普通请求、SSE 及连接失败计数或加载错误，最后切回原始配置并核对依赖调用。不会停止共享 Redis、Doris，也不修改 Helm Values。仅支持无分区的 RollingUpdate。
+
+异常退出后检查报告中的 `Cleanup.fault`。进程被强制终止或清理失败时，用上文的 `make smoke-test-standalone-restore` 命令和原 RUN_ID 恢复。命令核对 Service、StatefulSet 身份和当前挂载，再恢复原 ConfigMap 并清理本次临时配置。
 
 ### 完整隔离验证
 
@@ -113,11 +163,15 @@ make smoke-test-standalone MODE=full CONTEXT=my-cluster NAMESPACE=ai RELEASE=dee
 | concurrency | 共享和独立并发、借用、跨副本拒绝和恢复 |
 | token | 实际扣费、额度拒绝和恢复，隔离池额外检查身份、跨池隔离和双限流 |
 | routing | 已有池按可用证据验证当前策略。隔离池逐一切换 least_request、round_robin、running_requests、kv_cache、context_length 和 weighted |
-| queue | 隔离池以 EPP 出队记录验证优先级、公平轮询、FIFO，检查队满及超时回退 |
+| queue | 已有池显式开启或隔离池默认运行，以 EPP 出队记录验证优先级、公平轮询、FIFO，检查队满及超时回退 |
 | discovery | 成员可用性。隔离池额外覆盖热更新、HTTP/TCP 健康检查和 SSE 排空 |
-| fault | 仅隔离池注入 Wasm、Observer、Counter Service、Redis、Doris 和 EPP 故障，验证转发和恢复 |
+| fault | 已有池显式开启后验证 Wasm、Observer 和 Counter Service 故障。隔离池额外覆盖 Redis、Doris 和 EPP |
 
-默认执行适用组。已有池不主动制造队列饱和。已有池路由验证需要 2 至 8 个同命名空间的模型 Pod，每个 Pod 对应一个端口，x-model 返回 Pod 名。使用运行请求数或 KV 指标时，需要允许转发这些 Pod 的推理端口并读取 /metrics。只有各评分项指向同一实例、采样前后排名稳定时才判断加权选址。模型没有返回可信的 x-model 实例标识、缺少可控指标等条件时明确报告未验证项。控制台及 `dist/smoke/<RUN_ID>/report.md`、`report.json` 区分 PASS、FAIL、SKIP、N/A。失败及清理错误返回非零退出码。已有池可设置 `STRICT=true` 将 SKIP 视为失败，full 始终严格检查。
+已有池的路由检查需要 2 至 8 个可区分的模型成员。least_request 和 round_robin 通过 Envoy 管理端口读取每个上游地址的 rq_total 和 rq_active，逐次核对命中。后台流量干扰、成员变化或 SSE 过早结束导致无法判断时报告 SKIP。其他策略使用模型返回的自定义 HTTP 响应头 x-model 标识 Pod，要求每个 Pod 对应一个端口。它与请求或响应正文中的模型名不同。验证运行请求数或 KV 指标时，还需要转发这些 Pod 的推理端口并读取 /metrics。只有各评分项指向同一实例、采样前后排名稳定时才判断加权选址。
+
+已有池默认不制造饱和，未配置排队时显示 N/A，已配置时显示 SKIP。显式设置 `ENABLE_QUEUE_TEST=true` 后两种池均会临时启用测试配置。用 `MODE=full GROUPS=queue` 在隔离池通过模拟指标制造饱和，验证队列行为。
+
+控制台及 `dist/smoke/<RUN_ID>/report.md`、`report.json` 区分 PASS、FAIL、SKIP、N/A。失败及清理错误返回非零退出码。已有池可设置 `STRICT=true` 将 SKIP 视为失败，full 始终严格检查。
 
 ## 独立 Envoy 端到端测试
 

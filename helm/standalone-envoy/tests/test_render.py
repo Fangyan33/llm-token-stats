@@ -26,6 +26,28 @@ def render(*settings, invalid=False, chart=CHART, release="deepseek"):
 
 
 class ChartTests(unittest.TestCase):
+    def test_istio(self):
+        for settings, hosts in [
+            ([], ["deepseek.ai.paic.com.cn"]),
+            (["istio.hosts[0]=a.example.com", "istio.hosts[1]=*.example.org"],
+             ["a.example.com", "*.example.org"]),
+        ]:
+            specs = {doc["kind"]: doc["spec"] for doc in render(*settings)
+                     if doc["kind"] in ("Gateway", "VirtualService")}
+            self.assertEqual(specs["Gateway"], {
+                "selector": {"istio": "ingressgateway"},
+                "servers": [{"hosts": hosts, "port": {"name": "http", "number": 80, "protocol": "HTTP"}}],
+            })
+            self.assertEqual(specs["VirtualService"], {
+                "gateways": ["deepseek"], "hosts": hosts,
+                "http": [{"route": [{"destination": {"host": "deepseek"}}]}],
+            })
+        kinds = {doc["kind"] for doc in render("istio.enabled=false")}
+        self.assertFalse(kinds & {"Gateway", "VirtualService"})
+        self.assertIn("Service", kinds)
+        render("istio.hosts[0]=", invalid=True)
+        render("istio.hosts=a.example.com", invalid=True)
+
     def test_strategies(self):
         for mode in ("least_request", "round_robin", "context_length", "running_requests", "weighted"):
             for queue in (True, False):
@@ -37,6 +59,7 @@ class ChartTests(unittest.TestCase):
                     expected = {("ConfigMap", "deepseek-upstreams"), ("Service", "deepseek-headless"),
                                 ("Service", "deepseek"), ("ConfigMap", "deepseek"), ("StatefulSet", "deepseek")}
                     expected.add(("ConfigMap", "deepseek-observer"))
+                    expected.update((kind, "deepseek") for kind in ("Gateway", "VirtualService"))
                     if epp:
                         expected.update((k, "deepseek-epp") for k in ("Service", "Deployment", "ConfigMap"))
                     self.assertEqual(len(docs), len(expected))
@@ -102,7 +125,7 @@ class ChartTests(unittest.TestCase):
 
     def test_default_pool(self):
         docs = render()
-        self.assertEqual(len(docs), 6)
+        self.assertEqual(len(docs), 8)
         sts, = [d["spec"] for d in docs if d["kind"] == "StatefulSet"]
         self.assertEqual(sts["serviceName"], "deepseek-headless")
         self.assertIn("checksum/observer", sts["template"]["metadata"]["annotations"])

@@ -9,6 +9,18 @@
 - 将发行包的三个项目镜像导入节点或分别设置 image、observer.image、counter_service.image 的 repository 和 tag。Envoy 镜像需内置 /usr/local/bin/discovery 和三个 Wasm。
 - 启用 EPP 前准备 EPP 镜像。升级时移除旧的 epp.service_account_name 配置。
 
+默认创建与 release 同名、同命名空间的 Istio Gateway 和 VirtualService。需要集群已安装 Istio CRD，入口网关标签为 `istio: ingressgateway`。无需 Istio 入口时，安装或升级加 `--set istio.enabled=false`，仍可通过池 Service 访问。
+
+Gateway 在 HTTP 80 端口接收请求，VirtualService 将所有路径转发到同名的池 Service。`istio.hosts` 为空列表时使用 `<release>.<namespace>.paic.com.cn`，例如 `deepseek.ai.paic.com.cn`。以下配置会替换默认域名，两个资源共用该列表。请将域名解析到入口网关。
+
+```yaml
+istio:
+  enabled: true
+  hosts:
+    - deepseek.example.com
+    - deepseek-alt.example.com
+```
+
 从仓库根目录执行以下命令。
 
 ```sh

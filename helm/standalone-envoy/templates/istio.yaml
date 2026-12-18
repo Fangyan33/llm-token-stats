@@ -1,0 +1,34 @@
+{{- if .Values.istio.enabled }}
+{{- $defaultHost := printf "%s.%s.paic.com.cn" .Release.Name .Release.Namespace }}
+{{- $hosts := .Values.istio.hosts | default (list $defaultHost) }}
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - hosts:
+        {{- toYaml $hosts | nindent 8 }}
+      port:
+        name: http
+        number: 80
+        protocol: HTTP
+---
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  gateways:
+    - {{ .Release.Name | quote }}
+  hosts:
+    {{- toYaml $hosts | nindent 4 }}
+  http:
+    - route:
+        - destination:
+            host: {{ .Release.Name | quote }}
+{{- end }}

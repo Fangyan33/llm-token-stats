@@ -6,6 +6,10 @@ image:
   pull_policy: IfNotPresent
 service:
   port: 8080
+istio:
+  enabled: true
+  # 空列表默认使用 <release>.<namespace>.paic.com.cn
+  hosts: []
 auth:
   enabled: false
   # 外部 Auth Service，仅填写主机名或 IPv4

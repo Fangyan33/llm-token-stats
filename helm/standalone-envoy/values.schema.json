@@ -132,6 +132,7 @@
     "replica_count",
     "image",
     "service",
+    "istio",
     "upstream",
     "epp",
     "observer",
@@ -151,6 +152,19 @@
     },
     "image": {
       "$ref": "#/definitions/image"
+    },
+    "istio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "hosts"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "hosts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^\\S+$"}
+        }
+      }
     },
     "service": {
       "type": "object",

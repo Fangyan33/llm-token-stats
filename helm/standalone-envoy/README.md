@@ -163,6 +163,14 @@ routing:
 
 ## 验证
 
+部署完成后在仓库根目录执行，显式指定目标 Release 和真实模型名。
+
+```sh
+make smoke-test-standalone CONTEXT=my-cluster NAMESPACE=ai RELEASE=deepseek MODEL=deepseek-v3
+```
+
+默认不改规则。共享并发拒绝测试会临时影响整个池的共享额度，仅在维护窗口显式开启。专用 Key、Doris 查询、规则恢复及全路由隔离验证见[冒烟测试手册](../../docs/testing-guide.md#独立-envoy-部署后冒烟测试)。
+
 在 Chart 目录执行以下命令。渲染测试依赖 PyYAML。
 
 ```sh

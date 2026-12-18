@@ -50,6 +50,75 @@ go test -list '^Test' ./...
 python3 scripts/k8s_collection.py test --list-tests
 ```
 
+## 独立 Envoy 部署后冒烟测试
+
+在仓库根目录使用 Python 3.10+、Helm 3 和 kubectl。每次明确指定集群、命名空间和推理池 Release。脚本校验 Chart、资源归属和副本状态，不会自动选池。下例中的 ai、deepseek 和模型名请替换成实际值。
+
+### 检查指定 Release
+
+```sh
+export CONTEXT=my-cluster NAMESPACE=ai RELEASE=deepseek MODEL=deepseek-v3
+make smoke-test-standalone
+make smoke-test-standalone GROUPS=basic,forward BASE_URL=https://deepseek.ai.example.com
+```
+
+默认 `MODE=existing`。需要读取 Helm release 记录、StatefulSet、Service、Pod、ConfigMap、EPP Deployment 及转发 Pod 端口的权限。默认分别直连各 Envoy Pod，使用 DNS 格式的 Host，真实推理会消耗用量并留下采集记录。可选 `BASE_URL` 追加一次外部入口检查，地址填写可信入口的根 URL，脚本会附加 `/v1/chat/completions` 并发送测试凭据。模型需支持 OpenAI Chat Completions 和 SSE，流式请求要求返回 usage 以校验用量。
+
+通过已安全注入的环境变量提供专用 `SMOKE_API_KEY`、`SMOKE_USER_ID` 和可选的无效认证 Key `SMOKE_INVALID_KEY`。验证采集还需 Go 1.25 和只读 `SMOKE_DORIS_DSN`，使用从执行机可达、带库名的 MySQL DSN。脚本按独立的 x-sfe-request-id 查询 events_raw，校验同一 observation 的开始和结果事件、网关身份和模型上报的输入输出 Token。Doris 直写及 Kafka 经 Consumer 写入均检查最终可见结果。等待上限为配置的刷新间隔加 90 秒。
+
+### 限流测试和恢复
+
+默认只查询规则和用量。使用无人共用且没有已有独立或 Token 规则的测试 Key。下面第一条命令会写入专用 Key 规则，第二条还会修改整个入口的共享规则。
+
+```sh
+make smoke-test-standalone GROUPS=concurrency,token ENABLE_QUOTA_TEST=true
+
+# 只在无业务或维护窗口使用
+make smoke-test-standalone GROUPS=concurrency,token \
+  ENABLE_QUOTA_TEST=true ENABLE_SHARED_QUOTA_TEST=true
+```
+
+**共享规则对该 Service 端口的所有 Key 生效，测试期间其他请求可能被拒绝。** 两个开关默认关闭，可以分别启用。共享槽已有占用时停止该项。执行期间禁止其他管理程序同时改规则，管理 API 没有版本条件写入能力。建议使用维护窗口冻结写入。
+
+- 共享测试将上限暂设为 1，通过 SSE 占用共享槽，从另一副本验证并发 429 及其错误信息，等待释放后再次请求。单副本只验证本副本。模型响应过快，三次仍无法观察到重叠时报告失败。
+- 专用 Key 测试验证独立槽占用和释放。无共享配置且未开启共享测试时跳过该项。双开时再验证独立槽用尽后借用共享槽，第三个请求被拒。
+- Token 测试核对真实扣费，调整临时额度到零，验证 429、Token 拒绝信息和 Retry-After，删除临时规则后验证恢复。
+
+脚本先写入本地恢复记录，结束或收到 SIGINT、SIGTERM 时先删除临时独立规则，再恢复原来的启用状态、时段、上限及说明。原来没有共享规则时删除临时规则。并发组和 Token 组各有 120 秒执行上限，超时后启动恢复。服务端更新时间由管理 API 重新生成。保留 `dist/smoke/<RUN_ID>/`，进程被强制终止或清理失败时，在原工作目录运行以下命令。
+
+```sh
+make smoke-test-standalone-restore CONTEXT=my-cluster NAMESPACE=ai \
+  RELEASE=deepseek RUN_ID=替换成原运行目录名
+```
+
+恢复校验目标 Service UID 和当前规则。发现冲突时不覆盖他人的规则，请先核对当前配置和恢复记录。无未恢复项目时重复执行不会再次修改规则。
+
+### 完整隔离验证
+
+```sh
+make smoke-test-standalone MODE=full CONTEXT=my-cluster NAMESPACE=ai RELEASE=deepseek
+make smoke-test-standalone MODE=full CONTEXT=my-cluster NAMESPACE=ai RELEASE=deepseek GROUPS=routing,queue
+```
+
+使用参考 Release 的实际组件镜像和入口端口，在同一集群的新命名空间内用仓库 Chart 安装公共资源、两个双副本测试池、模拟模型和认证服务。参考池未运行 EPP 时读取 Helm Values 的 EPP 镜像。使用独立 Redis、Doris 和测试直写配置，禁用外部 Istio 入口。该模式验证所选镜像与仓库 Chart 的组合。不会升级参考 Release 或复制其连接凭据。
+
+需要创建和删除 Namespace、安装 Helm Chart、管理测试资源、读取日志、exec 和端口转发权限。节点须能拉取项目镜像、EPP、python:3.10-slim、redis:8.6.1 和 apache/doris:all-in-one-4.1.3。私有镜像需预加载或提供节点级拉取能力。保证单机 Doris 所需的内存和磁盘容量。若日志出现 inotify 实例不足，请检查节点资源和其他并行测试负载。完成后仅清理本次创建的命名空间。
+
+| GROUPS | 测试内容 |
+|---|---|
+| basic | 组件、监听和成员可用性 |
+| forward | 普通和 SSE 请求，隔离池额外检查上游错误 |
+| collection | 用量事件、唯一观察、Token 准确性 |
+| auth | 认证放行和拒绝，隔离池额外检查超时放行 |
+| concurrency | 共享和独立并发、借用、跨副本拒绝和恢复 |
+| token | 实际扣费、额度拒绝和恢复，隔离池额外检查身份、跨池隔离和双限流 |
+| routing | 已有池按可用证据验证当前策略。隔离池逐一切换 least_request、round_robin、running_requests、kv_cache、context_length 和 weighted |
+| queue | 隔离池以 EPP 出队记录验证优先级、公平轮询、FIFO，检查队满及超时回退 |
+| discovery | 成员可用性。隔离池额外覆盖热更新、HTTP/TCP 健康检查和 SSE 排空 |
+| fault | 仅隔离池注入 Wasm、Observer、Counter Service、Redis、Doris 和 EPP 故障，验证转发和恢复 |
+
+默认执行适用组。已有池不主动制造队列饱和。已有池路由验证需要 2 至 8 个同命名空间的模型 Pod，每个 Pod 对应一个端口，x-model 返回 Pod 名。使用运行请求数或 KV 指标时，需要允许转发这些 Pod 的推理端口并读取 /metrics。只有各评分项指向同一实例、采样前后排名稳定时才判断加权选址。模型没有返回可信的 x-model 实例标识、缺少可控指标等条件时明确报告未验证项。控制台及 `dist/smoke/<RUN_ID>/report.md`、`report.json` 区分 PASS、FAIL、SKIP、N/A。失败及清理错误返回非零退出码。已有池可设置 `STRICT=true` 将 SKIP 视为失败，full 始终严格检查。
+
 ## 独立 Envoy 端到端测试
 
 只改独立清单时，按下面三步执行。若直接编辑了生成文件，先保留改动，跳过重新打包，以免覆盖待测内容。

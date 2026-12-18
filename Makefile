@@ -95,3 +95,7 @@ collection-regression: build wasm capacity-build
 
 collection-fault-test: build wasm capacity-build
 	python3 scripts/collection_capacity.py --mode faults $(CAPACITY_ARGS)
+
+.PHONY: smoke-test-standalone smoke-test-standalone-restore
+smoke-test-standalone smoke-test-standalone-restore:
+	@python3 -u scripts/smoke_standalone.py $(if $(filter smoke-test-standalone-restore,$@),--restore,)

@@ -1,0 +1,186 @@
+import signal
+import time
+from contextlib import ExitStack, contextmanager
+
+from .cluster import check, wait
+from .quota import Journal, digest
+from .report import Skip
+
+
+@contextmanager
+def rule_deadline():
+    # A peer sending SSE heartbeats indefinitely must not hold a shared override.
+    def expired(signum, frame):
+        raise RuntimeError('限流测试超过 120 秒，开始恢复规则')
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(120)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def usage(response):
+    data = response.data.get('usage')
+    if not data:
+        raise Skip('模型未上报 usage')
+    return data['prompt_tokens'], data['completion_tokens']
+
+
+def verify_events(sql, responses, timeout):
+    ids = ','.join("'" + r.rid + "'" for r, _ in responses)
+    query = ('SELECT logical_request_id, observation_id, event_type, gateway_instance_id, '
+             'input_tokens, output_tokens FROM events_raw WHERE logical_request_id IN (' + ids + ')')
+
+    def complete():
+        rows = sql(query)
+        for resp, pod in responses:
+            events = [row for row in rows if row[0] == resp.rid]
+            if len(events) < 2:
+                return False
+            check(len(events) == 2 and len({e[1] for e in events}) == 1 and
+                  {e[2] for e in events} == {'request_started', 'usage_observed'}, '事件重复或缺失')
+            check(all(e[3] in pod for e in events), '网关实例不一致')
+            observed = next(e for e in events if e[2] == 'usage_observed')
+            check(tuple(map(str, observed[4:])) == tuple(map(str, usage(resp))), 'Token 用量不一致')
+        return True
+
+    wait(complete, timeout)
+
+
+class Probes:
+    def __init__(self, client, ports, api, target, report, groups, sql, timeout):
+        self.client, self.ports, self.api, self.target = client, ports, api, target
+        self.report, self.groups, self.sql, self.timeout = report, groups, sql, timeout
+        self.a, self.b = list(ports)[0], list(ports)[-1]
+        self.shared = dict(service=target['service'], port=target['port'], api_key_hash=digest(''))
+        self.private = dict(self.shared, api_key_hash=digest(client.key))
+        self.token = dict(service=target['service'], api_key_hash=digest(client.key))
+
+    def forward(self, url=None):
+        responses = []
+        if self.groups.intersection({'forward', 'collection'}):
+            for port, pod in self.ports.items():
+                with self.report.case('Forward.' + pod.split('/')[-1]):
+                    responses.append((self.client.request(port), {pod}))
+                    with self.client.stream(port) as stream:
+                        responses.append((stream, {pod}))
+            if url:
+                with self.report.case('Forward.External'):
+                    responses.append((self.client.request(url), set(self.ports.values())))
+        if 'collection' in self.groups:
+            with self.report.case('Collection.EventsAndTokens'):
+                if not self.sql:
+                    raise Skip('缺少 SMOKE_DORIS_DSN')
+                check(responses, '无可验证的请求')
+                verify_events(self.sql, responses, self.timeout)
+
+    def count(self, identity):
+        return self.api.request('POST', 'conn-quota/usage', identity)['current_count']
+
+    def shared_reject(self, book, peer):
+        check(self.count(self.shared) == 0, '存在共享槽占用，停止修改')
+        book.set(self.shared, 1)
+        self.overlap(False)
+        if peer:
+            with self.report.case('Concurrency.RenewalAndIsolation', fatal=True):
+                with self.client.stream(self.a, seconds=35):
+                    self.client.request(peer)
+                    time.sleep(31)
+                    check(self.count(self.shared) == 1, '超过初始租期后共享槽丢失')
+                    self.client.request(self.b, 429, 'Concurrent request limit exceeded')
+                wait(lambda: self.count(self.shared) == 0, 10)
+
+    def overlap(self, borrow):
+        for _ in range(3):
+            with ExitStack() as stack:
+                if borrow:
+                    stack.enter_context(self.client.stream(self.b, seconds=8))
+                    check(self.count(self.private) == 1, '独立槽未占用')
+                stack.enter_context(self.client.stream(self.a))
+                if self.count(self.shared) != 1:
+                    continue
+                self.client.request(self.b, 429, 'Concurrent request limit exceeded')
+                check(self.count(self.shared) == 1, '请求未重叠或占用异常')
+                break
+        else:
+            raise RuntimeError('三次 SSE 均未观察到共享槽占用')
+        wait(lambda: self.count(self.shared) == 0 and
+             (not borrow or self.count(self.private) == 0), 10)
+        self.client.request(self.b)
+
+    def concurrency(self, book, private, shared, peer):
+        check(self.api.request('GET', 'conn-quota', self.private) is None, '测试 Key 已有独立规则')
+        check(self.api.request('GET', 'token-quota', self.token) is None, '测试 Key 已有 Token 规则')
+        if shared:
+            with self.report.case('Concurrency.SharedRejectRelease', fatal=True):
+                self.shared_reject(book, peer)
+            self.report.add('Concurrency.CrossReplica', 'PASS' if self.a != self.b else 'N/A')
+        if private:
+            if not self.api.request('GET', 'conn-quota', self.shared):
+                raise Skip('缺少共享规则')
+            with self.report.case('Concurrency.Independent', fatal=True):
+                book.set(self.private, 1)
+                before = self.count(self.shared)
+                with self.client.stream(self.a):
+                    check(self.count(self.private) == 1 and self.count(self.shared) == before,
+                          '独立槽占用或共享槽变化异常')
+                wait(lambda: self.count(self.private) == 0, 10)
+            if shared:
+                with self.report.case('Concurrency.BorrowShared', fatal=True):
+                    self.overlap(True)
+
+    def charge(self, book, other):
+        book.set(self.token, 1000000)
+        expected = sum(usage(self.client.request(self.a)))
+        check(expected > 0, '未产生可验证的用量')
+        wait(lambda: self.api.request('POST', 'token-quota/usage',
+                                      dict(self.token, user_id=self.client.user))['used_tokens'] == expected, 45)
+        if other:
+            second = dict(self.token, user_id='another')
+            check(self.api.request('POST', 'token-quota/usage', second)['used_tokens'] == 0,
+                  '用户额度未隔离')
+            self.client.request(self.a, 400, user='')
+            self.client.request(self.b, user='another')
+        book.set(self.token, 0)
+        denied = self.client.request(self.b, 429, 'Token quota exceeded')
+        check(int(denied.getheader('Retry-After', '0')) > 0, '缺少有效 Retry-After')
+        if other:
+            self.client.request(other)
+            book.set(self.shared, 1)
+            self.client.request(self.a, 429, 'Token quota exceeded')
+            check(self.count(self.shared) == 0, 'Token 拒绝后仍占用并发槽')
+
+    def quotas(self, private, shared, other=None):
+        for group, enabled in [('concurrency', shared or private), ('token', private)]:
+            if group not in self.groups:
+                continue
+            if not enabled:
+                with self.report.case(group + '.ReadOnly'):
+                    if group == 'concurrency':
+                        keys = [self.shared] + ([self.private] if self.client.key else [])
+                        for key in keys:
+                            if self.api.request('GET', 'conn-quota', key):
+                                self.count(key)
+                    elif not self.client.key:
+                        raise Skip('未提供查询 Token 规则所需的 SMOKE_API_KEY')
+                    elif self.api.request('GET', 'token-quota', self.token):
+                        self.api.request('POST', 'token-quota/usage',
+                                         dict(self.token, user_id=self.client.user))
+                self.report.add(group + '.Reject', 'N/A', '未开启临时规则')
+                continue
+            book = Journal(self.api, self.report.out / (group + '.json'), self.target)
+            try:
+                with self.report.case(group + '.Quota'), rule_deadline():
+                    if group == 'concurrency':
+                        self.concurrency(book, private, shared, other)
+                    else:
+                        self.charge(book, other)
+            finally:
+                with self.report.case('Cleanup.' + group, fatal=True):
+                    book.restore()
+            if group == 'token':
+                with self.report.case('Token.Recovery'):
+                    self.client.request(self.a)

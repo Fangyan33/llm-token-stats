@@ -400,6 +400,13 @@ func readComponent(path string, observer bool) (Config, error) {
 		r.Merge(err)
 	}
 	if observer {
+		if url, ok := os.LookupEnv("DORIS_FE_URL"); ok {
+			c.Doris.FE = url
+		}
+		if database, ok := os.LookupEnv("DORIS_DATABASE"); ok {
+			c.Doris.Database = database
+			r.Check(DatabaseName(database), "config_observer", "doris.database", "invalid_identifier", "valid Doris database name")
+		}
 		r.Merge(c.ObserverDefaults())
 	} else {
 		r.Merge(c.ConsumerDefaults())

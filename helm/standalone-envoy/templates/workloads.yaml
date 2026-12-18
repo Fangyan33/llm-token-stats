@@ -67,10 +67,13 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
         checksum/config: {{ include (printf "%s/%s.yaml" $.Template.BasePath (ternary "epp-config" "config" $epp)) $ | sha256sum | quote }}
+        {{- if not $epp }}
+        checksum/observer: {{ include (printf "%s/observer-config.yaml" $.Template.BasePath) $ | sha256sum | quote }}
+        {{- end }}
     spec:
       securityContext:
         fsGroup: 65532
-      serviceAccountName: llm-token-stats-{{ $pool }}-discovery
+      serviceAccountName: llm-token-stats-discovery
       automountServiceAccountToken: false
       initContainers:
         - name: init-eds
@@ -204,7 +207,7 @@ spec:
         {{- if not $epp }}
         - name: observer-config
           configMap:
-            name: {{ $v.observer.config_map | quote }}
+            name: {{ $pool }}-observer
         - name: llm-token-stats-spool
           emptyDir: {}
         {{- end }}

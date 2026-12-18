@@ -1,0 +1,16 @@
+{{- $observer := deepCopy .Values.observer.config -}}
+{{- $_ := set $observer "listen" "127.0.0.1:9090" -}}
+{{- $_ := set $observer "health_listen" ":9091" -}}
+{{- $_ := set $observer "spool_dir" "/var/lib/llm-token-stats/observer" -}}
+{{- $config := dict "observer" $observer "doris" (dict "dsn_env" "DORIS_DSN") -}}
+{{- if eq $observer.output_mode "kafka" -}}
+{{- $_ := set $config "kafka" .Values.observer.kafka -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-observer
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  observer.json: |
+    {{- $config | mustToPrettyJson | nindent 4 }}

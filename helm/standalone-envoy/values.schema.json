@@ -1,6 +1,17 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "lookup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "uri": {"type": "string"},
+        "credential_env": {"type": "string"},
+        "ca_file": {"type": "string"},
+        "max_requests_per_second": {"type": "integer"},
+        "cache": {"type": "object"}
+      }
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -116,6 +127,7 @@
     }
   },
   "type": "object",
+  "additionalProperties": false,
   "required": [
     "replica_count",
     "image",
@@ -129,7 +141,6 @@
     "node_selector",
     "tolerations",
     "image_pull_secrets",
-    "redis",
     "auth"
   ],
   "properties": {
@@ -158,26 +169,7 @@
     "upstream": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "port",
-        "selector"
-      ],
       "properties": {
-        "port": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535
-        },
-        "selector": {
-          "type": "object",
-          "propertyNames": {
-            "$ref": "#/definitions/label"
-          },
-          "additionalProperties": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
-          }
-        },
         "members": {
           "type": "object",
           "additionalProperties": false,
@@ -287,9 +279,9 @@
       "required": [
         "image",
         "resources",
-        "config_map",
+        "config",
         "lookups_secret",
-        "doris_secret"
+        "kafka"
       ],
       "properties": {
         "image": {
@@ -298,17 +290,69 @@
         "resources": {
           "type": "object"
         },
-        "config_map": {
-          "type": "string",
-          "minLength": 1
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cluster_name", "deployment_environment", "output_mode", "accepted_config_versions", "accepted_adapter_ids"],
+          "properties": {
+            "cluster_name": {"type": "string", "minLength": 1, "maxLength": 128},
+            "deployment_environment": {"enum": ["dev", "stg", "prd"]},
+            "output_mode": {"enum": ["doris", "kafka"]},
+            "accepted_config_versions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+            "accepted_adapter_ids": {"enum": [["chat_completions_v1"]]},
+            "max_connections": {"type": "integer"},
+            "max_active_observations": {"type": "integer"},
+            "parser_budget_bytes": {"type": "integer"},
+            "producer_id": {"type": "string"},
+            "response_flags_allowlist": {"type": "array", "items": {"type": "string"}},
+            "response_code_details_allowlist": {"type": "array", "items": {"type": "string"}},
+            "service_lookup": {"$ref": "#/definitions/lookup"},
+            "customer_lookup": {"$ref": "#/definitions/lookup"},
+            "lookup_timeout_ms": {"type": "integer"},
+            "lookup_max_concurrency": {"type": "integer"},
+            "receive_queue_batches": {"type": "integer"},
+            "receive_queue_bytes": {"type": "integer"},
+            "request_body_selectors": {"type": "array"},
+            "request_body_value_max_bytes": {"type": "integer"},
+            "request_body_max_bytes": {"type": "integer"},
+            "request_tokenizer_workers": {"type": "integer"},
+            "request_tokenizer_queue_requests": {"type": "integer"},
+            "request_tokenizer_queue_bytes": {"type": "integer"},
+            "doris_batch": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "max_batch_rows": {"type": "integer", "minimum": 0, "maximum": 20000},
+                "max_batch_bytes": {"type": "integer", "minimum": 0, "maximum": 16777216},
+                "flush_interval_ms": {"type": "integer", "minimum": 0, "maximum": 600000}
+              }
+            },
+            "spool_max_bytes": {"type": "integer"},
+            "queue_max_records": {"type": "integer"},
+            "queue_max_bytes": {"type": "integer"}
+          }
         },
         "lookups_secret": {
           "type": "string",
           "minLength": 1
         },
-        "doris_secret": {
-          "type": "string",
-          "minLength": 1
+        "kafka": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bootstrap_servers", "topic"],
+          "properties": {
+            "bootstrap_servers": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+            "topic": {"type": "string", "minLength": 1},
+            "ca_file": {"type": "string"},
+            "cert_file": {"type": "string"},
+            "key_file": {"type": "string"},
+            "username_env": {"type": "string"},
+            "password_env": {"type": "string"},
+            "producer_batch_bytes": {"type": "integer"},
+            "producer_linger_ms": {"type": "integer"},
+            "producer_delivery_timeout_ms": {"type": "integer"},
+            "producer_watchdog_timeout_ms": {"type": "integer"}
+          }
         }
       },
       "additionalProperties": false
@@ -446,35 +490,6 @@
     },
     "image_pull_secrets": {
       "type": "array"
-    },
-    "redis": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "host",
-        "port",
-        "password_secret",
-        "password_key"
-      ],
-      "properties": {
-        "host": {
-          "type": "string",
-          "minLength": 1
-        },
-        "port": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535
-        },
-        "password_secret": {
-          "type": "string",
-          "minLength": 1
-        },
-        "password_key": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
     },
     "auth": {
       "type": "object",

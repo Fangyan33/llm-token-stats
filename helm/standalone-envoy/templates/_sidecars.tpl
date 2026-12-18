@@ -1,6 +1,4 @@
 {{- define "pool.sidecars" -}}
-{{- $redis := .Values.redis -}}
-{{- $addr := printf "%s:%d" $redis.host (int $redis.port) -}}
 {{- range $name := list "observer" "counter-service" }}
 {{- $cfg := ternary $.Values.observer $.Values.counter_service (eq $name "observer") }}
 - name: {{ $name }}
@@ -29,8 +27,6 @@
     - secretRef:
         name: {{ $cfg.lookups_secret | quote }}
         optional: true
-    - secretRef:
-        name: {{ $cfg.doris_secret | quote }}
   env:
     - name: POD_UID
       valueFrom:
@@ -38,22 +34,34 @@
           fieldPath: metadata.uid
     - name: LOG_LEVEL
       value: info
-    - name: TOKEN_QUOTA_REDIS_ADDR
-      value: {{ $addr | quote }}
+    - name: DORIS_DSN
+      valueFrom:
+        secretKeyRef:
+          name: llm-token-stats-common-credentials
+          key: DORIS_DSN
+    {{- range $key := list "DORIS_FE_URL" "DORIS_DATABASE" }}
+    - name: {{ $key }}
+      valueFrom:
+        configMapKeyRef:
+          name: llm-token-stats-common
+          key: {{ $key }}
+    {{- end }}
   {{- else }}
   env:
     - name: PORT
       value: "8081"
     - name: COUNTER_LISTEN_HOST
       value: "127.0.0.1"
-    - name: REDIS_ADDR
-      value: {{ $addr | quote }}
   {{- end }}
+    - name: {{ ternary "TOKEN_QUOTA_REDIS_ADDR" "REDIS_ADDR" (eq $name "observer") }}
+      valueFrom:
+        configMapKeyRef:
+          name: llm-token-stats-common
+          key: REDIS_ADDR
     - name: REDIS_PASSWORD
       valueFrom:
         secretKeyRef:
-          name: {{ $redis.password_secret | quote }}
-          key: {{ $redis.password_key | quote }}
-          optional: true
+          name: llm-token-stats-common-credentials
+          key: REDIS_PASSWORD
 {{- end }}
 {{- end }}

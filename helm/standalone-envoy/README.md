@@ -4,9 +4,8 @@
 
 ## 安装
 
-使用 Helm 3，预先在目标命名空间准备独立 Envoy 发行包的公共资源，详见[独立部署手册](../../docs/standalone-deployment.md)。Chart 代替 10-rbac.yaml、30-upstreams.yaml 和 40-applications.yaml，不要对同一池同时应用两者。
+使用 Helm 3。先按[公共 Chart 手册](../standalone-common/README.md)在目标命名空间安装一次共享资源，再为每个推理池安装本 Chart。Helm 部署无需应用发行包的 01_application 清单。
 
-- 先部署公共 Redis 和 Doris，并应用 `01_application/20-config.yaml`。确保命名空间及依赖地址正确。默认引用 ConfigMap `llm-token-stats-observer`（键 observer.json，监听 127.0.0.1:9090）及 Secret `llm-token-stats-observer-doris`，可选引用 `llm-token-stats-observer-lookups` 和 `rate-limiter-redis-secret`。
 - 将发行包的三个项目镜像导入节点或分别设置 image、observer.image、counter_service.image 的 repository 和 tag。Envoy 镜像需内置 /usr/local/bin/discovery 和三个 Wasm。
 - 启用 EPP 前准备 EPP 镜像。升级时移除旧的 epp.service_account_name 配置。
 
@@ -19,26 +18,38 @@ kubectl -n ai rollout status statefulset/deepseek
 kubectl -n ai get endpoints deepseek deepseek-headless
 ```
 
-默认入口为 `deepseek.ai.svc.cluster.local:8080`，上游端口为 8000。两个 Wasm 的业务身份为 `ai/deepseek` 和入口 Service 端口。以下示例修改公共配置引用和上游选择器。
+默认入口为 `deepseek.ai.svc.cluster.local:8080`，上游端口为 8000。两个 Wasm 的业务身份为 `ai/deepseek` 和入口 Service 端口。以下示例在该池的 values 文件中设置 Observer 和上游选择器。
 
 ```yaml
 observer:
-  config_map: shared-observer
-  doris_secret: shared-observer-doris
-redis:
-  host: rate-limiter-redis.limits.svc.cluster.local
-  port: 6379
+  config:
+    cluster_name: ai-cluster
+    deployment_environment: prd
+    output_mode: doris
+    doris_batch:
+      flush_interval_ms: 60000
 upstream:
-  selector:
-    app: vllm
-    model: deepseek
+  members:
+    pods:
+      - selector:
+          app: vllm
+          model: deepseek
+        port: 8000
 ```
 
-非空选择器整体替换默认标签，要求同时满足所有键值。标签值使用字符串。Chart 不安装模型、公共服务、凭据、存储，自动创建池内 Discovery 只读权限。卸载使用 `helm uninstall deepseek -n ai`。
+同一选择器中的所有键值必须同时匹配。标签值使用字符串。卸载使用 `helm uninstall deepseek -n ai`，保留公共资源和其他池。
+
+### 每池 Observer 配置及升级
+
+每个 release 生成 `<release>-observer` ConfigMap，并挂载为 `/config/observer.json`。通过 `observer.config` 配置采集参数。监听地址固定为 127.0.0.1:9090，健康端口为 9091。身份查询令牌从可选的 `observer.lookups_secret` 读取。使用 Kafka 时先准备 Kafka 和 Consumer，设置 `observer.config.output_mode` 为 kafka，在 `observer.kafka` 填写 bootstrap_servers 和 topic。修改 Observer 配置后执行 Helm 升级，仅滚动该池的网关。
+
+从 0.3 升级先安装公共 Chart，迁移原有 Redis、Doris 连接信息，删除推理池 values 中的 `redis`、`observer.config_map`、`observer.doris_secret`。将旧 observer.json 中的 observer 和 kafka 段分别迁入 observer.config 和 observer.kafka，省略固定的 listen、health_listen、spool_dir 和 wasm_download。使用当前源码构建的 Observer 镜像并指定实际 tag，旧镜像无法读取公共 ConfigMap 注入的 `DORIS_FE_URL` 和 `DORIS_DATABASE`。两者优先于文件，未设置时沿用文件。逐池排空后使用完整的新 values 执行 `helm upgrade --reset-values`，避免复用旧字段。
 
 ### 热更新上游实例
 
-`upstream.members` 整体替换默认的 selector 和 port 规则。Pod 必须位于 release 命名空间。每条规则可独立设置 health_check，省略或设置 enabled 为 false 时不主动探测。修改探针随成员配置热更新。
+省略 `upstream.members` 时，默认选择带 `sfe-inference-pool=<release 名>` 标签的 Pod，端口为 8000。显式配置成员会整体替换默认规则，仅配置 external 时不会附加默认 Pod。旧版 values 中的 `upstream.selector` 和 `upstream.port` 已移除，升级前请按上例将它们迁入同一条 Pod 规则。已有 members 时直接删除两个旧字段。
+
+Pod 必须位于 release 命名空间。每条规则可独立设置 health_check，省略或设置 enabled 为 false 时不主动探测。修改探针随成员配置热更新。
 
 ```yaml
 upstream:
@@ -132,6 +143,7 @@ routing:
 在 Chart 目录执行以下命令。渲染测试依赖 PyYAML。
 
 ```sh
+helm lint --strict ../standalone-common --set doris.dsn=synthetic
 helm lint --strict .
 python3 tests/test_render.py
 helm template deepseek . -n ai -f examples/priority_queue.yaml

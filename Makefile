@@ -37,6 +37,7 @@ wasm-auth:
 	python3 scripts/check_wasm_abi.py dist/auth-plugin.wasm --auth
 .PHONY: test-standalone-auth
 test-standalone-auth: wasm
+	helm lint --strict helm/standalone-common --set doris.dsn=synthetic
 	helm lint --strict helm/standalone-envoy
 	python3 -m unittest discover -s helm/standalone-envoy/tests
 	python3 scripts/standalone_auth_test.py

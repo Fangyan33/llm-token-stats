@@ -73,12 +73,15 @@ def wait(probe, seconds=90):
 
 
 class Suite:
-    def __init__(self, package):
+    def __init__(self, package, helm_observer=None):
         self.package = package
         manifest = json.loads((package / 'manifest.json').read_text())
         check(manifest.get('deploy_mode') == 'envoy', '需要独立 Envoy 包')
         self.images = manifest['images']
-        self.epp = 'epp' in self.images
+        self.helm_observer = helm_observer
+        if helm_observer:
+            self.images['observer'] = helm_observer
+        self.epp = not helm_observer and 'epp' in self.images
         self.ns = 'metering-wasm-envoy-' + uuid.uuid4().hex[:8]
         self.out = bundle.ROOT / 'dist/e2e' / self.ns
         self.out.mkdir(parents=True)
@@ -104,6 +107,23 @@ class Suite:
         check(match, 'port-forward ' + line)
         return int(match[1])
 
+    def helm(self, *args, values=None):
+        subprocess.run(['helm', '--kube-context', 'kind-kind', '-n', self.ns, *args,
+                        *(['-f', '-'] if values else [])], check=True, timeout=180,
+                       text=True, input=json.dumps(values) if values else None)
+
+    def install_pool(self, suffix, environment='dev'):
+        def image(key):
+            repository, tag = self.images[key].rsplit(':', 1)
+            return {'repository': repository, 'tag': tag}
+
+        self.helm('upgrade', '--install', self.pool_prefix + suffix, 'helm/standalone-envoy',
+                  values={'image': image('gateway'), 'counter_service': {'image': image('counter-service')},
+                          'observer': {'image': image('observer'), 'config': {
+                              'deployment_environment': environment, 'doris_batch': {'flush_interval_ms': 1000}}},
+                          'upstream': {'members': {'pods': [
+                              {'selector': {'inference-pool': suffix}, 'port': 8000}]}}})
+
     def deploy(self):
         args = bundle.parser().parse_args(['--mode', 'envoy', '--namespace', self.ns])
         args.enable_epp = self.epp
@@ -112,6 +132,11 @@ class Suite:
         cfg = json.loads(observer['observer.json'])
         cfg['observer']['doris_batch']['flush_interval_ms'] = 1000
         observer['observer.json'] = json.dumps(cfg)
+        if self.helm_observer:
+            configs = [x for x in configs if x['metadata']['name'] == 'llm-token-stats-doris-migrations']
+            self.helm('install', 'common', 'helm/standalone-common', values={
+                'redis': {'password': 'isolated-test'},
+                'doris': {'dsn': 'root@tcp(llm-token-stats-doris:9030)/metering?interpolateParams=true'}})
         self.apply(configs + [x for x in k8s_integration.infrastructure(self.ns)['items']
                               if x['metadata']['name'] == 'llm-token-stats-doris'])
         # The first BE heartbeat can precede disk registration by a minute.
@@ -121,6 +146,10 @@ class Suite:
                '--from-literal=redis-password=isolated-test')
         self.k('apply', '-f', '-', data=re.sub(r'(?m)^  namespace: .*$', '  namespace: ' + self.ns, redis))
         for suffix in ('a', 'b'):
+            if self.helm_observer:
+                self.install_pool(suffix)
+                self.add_model(suffix, {'inference-pool': suffix})
+                continue
             args.pool_name = suffix
             _, labels = standalone_envoy.pool_settings(args)
             self.apply(standalone_envoy.resources(args, self.images, bundle.applications(args, self.images)[0],
@@ -192,7 +221,8 @@ class Suite:
             wait(lambda: hits(port, suffix))
         check(call(a, **{'x-status': '503'})[:2] == (503, self.model + '-a'), '上游错误未透传')
         print('--- PASS: TestStandaloneForward')
-        self.discovery_cases(b, call)
+        if not self.helm_observer:
+            self.discovery_cases(b, call)
 
         if self.epp:
             self.epp_cases(a, other, call)
@@ -232,6 +262,9 @@ class Suite:
                  "WHERE event_type='usage_observed' AND input_tokens=2 AND output_tokens=3")
         wait(lambda: self.sql(query) == '3')
         print('--- PASS: TestStandaloneDoris')
+        if self.helm_observer:
+            self.helm_cases(a, hits)
+            return
         for fault in ('missing', 'invalid'):
             args = bundle.parser().parse_args(['--mode', 'envoy', '--namespace', self.ns,
                                                '--pool-name', fault, '--replicas', '1',
@@ -255,6 +288,28 @@ class Suite:
         self.k('wait', '--for=delete', 'pod', '-l', 'app=rate-limiter-redis', '--timeout=60s')
         wait(lambda: hits(a, 'a'))
         print('--- PASS: TestStandaloneRedisFailure')
+
+    def helm_cases(self, a, hits):
+        def uid(suffix):
+            return self.k('get', 'pod', self.pool_prefix + suffix + '-0', '-o', 'jsonpath={.metadata.uid}')
+
+        before = uid('a'), uid('b')
+        self.install_pool('b', 'stg')
+        self.k('rollout', 'status', 'sts/' + self.pool_prefix + 'b', '--timeout=160s')
+        check(uid('a') == before[0] and uid('b') != before[1], 'Observer 配置滚动范围错误')
+        b = self.forward(self.pool_prefix + 'b-0', 8080)
+        wait(lambda: hits(b, 'b'))
+        print('--- PASS: TestHelmObserverIsolation')
+        for service in ('rate-limiter-redis', 'llm-token-stats-doris'):
+            self.k('scale', 'deployment/' + service, '--replicas=0')
+            self.k('wait', '--for=delete', 'pod', '-l', 'app=' + service, '--timeout=90s')
+            wait(lambda: not self.k('get', 'endpoints', service, '-o', 'jsonpath={.subsets[*].addresses[*].ip}'))
+            check(hits(a, 'a') and hits(b, 'b'), service + ' 故障未放行')
+        self.helm('uninstall', self.app, '--wait')
+        self.k('get', 'sa/llm-token-stats-discovery', 'secret/llm-token-stats-common-credentials',
+               'configmap/llm-token-stats-common')
+        check(hits(b, 'b'), '卸载 A 影响 B')
+        print('--- PASS: TestHelmSharedDependencies')
 
     def discovery_cases(self, port, call):
         pool = self.pool_prefix + 'b'
@@ -448,7 +503,8 @@ class Suite:
                     for container in ('envoy', 'observer', 'counter-service', 'discovery'):
                         with (self.out / (suffix + '-' + container + '.log')).open('w') as log:
                             subprocess.run(['kubectl', '--context', 'kind-kind', '-n', self.ns, 'logs',
-                                            '-l', 'app=' + self.pool_prefix + suffix + '-spool',
+                                            '-l', ('app.kubernetes.io/instance=' + self.pool_prefix + suffix
+                                                   if self.helm_observer else 'app=' + self.pool_prefix + suffix + '-spool'),
                                             '-c', container, '--tail=100'], stdout=log, stderr=log)
             finally:
                 self.k('delete', 'namespaces', self.ns)
@@ -457,4 +513,6 @@ class Suite:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--package', type=Path, default=Path('dist/package'))
-    Suite(parser.parse_args().package).run()
+    parser.add_argument('--helm-observer', help='使用两个 Helm Chart 和指定的新 Observer 镜像运行双池验证')
+    options = parser.parse_args()
+    Suite(options.package, options.helm_observer).run()

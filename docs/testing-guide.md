@@ -56,6 +56,8 @@ python3 scripts/k8s_collection.py test --list-tests
 
 可先执行 `python3 -m unittest discover -s tests -p test_standalone_envoy.py` 检查池配置、打包选项、镜像归档和 EPP 约束。
 
+验证 Helm 拆分时，准备下述独立发行包与本次源码构建的 Observer 镜像，在仓库根目录执行 `python3 -u scripts/k8s_standalone.py --package dist/package --helm-observer llm-token-stats-observer:<实际版本>`。脚本使用 kind-kind，在临时命名空间安装一个公共 release 和两个推理池，不启用 EPP。检查转发、跨副本扣费、并发与摘除、Token 限流、Doris 入库、单池 Observer 滚动、Redis 停机后及 Redis 与 Doris 同时停机时的转发、卸载单池后的共享资源和另一池。预期 7 个 PASS，结束后删除临时命名空间，诊断保留在 dist/e2e 下。
+
 1. 从模板生成包时执行 `DEPLOY_MODE=envoy make package`，默认目录为 `dist/package`。自定义目录时打包和测试使用相同的 `PACKAGE_DIR`。
 2. 对照[独立部署手册](standalone-deployment.md)检查该目录的 `manifest.json`、`00_nstruction/`、`01_application/` 和受影响的可选清单。核对镜像、端口、选择器、配置挂载和池名。脚本读取包内镜像列表和 Redis 清单，重新渲染两个池并缩短 Observer 刷新间隔。若改动只在成品 YAML 中生效，需在隔离环境按部署手册应用该文件，检查工作负载就绪和相应业务行为。
 3. 执行 `make k8s-test-standalone PACKAGE_DIR=dist/package`。本机 Docker 需有 Redis、Doris 和 python:3.10-slim。脚本向 kind-kind（Kubernetes 1.22.17）加载镜像，在关闭注入的 metering-wasm-envoy-* 命名空间共用测试 Doris 和 Redis，无需 Istio 或推理 CRD。

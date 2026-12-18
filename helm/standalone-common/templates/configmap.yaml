@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-token-stats-common
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  REDIS_ADDR: {{ printf "%s:%d" .Values.redis.host (int .Values.redis.port) | quote }}
+  DORIS_FE_URL: {{ .Values.doris.fe_url | quote }}
+  DORIS_DATABASE: {{ .Values.doris.database | quote }}

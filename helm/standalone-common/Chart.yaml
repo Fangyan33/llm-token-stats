@@ -1,0 +1,5 @@
+apiVersion: v2
+name: standalone-common
+description: 独立 Envoy 推理池共享的 Discovery 权限及连接配置
+type: application
+version: 0.1.0

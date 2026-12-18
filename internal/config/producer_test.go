@@ -58,3 +58,22 @@ func TestObserverDirectConfigAndLegacySpool(t *testing.T) {
 		t.Fatalf("conflicting legacy value: %v", err)
 	}
 }
+
+func TestObserverDorisEnvironment(t *testing.T) {
+	t.Setenv("POD_UID", "test-pod")
+	t.Setenv("DORIS_FE_URL", "http://shared:8040")
+	t.Setenv("DORIS_DATABASE", "shared")
+	t.Setenv("DORIS_DSN", "root@tcp(shared:9030)/other")
+	path := "../../configs/observer.doris.production.example.json"
+	cfg, err := ReadObserver(path)
+	if err != nil || cfg.Doris.FE != "http://shared:8040" || cfg.Doris.Database != "shared" {
+		t.Fatalf("environment override failed: %v", err)
+	}
+	if _, err := cfg.Doris.ParseDSN("test"); err == nil {
+		t.Fatal("accepted inconsistent DSN database")
+	}
+	t.Setenv("DORIS_DATABASE", "")
+	if _, err := ReadObserver(path); err == nil {
+		t.Fatal("accepted empty database override")
+	}
+}

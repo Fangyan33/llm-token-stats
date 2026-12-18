@@ -1,5 +1,4 @@
 {{- if not (regexMatch "^[a-z][a-z0-9-]*$" .Release.Name) }}{{ fail "release 名必须是以小写字母开头的 DNS 标签" }}{{ end }}
-{{- $account := printf "llm-token-stats-%s-discovery" .Release.Name }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,47 +7,13 @@ metadata:
 data:
   upstreams.yaml: |
     {{- if hasKey .Values.upstream "members" }}
+    {{- include "pool.validateSelectors" . }}
     {{- toYaml .Values.upstream.members | nindent 4 }}
     {{- else }}
     pods:
       - namespace: {{ .Release.Namespace | quote }}
         selector:
-          {{- include "pool.selector" . | nindent 10 }}
-        port: {{ .Values.upstream.port }}
+          sfe-inference-pool: {{ .Release.Name | quote }}
+        port: 8000
     external: []
     {{- end }}
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $account }}
-  namespace: {{ .Release.Namespace | quote }}
-automountServiceAccountToken: false
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ $account }}
-  namespace: {{ .Release.Namespace | quote }}
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    resourceNames: ["{{ .Release.Name }}-upstreams"]
-    verbs: ["list", "watch"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["list", "watch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $account }}
-  namespace: {{ .Release.Namespace | quote }}
-subjects:
-  - kind: ServiceAccount
-    name: {{ $account }}
-    namespace: {{ .Release.Namespace | quote }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $account }}

@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["redis", "doris"],
+  "properties": {
+    "redis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "password"],
+      "properties": {
+        "host": {"type": "string", "pattern": "^[a-zA-Z0-9.-]+$"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "password": {"type": "string"}
+      }
+    },
+    "doris": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fe_url", "database", "dsn"],
+      "properties": {
+        "fe_url": {"type": "string", "pattern": "^https?://[^/@?#\\s]+/?$"},
+        "database": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"},
+        "dsn": {"type": "string"}
+      }
+    }
+  }
+}

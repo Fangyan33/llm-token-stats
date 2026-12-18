@@ -1,0 +1,11 @@
+redis:
+  host: rate-limiter-redis
+  port: 6379
+  # 无密码时留空
+  password: ""
+
+doris:
+  fe_url: http://llm-token-stats-doris:8040
+  database: metering
+  # 部署时提供包含库名的完整 MySQL DSN
+  dsn: ""

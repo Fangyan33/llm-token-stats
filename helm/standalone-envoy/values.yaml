@@ -13,9 +13,10 @@ auth:
   port: 8080
   timeout_ms: 100
   log_level: info
-upstream:
+# 省略 members 时，默认选择带 sfe-inference-pool=<release 名> 标签的 Pod，端口为 8000。
+# 自定义时将 upstream: {} 改为 upstream: 并按下面的示例填写 members。
+upstream: {}
   # 每条规则独立配置 health_check，省略时不主动探测。
-  # 显式配置 members 会替换下面的默认 Pod 规则。
   # members:
   #   pods:
   #     - name: model-0
@@ -34,19 +35,61 @@ upstream:
   #       port: 9000
   #       health_check:
   #         type: tcp
-  port: 8000
-  # 空映射使用 sfe-inference-pool=<release 名>，非空时整体替换
-  selector: {}
 
-# 每个网关 Pod 内的两个配套容器，引用同命名空间的公共配置和凭据
+# 每个推理池独立生成 observer.json，连接信息由 standalone-common 提供
 observer:
   image:
     repository: llm-token-stats-observer
-    tag: "e1a3cad7f2e9"
+    tag: "d52290eecdd5-common"
     pull_policy: IfNotPresent
-  config_map: llm-token-stats-observer
+  config:
+    cluster_name: metering-single-node
+    deployment_environment: dev
+    output_mode: doris
+    accepted_config_versions:
+      - collection-v1
+    accepted_adapter_ids:
+      - chat_completions_v1
+    max_connections: 1024
+    max_active_observations: 1048576
+    parser_budget_bytes: 10737418240
+    service_lookup:
+      uri: ""
+      credential_env: METERING_SERVICE_LOOKUP_TOKEN
+      max_requests_per_second: 1000
+      cache: &lookup_cache
+        enabled: true
+        max_entries: 10000
+        ttl_seconds: 1800
+        stale_if_error_seconds: 900
+        stale_retry_interval_seconds: 5
+    customer_lookup:
+      uri: ""
+      credential_env: METERING_CUSTOMER_LOOKUP_TOKEN
+      max_requests_per_second: 1000
+      cache: *lookup_cache
+    lookup_timeout_ms: 200
+    lookup_max_concurrency: 64
+    receive_queue_batches: 4096
+    receive_queue_bytes: 134217728
+    request_body_selectors: []
+    request_body_value_max_bytes: 1024
+    request_body_max_bytes: 33554432
+    request_tokenizer_workers: 0
+    request_tokenizer_queue_requests: 200
+    request_tokenizer_queue_bytes: 536870912
+    doris_batch:
+      max_batch_rows: 10000
+      max_batch_bytes: 4194304
+      flush_interval_ms: 300000
+    spool_max_bytes: 17179869184
+    queue_max_records: 16384
+    queue_max_bytes: 67108864
+  kafka:
+    bootstrap_servers:
+      - llm-token-stats-kafka:9092
+    topic: llm-metering-events
   lookups_secret: llm-token-stats-observer-lookups
-  doris_secret: llm-token-stats-observer-doris
   resources:
     requests:
       cpu: 500m
@@ -60,12 +103,6 @@ counter_service:
     tag: "e1a3cad7f2e9"
     pull_policy: IfNotPresent
   resources: {}
-redis:
-  host: rate-limiter-redis
-  port: 6379
-  password_secret: rate-limiter-redis-secret
-  password_key: redis-password
-
 epp:
   image:
     repository: ghcr.io/llm-d/llm-d-router-endpoint-picker

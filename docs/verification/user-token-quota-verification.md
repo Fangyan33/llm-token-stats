@@ -1,6 +1,6 @@
 # 用户 Token 配额验证
 
-环境为本地 `kind-kind` 和 Istio `proxyv2:1.13.5`。政策、数据流及配置详见[功能规格](../spec/user-token-quota.md)和[实施计划](../spec/plan/user-token-quota.md)。
+**定向验证已有结果，完整的双插件故障测试仍未通过。** 本次使用本地 `kind-kind` 集群和 Istio `proxyv2:1.13.5`。下表按投递模式列出检查结果，规则、数据流和配置见[功能规格](../spec/user-token-quota.md)和[实施计划](../spec/plan/user-token-quota.md)。
 
 | 范围 | 实测结果 |
 | --- | --- |
@@ -29,13 +29,19 @@ Doris 直写诊断位于 `.tmp/k8s-collection/kind-kind/metering-wasm-quota-dire
 | 定向故障和恢复 | Counter Service、Redis 分别停机时业务到达模型并返回 200，采集事件仍在 Doris 可见；依赖恢复后耗尽用户返回 429。`user_id_header: null` 冷启动时两个网关均透传 200，恢复合法配置并冷启动后均返回 429。 |
 | 定向运行状态 | 各轮新建网关 Pod 的 `restartCount` 均为 0；测试主动缩容并冷启动，不作为热更新成功证明。既有 `istio-system` 网关身份及重启次数前后相同。宿主读头错误与 VM/Envoy 原生故障未由这 19 项定向用例覆盖；热更新宿主崩溃记录独立保留。 |
 
-整组命令为 `make k8s-test K8S_TEST_ARGS='--context kind-kind --group coexistence --namespace metering-wasm-user-id-1211'`；重跑使用相同选择器的 `python3 scripts/k8s_collection.py test`。两轮诊断分别位于 `.tmp/k8s-collection/kind-kind/metering-wasm-user-id-1211/d3796b7b295f/` 和 `495ef95aae4f/`，各有 `gateway-previous.log` 保存崩溃栈。
+整组命令为 `make k8s-test K8S_TEST_ARGS='--context kind-kind --group coexistence --namespace metering-wasm-user-id-1211'`；重跑使用相同选择器的 `python3 scripts/k8s_collection.py test`。
 
-定向运行脚本、日志和逐项结果保存在第二轮诊断的 `targeted-user-id/run.py`、`run.log` 和 `results.json`。这是整组失败后的独立验证，未修改整组失败状态；配置恢复使用冷启动，不代表原地升级或生产验收通过。验证后执行 `kubectl --context kind-kind delete namespaces metering-wasm-user-id-1211`，保留本地诊断。
+两轮诊断分别位于 `.tmp/k8s-collection/kind-kind/metering-wasm-user-id-1211/d3796b7b295f/` 和 `495ef95aae4f/`，各有 `gateway-previous.log` 保存崩溃栈。
+
+定向运行脚本、日志和逐项结果保存在第二轮诊断的 `targeted-user-id/run.py`、`run.log` 和 `results.json`。这是整组失败后的独立验证，未修改整组失败状态；配置恢复使用冷启动，不代表原地升级或生产验收通过。
+
+验证后执行 `kubectl --context kind-kind delete namespaces metering-wasm-user-id-1211`，保留本地诊断。
 
 ## 2026-12-11 配额管理 API 风格统一
 
-本轮实现 `/conn-quota`、`/conn-quotas`、`/token-quota`、`/token-quotas` 及两类 usage 接口、token reset 接口。管理输入统一为 `api_key_hash`；token 禁止空 Key 摘要和端口字段；不再使用 ETag、配置版本或历史时间线。新键空间不读取旧规则和累计值。接口及生效规则见[规格](../spec/user-token-quota.md#管理-api)。
+本轮实现 `/conn-quota`、`/conn-quotas`、`/token-quota`、`/token-quotas` 及两类 usage 接口、token reset 接口。
+
+管理输入统一为 `api_key_hash`；token 禁止空 Key 摘要和端口字段；不再使用 ETag、配置版本或历史时间线。新键空间不读取旧规则和累计值。接口及生效规则见[规格](../spec/user-token-quota.md#管理-api)。
 
 | 范围 | 结果及边界 |
 | --- | --- |

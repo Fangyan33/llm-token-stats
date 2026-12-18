@@ -1,12 +1,18 @@
 # 网关采集设计闭环与验收清单
 
-> 历史资料。保留当时的设计、命令和结果，当前入口见[功能规格](../spec/README.md)。
+> 本文已归档。下文的命令、默认值和验证结果对应当时的版本。当前行为请查阅[功能规格](../spec/README.md)。
 
-> 历史设计记录：请求正文、改写、逐请求 gRPC 和旧资源默认值已由[当前响应采集方案](../spec/gateway-collection.md)替代，不作为当前实施或验收依据。
+> 请求正文处理、改写、逐请求 gRPC 和资源默认值均已调整。实施与验收请以[当前响应采集方案](../spec/gateway-collection.md)为准。
 
-修订日期：2026-10-19。插件、SDK 扩展、Observer、Consumer 已实现并完成公开旧版 Envoy/Kafka/Doris 本地联调；生产完整门槛未验收。实现结果与已确认的请求头 Continue 调整见[运行说明](../collection-components.md)。本文与[开发实现方案](../spec/gateway-collection.md)共同构成采集子项的实施依据。
+修订日期：2026-10-19。插件、SDK 扩展、Observer、Consumer 已实现并完成公开旧版 Envoy/Kafka/Doris 本地联调；生产完整门槛未验收。实现结果与请求头回调改为 Continue 的说明见[运行说明](../collection-components.md)。当时的实施依据包括本清单和[开发实现方案](../spec/gateway-collection.md)。
 
-归属接口及占位已实现，详见[实现计划](implementation/host-service-provider-implementation.md)。当前 Start 只携带 Host 与临时 Bearer token，两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 随事件写入 Doris 独立列及 event_json。占位或失败侧的 ID、名称和版本为 null，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。
+归属接口及占位已实现，详见[实现计划](implementation/host-service-provider-implementation.md)。当前 Start 只携带 Host 与临时 Bearer token，两个接口均可通过 HTTP 或 HTTPS 发送 POST 请求，请求体使用 JSON，认证头为 x-remote-data。
+
+未配置 URI 时不发起查询，返回 lookup_not_implemented。Observer 从配置读取部署环境（prd、stg 或 dev），在资源限额内异步查询 ID 和名称。
+
+service_name、provider_name、customer_name 随事件写入 Doris 独立列及 event_json。如果某个接口未配置或查询失败，对应的 ID、名称和版本为 null，历史记录不再补写。
+
+系统保留原始 usage，业务凭据不会写入事件、数据库或日志。
 
 ## 1. 交付物与变更规则
 
@@ -19,17 +25,29 @@
 | 离线校验 | [校验脚本](../../scripts/validate_collection_contracts.py)、[边界测试](../../tests/test_collection_contracts.py) | 本地开发与 CI |
 | 数据与统计衔接 | [Doris 原始表](../../migrations/doris/metering/001_init.sql)、[Doris 协调表](../../migrations/doris/metering/002_consumer_coordination.sql)、[汇总设计](../spec/daily-monthly-summary-design.md) | Consumer、usage-worker |
 
-Schema 描述类型和固定字段集；UTF-8 字节上限、跨字段状态、Kafka key、时间窗口、原 usage 白名单和资源关系由校验脚本补充。两层校验都必须在运行时实现，不能仅凭通过 JSON Schema 验收。脚本只实现本仓库 Schema 使用的关键字，使用 Python 3.10+ 标准库；不代替通用 JSON Schema 工具、protoc、业务解析器或数据库执行。
+Schema 描述类型和固定字段集；UTF-8 字节上限、跨字段状态、Kafka key、时间窗口、原 usage 白名单和资源关系由校验脚本补充。两层校验都必须在运行时实现，不能仅凭通过 JSON Schema 验收。
 
-字段顺序以事件 Schema 的 properties 顺序为规范 Go struct 顺序；usage 顺序为 input、output、cached_read、cached_write、reasoning、reported_total，各子项按 value、source 排列。Consumer 重编码顺序固定，使用 Go encoding/json 默认转义；raw_usage_json 的字符串内容作为冻结依据原样保留，不按另一个 JSON 排序器改写。辅助校验器提供相同顺序和转义的摘要参考，正式 Go 实现仍须与它做 golden 对照。
+脚本只实现本仓库 Schema 使用的关键字，使用 Python 3.10+ 标准库；不代替通用 JSON Schema 工具、protoc、业务解析器或数据库执行。
 
-功能尚未上线，本次归属变更按新计划直接修改唯一 schema、DDL、编码和合成样例，不新增双版本 Consumer 或旧格式兼容路径。正式上线后的契约演进再单独制定版本与发布顺序，不能回写已产生事件或重算其旧摘要。观察字段删除后标记 reserved，不能复用编号；Start 的 5、7、8、9、10 和消息的 2 已 reserved。go_package 已固定为 github.com/Fangyan33/llm-token-stats/gen/observation/v1；生成工具版本见运行说明。
+字段顺序以事件 Schema 的 properties 顺序为规范 Go struct 顺序；usage 顺序为 input、output、cached_read、cached_write、reasoning、reported_total，各子项按 value、source 排列。
 
-Wasm 文件随 Observer 镜像发布，由独立 HTTP 下载服务提供单个当前版本；网关以远程 URL 和实际文件 SHA-256 加载。更新文件先完成 Observer 全副本发布和下载摘要核对，再切换网关；旧摘要下载失败允许暂时缺少采集，恢复后显式重新加载。文件版本回退先恢复对应 Observer 镜像，再恢复网关配置。该文件发布顺序与下述采集注册版本兼容要求同时满足。
+Consumer 重编码顺序固定，使用 Go encoding/json 默认转义；raw_usage_json 的字符串内容作为冻结依据原样保留，不按另一个 JSON 排序器改写。
+
+辅助校验器提供相同顺序和转义的摘要参考，正式 Go 实现仍须与它做 golden 对照。
+
+功能尚未上线，本次归属变更按新计划直接修改唯一 schema、DDL、编码和合成样例，不新增双版本 Consumer 或旧格式兼容路径。正式上线后的契约演进再单独制定版本与发布顺序，不能回写已产生事件或重算其旧摘要。
+
+观察字段删除后标记 reserved，不能复用编号；Start 的 5、7、8、9、10 和消息的 2 已 reserved。go_package 已固定为 github.com/Fangyan33/llm-token-stats/gen/observation/v1；生成工具版本见运行说明。
+
+Wasm 文件随 Observer 镜像发布，由独立 HTTP 下载服务提供单个当前版本；网关以远程 URL 和实际文件 SHA-256 加载。更新文件先完成 Observer 全副本发布和下载摘要核对，再切换网关；旧摘要下载失败允许暂时缺少采集，恢复后显式重新加载。
+
+文件版本回退先恢复对应 Observer 镜像，再恢复网关配置。该文件发布顺序与下述采集注册版本兼容要求同时满足。
 
 配置发布先让 Observer 接受新版本及仍存活的旧 Root 版本，再更新网关；回退同样先核查接纳清单。Consumer 保留所有在线窗口内历史 config_version/route/service 登记，不能因为网关移除路由或旧版本而拒收合法重放。白名单限制新采集与历史事件校验分别管理。
 
-当前入口 route_name=* 按 POST、精确路径和 Wasm 顶层 accepted_request_hosts 筛选。事件记录实际路由名或 unknown，仅诊断；adapter_id 来自规则，service/provider 由 Observer 接口解析，当前为 null。Consumer/Observer 已移除服务 ID 和 Host 白名单，仅保留配置版本、协议与字段状态一致性检查；未知服务仍可保留质量事件。006 初始化同一新模型的类型化身份投影，不维护旧格式或旧摘要兼容。
+当前入口 route_name=* 按 POST、精确路径和 Wasm 顶层 accepted_request_hosts 筛选。事件记录实际路由名或 unknown，仅诊断；adapter_id 来自规则，service/provider 由 Observer 接口解析，当前为 null。
+
+Consumer/Observer 已移除服务 ID 和 Host 白名单，仅保留配置版本、协议与字段状态一致性检查；未知服务仍可保留质量事件。006 初始化同一新模型的类型化身份投影，不维护旧格式或旧摘要兼容。
 
 ## 2. 本轮关闭的设计缺口
 
@@ -48,7 +66,9 @@ Wasm 文件随 Observer 镜像发布，由独立 HTTP 下载服务提供单个�
 
 ## 3. 观察协议的业务校验
 
-所有限制按解码后 UTF-8 字节计；拒绝非法 UTF-8、重复 singular/oneof 字段、非规范或溢出的 varint，未知字段在消息总上限内有界跳过。标准 Protobuf 解码器不会自动拒绝所有重复字段，Observer 接纳前必须有 wire 检查；不得依赖 last-one-wins。每帧 Protobuf 不超过 32 KiB，BodyChunk.data 不超过 16 KiB；正文分片开销按最多 256 字节预留，实际编码长度必须再次检查。
+所有限制按解码后 UTF-8 字节计；拒绝非法 UTF-8、重复 singular/oneof 字段、非规范或溢出的 varint，未知字段在消息总上限内有界跳过。标准 Protobuf 解码器不会自动拒绝所有重复字段，Observer 接纳前必须有 wire 检查；不得依赖 last-one-wins。
+
+每帧 Protobuf 不超过 32 KiB，BodyChunk.data 不超过 16 KiB；正文分片开销按最多 256 字节预留，实际编码长度必须再次检查。
 
 | 消息 | 强制校验 |
 | --- | --- |
@@ -61,25 +81,45 @@ Wasm 文件随 Observer 镜像发布，由独立 HTTP 下载服务提供单个�
 | ACK | ≤1 KiB，规范 UUIDv4 始终一致；累计确认只覆盖已处理连续帧，不能确认尚未发送序号；重复 ACK 不重复释放；首次有效 ACK 确认 Start |
 | 关闭 | 有效 End 即使 EOS=false 也表示观察到终态，terminal_observed=true；无 End 的半关闭/断连按 missing_end 定稿，不能补造结束时间 |
 
-Start/响应头/End 元数据序列化后必须满足插件 metadata_max_bytes，Start/头/End 一共只使用已预留的 4 条、8 KiB 控制额度；不足则取消旁路。HTTP context 删除后不得从迟到回调读取正文或身份。Root 调用 hostcall 时的 context 切换与 SDK current context 同步恢复。
+Start/响应头/End 元数据序列化后必须满足插件 metadata_max_bytes，Start/头/End 一共只使用已预留的 4 条、8 KiB 控制额度；不足则取消旁路。
 
-ACK reason 封闭为 accepted、finalized、protocol_error、parse_limit、resource_limit、observation_timeout；正常累计 ACK 用 accepted，End 用 finalized。无有效 Start 时不发送缺 ID 的 ACK，以 gRPC INVALID_ARGUMENT / RESOURCE_EXHAUSTED / UNAVAILABLE 关闭；关闭详情不携带输入值。已接纳流发生错误时可发送带既有 ID 的 close_stream ACK，发送失败仍执行一次定稿与有界清理。gRPC close status、插件 drop/rewrite/ignored 指标原因、Kafka anomaly_codes 分别使用自己的封闭枚举，不能混为同一自由文本字段。
+HTTP context 删除后不得从迟到回调读取正文或身份。Root 调用 hostcall 时的 context 切换与 SDK current context 同步恢复。
 
-正文业务 JSON 同样拒绝重复键、非法 UTF-8、过深/过多元素。模型超限置 null/invalid_model，不能阻止合法 usage 被保留；合法模型字符串非空。raw_usage_json 只保留六个来源路径的有效非负 Int64 数字及 details 对象；其他键和非法类型/数值丢弃并标 raw_usage_truncated，空依据为 "{}"。同一 SSE 响应使用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件，归一化值与过滤后的原始用量整体替换。所选用量内部数值关系冲突时保留合法数字，并记录 `usage_conflict`。
+ACK reason 封闭为 accepted、finalized、protocol_error、parse_limit、resource_limit、observation_timeout；正常累计 ACK 用 accepted，End 用 finalized。
+
+无有效 Start 时不发送缺 ID 的 ACK，以 gRPC INVALID_ARGUMENT / RESOURCE_EXHAUSTED / UNAVAILABLE 关闭；关闭详情不携带输入值。
+
+已接纳流发生错误时可发送带既有 ID 的 close_stream ACK，发送失败仍执行一次定稿与有界清理。gRPC close status、插件 drop/rewrite/ignored 指标原因、Kafka anomaly_codes 分别使用自己的封闭枚举，不能混为同一自由文本字段。
+
+正文业务 JSON 同样拒绝重复键、非法 UTF-8、过深/过多元素。模型超限置 null/invalid_model，不能阻止合法 usage 被保留；合法模型字符串非空。
+
+raw_usage_json 只保留六个来源路径的有效非负 Int64 数字及 details 对象；其他键和非法类型/数值丢弃并标 raw_usage_truncated，空依据为 "{}"。
+
+同一 SSE 响应使用 `[DONE]` 前最后一个 `choices=[]` 且 `usage` 为对象的事件，归一化值与过滤后的原始用量整体替换。所选用量内部数值关系冲突时保留合法数字，并记录 `usage_conflict`。
 
 响应诊断字段只接受部署登记的有限枚举，每项 ≤128 字节；未登记或读取失败为 null。默认诊断白名单为空。不得保存可能夹带响应文本的 response_code_details 原值，Consumer 再按同一发布清单校验。
 
 ## 4. 请求改写与观察衔接
 
-入口白名单先完成，改写与旁路资源分别申请。缓冲期间不发送请求 BodyChunk；改写完成只观察改写后的最终正文。超时/超限/非法 JSON/trailers 降级时，在恢复转发前或同一次回调中，按 offset=0 观察当时已缓冲的原文一次，只在可证明缓冲边界时再以新偏移处理透传尾片；不再次把累计 host buffer 当尾片发送。固定旧版 Envoy 的 Root 异步恢复可能漏掉尾片回调，因此当前超时路径观察有界前缀后取消旁路，恢复业务原文，结果保留 partial/unknown。
+入口白名单先完成，改写与旁路资源分别申请。缓冲期间不发送请求 BodyChunk；改写完成只观察改写后的最终正文。超时/超限/非法 JSON/trailers 降级时，在恢复转发前或同一次回调中，按 offset=0 观察当时已缓冲的原文一次，只在可证明缓冲边界时再以新偏移处理透传尾片；不再次把累计 host buffer 当尾片发送。
 
-完整缓冲观察先计算全部分片数和序列化上界，非阻塞预留全部额度后才复制。原缓冲超出 request_body_max_bytes、无法取得一致 buffer，或额度不足时直接取消观察，不先发送部分前缀再重新观察。只计已成功发送的正文长度与序号；取消后不发送 End。恢复 hostcall 成败、预算释放、重复 tick 和 context 删除均须幂等。
+固定旧版 Envoy 的 Root 异步恢复可能漏掉尾片回调，因此当前超时路径观察有界前缀后取消旁路，恢复业务原文，结果保留 partial/unknown。
 
-rewrite_timeout_ms=2000 是到期判定点，实际恢复还受 100 ms tick、有界到期任务和 Worker 调度影响；不是已保证 2000 ms 的硬墙钟期限。上线报告实际超时恢复延迟及最坏 tick 排队；超过验收容许值须调实现。任何 Observer/Kafka 等待不得加入恢复路径。
+完整缓冲观察先计算全部分片数和序列化上界，非阻塞预留全部额度后才复制。原缓冲超出 request_body_max_bytes、无法取得一致 buffer，或额度不足时直接取消观察，不先发送部分前缀再重新观察。只计已成功发送的正文长度与序号；取消后不发送 End。
+
+恢复 hostcall 成败、预算释放、重复 tick 和 context 删除均须幂等。
+
+rewrite_timeout_ms=2000 是到期判定点，实际恢复还受 100 ms tick、有界到期任务和 Worker 调度影响；不是已保证 2000 ms 的硬墙钟期限。
+
+上线报告实际超时恢复延迟及最坏 tick 排队；超过验收容许值须调实现。任何 Observer/Kafka 等待不得加入恢复路径。
 
 ## 5. Consumer 提交与恢复屏障
 
-Kafka 模式有两处恢复点。Observer 从本副本 PVC 的 SQLite 异步投递，发送失败或结果未知时保留记录并退避重试，收到 Kafka 成功确认后回收。Consumer 从已提交 offset 恢复，每分区由一个 owner 顺序处理，跨分区并行数量与批次总内存有界。刷盘前丢失的观察片段或事件无法由这两处恢复。已支持 schema 的永久非法记录写有限拒收诊断；未知版本暂停该分区。没有可用 Kafka 时间戳或坐标无法形成合法诊断行时暂停，不猜日期，不提交。
+Kafka 模式有两处恢复点。Observer 从本副本 PVC 的 SQLite 异步投递，发送失败或结果未知时保留记录并退避重试，收到 Kafka 成功确认后回收。
+
+Consumer 从已提交 offset 恢复，每分区由一个 owner 顺序处理，跨分区并行数量与批次总内存有界。刷盘前丢失的观察片段或事件无法由这两处恢复。已支持 schema 的永久非法记录写有限拒收诊断；未知版本暂停该分区。
+
+没有可用 Kafka 时间戳或坐标无法形成合法诊断行时暂停，不猜日期，不提交。
 
 1. 固定本次 topic/partition、首末 offset、各行分类、事件规范字节、SHA-256、UTC 日期和整批 Stream Load 内容；同一执行期事务完成前不增删批次、不重新取当前时间改写 ingested_at；重启后重新冻结生成的新写入时间允许改变，事件本身的时间、规范内容与摘要不变。
 2. events_raw 与 ingest_rejections 各自使用表名前缀加规范元组（topic、partition、首末 offset、该表冻结 Stream Load 正文字节的 SHA-256）的 SHA-256 作为 label，总长不超过128字符。单执行期重试沿用 label 和内容；重启后批次范围或写入时间变化生成新 label，避免相同 offset 范围对应不同正文。Unique Key 负责跨 label 幂等；已有 label 仍须检查事务可见与行数，不能把 Label Already Exists 当成功。
@@ -98,9 +138,13 @@ Kafka 模式有两处恢复点。Observer 从本副本 PVC 的 SQLite 异步投�
 | 原始证据到期前仍无法写标记 | 停止有效统计发布，记录覆盖缺口；不假装冲突已解除 | 保留 |
 | Kafka offset 已超保留期 | 显式登记丢失范围与数据缺口，按运维决策恢复新流量 | 不自动跳到最新 |
 
-直写 Observer 与 Kafka Consumer 共用 Doris Stream Load HTTP 客户端。重定向时，客户端移除目标 URL 自带的用户信息，给下一跳重新设置来自 Doris DSN 的 Basic Auth 凭据，包括跨主机跳转。客户端未按已登记的 FE/BE 名单筛选目标。HTTPS 降级、请求方法改变或超过三跳等情况会记录告警，重定向回调仍交由 HTTP 客户端继续处理。[客户端实现](../../internal/doris/store.go#L53)
+直写 Observer 与 Kafka Consumer 共用 Doris Stream Load HTTP 客户端。重定向时，客户端移除目标 URL 自带的用户信息，给下一跳重新设置来自 Doris DSN 的 Basic Auth 凭据，包括跨主机跳转。客户端未按已登记的 FE/BE 名单筛选目标。
 
-Doris 与 Kafka 不使用分布式事务，此处依靠固定事件、幂等表、Doris 持久通知/批次凭据和最终提交构成恢复闭环；不能承诺瞬时跨系统一致。并发 Consumer 同 UUID 的变体可由后写可见者或补偿巡检识别；对外有效统计必须检查冲突维护水位，汇总按捕获通知集合重算并核验发布版本。采集与汇总不依赖 PostgreSQL；Auth 的身份库独立保留。
+HTTPS 降级、请求方法改变或超过三跳等情况会记录告警，重定向回调仍交由 HTTP 客户端继续处理。[客户端实现](../../internal/doris/store.go#L53)
+
+Doris 与 Kafka 不使用分布式事务，此处依靠固定事件、幂等表、Doris 持久通知/批次凭据和最终提交构成恢复闭环；不能承诺瞬时跨系统一致。并发 Consumer 同 UUID 的变体可由后写可见者或补偿巡检识别；对外有效统计必须检查冲突维护水位，汇总按捕获通知集合重算并核验发布版本。
+
+采集与汇总不依赖 PostgreSQL；Auth 的身份库独立保留。
 
 ## 6. 分阶段验收与责任
 
@@ -109,12 +153,12 @@ Doris 与 Kafka 不使用分布式事务，此处依靠固定事件、幂等表�
 | 门槛 | 主责 | 必须交付的证据 | 当前状态 |
 | --- | --- | --- | --- |
 | D0 契约冻结 | 采集研发 | 正式文件、离线脚本及边界测试、评审 diff | 已完成离线校验 |
-| G0 环境与鉴权 | 网关/SRE、Auth 研发 | 固定镜像 digest/config_dump；Istio/Envoy/TinyGo/SDK 版本；ext_authz 身份读取、路由顺序、模型参数支持；真实 X-Request-Id/CORS 行为 | 待真实环境验收 |
+| G0 环境与鉴权 | 网关/SRE、Auth 研发 | 固定镜像 digest/config_dump；Istio/Envoy/TinyGo/SDK 版本；ext_authz 身份读取、路由顺序、模型参数支持；真实 X-Request-Id/CORS 行为 | 待目标环境验收 |
 | G1 SDK/协议 PoC | 插件与 Observer 研发 | protoc 编译；标准代码与 WASM 编解码 golden；固定镜像加载、ACK、Root 删除/迟到回调、trap/初始化失败及 mTLS/HTTP2 限额 | 实现及本地子项通过，完整门槛待验收 |
 | G2 改写/解析 | 插件与 Observer 研发、测试 | HTTP1/2 慢上传和256 KiB边界、断开/trailers；正文差异仅允许 usage 参数；全字节切片 JSON/SSE、工具、多候选、EOS/End与资源释放 | 实现及本地子项通过，完整门槛待验收 |
 | G3 发送/入库/统计衔接 | Observer、Consumer、usage-worker 研发 | Kafka黑洞/watchdog；Stream Load确认丢失；逐步崩溃/rebalance；两事件重放、跨日期身份冲突、证据过期、Doris通知/凭据失败、未知schema暂停；查询版本变化、发布中断、月份触发恢复和发布者保护 | 采集子项本地通过，完整统计衔接待实现与验收 |
-| G4 性能和数据质量 | 测试、SRE | 峰值两倍、24小时、10分钟SSE；额外首包P99≤10ms；明细≤60s；10并发查询P95≤3s；独立同口径分母与全日/故障窗口指标 | 待真实环境验收 |
-| G5 灰度与回退 | SRE、发布负责人 | 真实生效配置、canary流量与告警、disabled回退/必要移除patch、旧代限时释放、回退后Auth仍生效 | 待真实环境验收 |
+| G4 性能和数据质量 | 测试、SRE | 峰值两倍、24小时、10分钟SSE；额外首包P99≤10ms；明细≤60s；10并发查询P95≤3s；独立同口径分母与全日/故障窗口指标 | 待目标环境验收 |
+| G5 灰度与回退 | SRE、发布负责人 | 真实生效配置、canary流量与告警、disabled回退/必要移除patch、旧代限时释放、回退后Auth仍生效 | 待目标环境验收 |
 
 G0/G1 未通过不得进入网关灰度；G2/G3 未通过不得扩大采集；G4/G5 未通过不得宣布生产验收。设计阶段不伪造集群地址、镜像 digest、容量或测试报告；SDK PoC 失败须记录事实重新评审方案。
 
@@ -130,6 +174,8 @@ python -m unittest discover -s tests -p "test_collection_contracts.py" -v
 python scripts/validate_collection_contracts.py --config configs/gateway-observer.example.json
 ~~~
 
-部署渲染后加 --release 校验占位值；它不自动核查运行时 namespace/pod-name 或网关生效配置。单个 Kafka 事件使用 --event FILE --key UUID，消费入口再提供 --now-ms UTC_UNIX_MS 检查365日保留和未来时间。合成历史样例不传当前时间，避免将静态协议样例误当当前可消费数据。
+部署渲染后加 --release 校验占位值；它不自动核查运行时 namespace/pod-name 或网关生效配置。单个 Kafka 事件使用 --event FILE --key UUID，消费入口再提供 --now-ms UTC_UNIX_MS 检查365日保留和未来时间。
+
+合成历史样例不传当前时间，避免将静态协议样例误当当前可消费数据。
 
 离线脚本本身只做 proto 字段号及文档一致性检查，不代替编译或数据库验证。现已完成真实本地 Envoy/Kafka/Doris 联调，并于 2026-10-15 补充本地 Kubernetes 1.22.17 / Istio 1.13.5 的双副本 Observer、远程 Wasm、强制 mTLS、过滤器顺序及合成请求入库验证，详见[验证记录](../verification/gateway-collection-verification.md)。这不代表生产完整 G0–G5 已通过。

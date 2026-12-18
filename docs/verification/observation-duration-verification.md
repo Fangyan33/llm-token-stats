@@ -1,6 +1,6 @@
 # 采集时长默认 30 分钟、最大 1 小时
 
-日期：2026-11-12。只通过 Wasm 配置采集时长，Observer 保留独立的固定清理兜底。
+2026-11-12 验证了观察超时后的资源释放。采集时长只在 Wasm 中配置。Observer 另设固定清理期限，防止观察记录一直占用资源。
 
 ## 配置与行为
 
@@ -11,13 +11,15 @@
 | 正常结束、取消、传输失败 | 提前清理，不等待固定期限 |
 | 单个观察到期 | 停止该观察，业务继续；不关闭承载其他观察的共享传输 |
 
-Wasm 从请求头进入开始计时，包含输入上传、上游等待和流式响应。Observer 从处理 Start 后开始其固定期限，防止没有 End/Cancel 的观察在仍然存活的共享流中永久占用额度。单观察不新增永久协程或 ticker。
+Wasm 从收到请求头开始计时，计入上传请求、等待上游和接收流式响应的时间。Observer 从处理 Start 后独立计时。即使共享流仍然存活，且一直收不到 End 或 Cancel，超时后也会清理这次观察。每次观察无需单独创建常驻协程或 ticker。
 
 ACK/结束确认的 2 秒上限、16 KiB 分片、8 MiB 累计响应、Pod 观察及字节额度保持原有约束。实际长流会增加同时存活的业务连接和观察状态；本次不据时限调整推断额外 RSS 已满足 2048 MiB，也不替代既定容量验收。
 
 ## 升级顺序
 
-旧 Observer ConfigMap 必须删除 `max_observation_ms`，新版本严格拒绝这一未知字段。先更新配置和 Observer 并等待就绪，再更新 Wasm 及 EnvoyFilter，以免仍运行旧版的 Observer 提前在约 10 分钟关闭观察。生产示例和 `make package` 渲染配置已移除该字段，Wasm 示例、本地 Envoy、Schema、组件说明及制品 README 已同步。
+旧 Observer ConfigMap 必须删除 `max_observation_ms`，新版本严格拒绝这一未知字段。先更新配置和 Observer 并等待就绪，再更新 Wasm 及 EnvoyFilter，以免仍运行旧版的 Observer 提前在约 10 分钟关闭观察。
+
+生产示例和 `make package` 渲染配置已移除该字段，Wasm 示例、本地 Envoy、Schema、组件说明及制品 README 已同步。
 
 现有 `dist/llm-token-stats-package-575ee9db2b59` 是此前构建的制品，不包含本次修改。本轮没有发布或部署远端生产环境。
 
@@ -31,4 +33,6 @@ ACK/结束确认的 2 秒上限、16 KiB 分片、8 MiB 累计响应、Pod 观�
 
 单元测试中的长时边界使用虚拟时钟或模拟观察年龄，没有真实等待 30 分钟或 1 小时，也未执行对应时长的容量负载。完整 Kubernetes 回归使用实际短流量；不得将其或边界测试称为一小时容量验收。VM 崩溃、Envoy 进程故障及生产资源组合未获穷尽验证，不将 fail_open 开关等同于全阶段保证。
 
-本地原始日志保存在 `.tmp/observation-duration/`，包括完整单元/竞态日志、Wasm 构建与 Kubernetes 日志、专项边界回归及打包模板启动日志。Wasm SHA-256：`db4a6c50f8ec3cf24fb427f2b62f5fca270421fa78cc1b890831d358cd1550f6`。
+本地原始日志保存在 `.tmp/observation-duration/`，包括完整单元/竞态日志、Wasm 构建与 Kubernetes 日志、专项边界回归及打包模板启动日志。
+
+Wasm SHA-256：`db4a6c50f8ec3cf24fb427f2b62f5fca270421fa78cc1b890831d358cd1550f6`。

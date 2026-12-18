@@ -1,11 +1,11 @@
 # 请求级 TTFT 与 TPOT 实现
 
-状态为已实现。行为及契约见[功能规格](../request-performance.md)。
+功能已实现。对外行为和数据格式见[功能规格](../request-performance.md)。
 
 ## 从回调时间到明细视图
 
-- [Wasm 正文回调](../../../plugins/gateway-observer/main.go) 在拆片前取一次微秒偏移，写入同批回调产生的 `BodyChunk`。Observer 在将该片交给 SSE 解析器前设置其时间。
-- [Chat Completions 解析器](../../../internal/adapters/chatcompletions/timing.go) 用完整 SSE 事件的结束片段时间识别有效生成内容。只保留首末两个偏移及时间失效标记。
+- [Wasm 正文回调](../../../plugins/gateway-observer/main.go) 在分片前计算距收到请求头已经过去多少微秒。同一次回调产生的所有 `BodyChunk` 共用这个值。Observer 先设置片段时间，再把片段交给 SSE 解析器。
+- [Chat Completions 解析器](../../../internal/adapters/chatcompletions/timing.go) 若发现有效生成内容，就以该 SSE 事件最后一个片段的时间为准。只保留首次和末次有效输出的时间偏移，以及时间是否失效的标记。
 - [事件类型](../../../internal/events/) 只在结果事件保存时间事实，[Doris 初始化 SQL](../../../migrations/doris/metering/001_init.sql) 计算明细视图列，并按请求级冲突状态投影到请求视图。
 
 ```text

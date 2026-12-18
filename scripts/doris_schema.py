@@ -23,11 +23,11 @@ NOTES = {
     'observer_ingest_rejections': ('Observer', '运维诊断', '一条来源卷记录和摘要',
                                    '按北京时间落盘日期 record_date 动态日分区，按 observer_source_id 分 8 桶。Doris 按动态分区起点 -400 天淘汰旧分区',
                                    '已实现', '保留拒绝原因及摘要。'),
-    'observer_batch_receipts': ('Observer', '本地积压恢复及回收', '一个来源卷的冻结批次',
+    'observer_batch_receipts': ('Observer', '本地积压恢复及回收', '一个持久卷上已确定范围的批次',
                                '按来源卷分 4 桶，长期保留', '已实现', '确认批次的原始事件或拒绝记录、冲突标记及日期通知已可见。'),
-    'events_raw': ('Consumer 或直写 Observer', '冲突核验、明细视图、统计投影', '一条规范事件内容变体',
+    'events_raw': ('Consumer 或直写 Observer', '冲突核验、明细视图、统计投影', '一个事件的一种内容版本',
                    '北京时间请求日期动态分区，保留前 12 个完整月加当月，由 Worker 按月首清理；按观察 ID 分 16 桶',
-                   '已实现', '开始事件与结果事件共用 observation_id。Unique Key 使同内容重放幂等，payload_hash 使不同内容保留。'
+                   '已实现', '开始事件与结果事件共用 observation_id。Unique Key 使重复写入相同内容时只保留一份。内容不同的版本通过 payload_hash 区分。'
                    '两种投递模式均将 ingested_at 写为批次冻结时间。Kafka 模式填写 Kafka 坐标，直写模式填写 Observer 来源卷和本地记录 ID。'
                    '启用请求正文字段选择后，request_started 中选中的字段保存为 request_body，并随规范事件保存在 event_json。无有效项的事件及添加该列前的历史行的 request_body 为 NULL。'),
     'request_conflict_ids': ('Consumer 或直写 Observer 批次处理及 Consumer 补偿巡检', 'requests、request_statistics、usage_effective', '一个存在冲突的观察请求',
@@ -35,23 +35,23 @@ NOTES = {
                              '原始冲突证据过期后仍隔离请求，防止剩余变体重新进入有效统计。'),
     'ingest_rejections': ('Consumer', '运维诊断及消费核验', '一个 Kafka 坐标和原始内容摘要',
                          '按北京时间 Kafka 消息日期动态日分区，按 topic/分区分 8 桶。Worker 按月首清理，保留前 12 个完整月加当月', '已实现',
-                         '永久非法消息确认诊断写入后才能越过；未知 schema 会暂停分区，不按普通拒收跳过。原始消息不落库。'),
+                         '对于确定不合法的消息，Consumer 必须先确认诊断记录已写入，才能跳过该消息；未知 schema 会暂停分区，不按普通拒收跳过。原始消息不落库。'),
     'summary_dirty_notifications': ('Consumer、直写 Observer、初始化任务', 'usage-worker', '某日期的一条幂等重算通知',
                                     '按日期/通知 ID 分 4 桶；独立于原始分区保留，当前不自动清理', '已实现',
                                     '新增事件、冲突、初始化或修复触发重算。通知不是用量增量，也不是已消费布尔位；Worker 仅确认成功任务捕获的通知集合。'),
-    'consumer_batch_receipts': ('拥有对应分区的 Consumer', 'Consumer 恢复、水位巡检及汇总覆盖核验', '一个冻结 Kafka 批次及其通知集合凭据',
+    'consumer_batch_receipts': ('拥有对应分区的 Consumer', 'Consumer 恢复、水位巡检及汇总覆盖核验', '一个 Kafka 批次及其对应的通知集合',
                                '按 topic/分区分 4 桶；当前不自动清理', '已实现',
                                '原始/拒收、冲突、日期通知和本凭据全部确认可见后才提交 Kafka offset。凭据可能领先于提交，MAX(next_offset) 不能证明连续覆盖。'),
-    'consumer_partition_origins': ('Consumer 分区初始化或显式接管', 'Consumer 恢复及连续水位巡检', '消费组/分区的一份可信起点事实',
+    'consumer_partition_origins': ('Consumer 分区初始化或显式接管', 'Consumer 恢复及连续水位巡检', '一个消费组在某个分区的可信起点',
                                   '按 topic/分区分 4 桶；独立保留，当前不自动清理', '已实现',
                                   '新组登记最早可用位置，已有组缺可信起点需显式接管；保留多份不兼容起点并阻塞处理，不做最后写入覆盖。'),
-    'consumer_partition_gaps': ('Consumer', 'Consumer 恢复、运维及覆盖核验', '消费组/分区的一条缺口事实',
+    'consumer_partition_gaps': ('Consumer', 'Consumer 恢复、运维及覆盖核验', '一个消费组在某个分区的缺口区间',
                                '按 topic/分区分 4 桶；独立保留，当前不自动清理', '已实现',
                                '记录例如 Kafka 保留期导致的缺口。默认暂停，显式恢复位置必须符合恢复约定；恢复后仍保留历史缺口证据。'),
     'event_conflicts': ('逻辑视图，无独立写入', 'event_details、冲突诊断', '同一观察请求和事件 ID 的冲突组',
                         '跨全部在线日期分区查询，无物理存储', '已实现',
                         '按观察请求和事件 ID 分组，只返回内容变体行数大于 1 的事件，并列出摘要。'),
-    'event_details': ('逻辑视图，无独立写入', '明细查询、requests', '一个无同事件内容冲突的事件',
+    'event_details': ('逻辑视图，无独立写入', '明细查询、requests', '一条内容无冲突的事件',
                       '无物理存储，继承基础表在线范围', '已实现',
                       '直接从 events_raw 排除同事件内容冲突并投影业务字段，按网关时间事实派生 TTFT/TPOT；请求级冲突还需通过 requests 判断。'),
     'requests': ('逻辑视图，无独立写入', '请求诊断', '一个观察请求，跨在线日期聚合',
@@ -63,7 +63,7 @@ NOTES = {
                         '符合条件的响应即使缺少结束标记也会入选。存在冲突的响应在标记写入前可能暂时可见。'),
     'request_statistics': ('逻辑视图，无独立写入', '请求诊断', '日期加观察请求 ID', '继承原始日分区范围', '已实现',
                            '按日期和 observation_id 合并开始与结果事件，保留未知归属。输入和输出 token 及其来源均取结果事件。'
-                           'statistics_usage_eligible 和 has_conflict 用于请求诊断。下表 has_conflict 的字段注释沿用旧汇总口径。'
+                           'statistics_usage_eligible 和 has_conflict 用于请求诊断。'
                            '当前日汇总通过 usage_effective 按持久冲突标记排除响应。'),
     'usage_daily_mv': ('usage-worker 显式刷新', '日统计查询、usage_monthly_mv', '北京时间日期加九个统计维度',
                        '按 request_date 日分区，按 customer_id、api_key_id、service_id 分 8 桶，保留前 12 个完整北京时间月加当月',
@@ -76,16 +76,16 @@ NOTES = {
                          '已实现，生产验收待完成',
                          '按月首和相同九个维度累加日物化视图的指标，当前月累计到昨日。三个名称从日结果按 MAX 带出，全部未知仍为 NULL。'),
     'summary_mv_refresh_runs': ('usage-worker', '任务恢复及通知确认', '统计期加刷新 UUID', '按 period_type 分 4 桶，独立于原始分区保留', '已实现', '提交前持久化恢复信息，成功须匹配 Doris 任务 ID 及完成分区。'),
-    'summary_mv_refresh_inputs': ('usage-worker', '通知确认', '日期加刷新 UUID 加通知 ID', '按 stat_date 分 4 桶，独立于原始分区保留', '已实现', '仅确认关联 SUCCEEDED 任务的精确输入。新通知留给下轮。'),
+    'summary_mv_refresh_inputs': ('usage-worker', '通知确认', '日期加刷新 UUID 加通知 ID', '按 stat_date 分 4 桶，独立于原始分区保留', '已实现', '仅当任务状态为 SUCCEEDED 时，才确认该任务读取的通知。新通知留给下轮。'),
     'summary_mv_refresh_state': ('usage-worker', '查询覆盖和任务状态', '统计期', '按 period_type 分 4 桶，保留最新成功版本、覆盖范围和月依赖的日版本', '已实现', '分别记录覆盖缺口、待生成、过期和刷新成功的空结果。空结果表示该期没有有效用量记录。')
 }
 
 VIEW_PURPOSES = {
-    'event_conflicts': '同一观察请求及事件 ID 的内容冲突诊断',
-    'event_details': '事件业务字段明细投影',
-    'requests': '跨在线日期合并开始与结果事件的请求级诊断投影',
+    'event_conflicts': '列出同一观察中内容有冲突的事件及其摘要',
+    'event_details': '查看各事件的业务字段及响应耗时',
+    'requests': '跨日期合并开始和结果事件，按请求排查冲突',
     'usage_effective': '输入与输出 token 均已知的响应用量明细',
-    'request_statistics': '按北京时间请求日期组织的请求诊断投影',
+    'request_statistics': '按北京时间的请求日期检查用量来源和冲突',
 }
 
 
@@ -250,17 +250,18 @@ def document(relations, live):
     mv_count = sum(r['kind'] == 'MATERIALIZED VIEW' for r in relations.values())
     view_columns = sum(len(r['columns']) for r in relations.values() if r['kind'] == 'VIEW')
     out = ['# Doris 数据库表与字段说明', '',
-           '本文描述当前唯一采集模型，面向开发、运维和数据使用者。实体表的类型、键、说明来自仓库 DDL；视图类型及可空性按 SQL 和既有类型推导，需在目标 Doris 4.1.3 核验。整数显示宽度和 DECIMALV3 名称归一化为 SQL 类型。', '',
-           f'覆盖 {table_count} 张实体表、{table_columns} 个实体字段，以及 {view_count} 个逻辑视图、{view_columns} 个逻辑视图字段，以及 {mv_count} 个异步物化视图。本地 Consumer 与直写 Observer 均可写入 metering_development。新库从初始化脚本创建，存量库可执行对应的独立升级脚本。', '',
+           '查单次请求时先看 `requests`，排查事件内容时看 `event_details` 和 `event_conflicts`。核对日、月用量请从 `usage_effective` 入手，再对照 `usage_daily_mv` 和 `usage_monthly_mv`。', '',
+           f'本手册列出 {table_count} 张实体表（{table_columns} 个字段）、{view_count} 个逻辑视图（{view_columns} 个字段）和 {mv_count} 个异步物化视图。实体表的类型和键来自初始化 SQL，视图的字段类型和可空性以 Doris 4.1.3 元数据为准。文档统一了整数显示宽度和 DECIMALV3 的写法。', '',
+           '本地 Consumer 和直写模式下的 Observer 均可写入 `metering_development`。新库与已有库的操作步骤见[初始化与文档再生成](#初始化与文档再生成)。', '',
            '## 使用口径', '',
-           '- 一个观察请求最多包含 request_started、usage_observed 两类事件；查询调用量按 observation_id 统计，不能按事件行数统计。logical_request_id 保存可空、可重复的客户端 ID，x_request_id 保存网关可见的 X-Request-Id。',
-           '- 原始用量 NULL 表示未知，0 表示已知零。缓存、推理子项已包含在对应的输入或输出 token 总量中。请求开始事件的输入 token 估算用于诊断，日/月汇总以 usage_effective 的响应记录为准。',
-           '- Observer 支持 HTTP/HTTPS 归属查询，环境仅接受 prd/stg/dev；ID 与服务、供应商和客户名称作为请求快照保存。默认缓存成功结果 30 分钟，瞬时故障最多再沿用 15 分钟并保持 mapped；明确错误作废旧值。名称可能来自缓存，历史记录不补写；空 URI 或无可用结果侧为 NULL。',
-           '- 采集范围由 Wasm 的 accepted_request_hosts 统一筛选；无效或不匹配的 Host 不产生观察事件，Observer / Consumer 不做服务或 Host 白名单过滤，历史诊断仍按原契约保存。',
-           '- 观察取消后保留已完成的单侧归属，未返回侧在原查询截止时间复核旧值回退资格；无法回退时标为 lookup_timeout，快照冻结后不接受迟到回写。',
-           '- 业务日期按北京时间；*_at_ms 为标准 Unix 毫秒，数值不作时区偏移，*_elapsed_us 为相对网关请求头的微秒耗时，ttft_ms/tpot_ms 是视图派生毫秒值；DATETIME(3) 是北京时间审计时间。offset 仅在同一 topic/分区比较，first/last 包含，next 不包含。',
-           '- Unique Key 是 Doris 幂等键。下述关系是应用逻辑关联，没有声明数据库外键。协调表不是数据库锁，也不使 Kafka/Doris 成为分布式事务。',
-           '- usage-worker 已实现 T+1 日/月物化视图刷新、恢复及自然月清理；统计 HTTP API 尚未实现。本地测试不代表生产验收。', '',
+           '- **请求数**按 `observation_id` 去重。一次观察可能同时产生 `request_started` 和 `usage_observed`，按事件行数统计会重复计数。`logical_request_id` 来自客户端，允许缺失或重复。`x_request_id` 是网关看到的 X-Request-Id。',
+           '- **用量**以响应为准。`NULL` 表示未知，`0` 表示已知为零。输入总量已包含缓存用量，输出总量已包含推理用量。请求开始时的输入估算仅供诊断，日、月汇总读取 `usage_effective`。',
+           '- **采集范围**由 Wasm 的 `accepted_request_hosts` 决定。Host 无效或未匹配时不产生事件。Observer 和 Consumer 不再按服务或 Host 筛选，已有诊断记录保持原样。',
+           '- **归属**由 Observer 通过 HTTP/HTTPS 查询，环境限于 prd、stg、dev。服务、供应商和客户的 ID 及名称按请求保存，历史数据不回填。未配置 URI 或查询无可用结果时，对应字段为 `NULL`。',
+           '- **缓存**默认保留成功结果 30 分钟。遇到瞬时故障时最多再用 15 分钟，状态仍为 `mapped`。明确的错误会使旧值失效。观察取消时保留已返回的结果。其余查询到原截止时间再检查旧值，无法复用时记为 `lookup_timeout`。迟到结果不会改写事件。',
+           '- **时间**按北京时间划分业务日期。`*_at_ms` 是 Unix 毫秒时间戳，无需加 8 小时。`*_elapsed_us` 从网关收到请求头开始计时，单位为微秒。视图计算的 `ttft_ms` 和 `tpot_ms` 以毫秒为单位。`DATETIME(3)` 记录北京时间的审计时间。',
+           '- **消费进度**只能在同一 topic 的同一分区内比较。区间包含 first 和 last，不含 next。Doris 依靠 Unique Key 去重。表间关联由应用维护，未声明外键。协调表不提供数据库锁或 Kafka 与 Doris 之间的分布式事务。',
+           '- **汇总**由 `usage-worker` 在次日刷新。它也负责任务恢复和按自然月清理。统计 HTTP API 尚未实现，生产环境仍需单独验收。', '',
            '## 表与视图总览', '', '| 名称 | 类型 | 作用 | 实现状态 |', '| --- | --- | --- | --- |']
     for name, relation in relations.items():
         out.append('| [' + name + '](#' + name + ') | ' + ('实体表' if relation['kind'] == 'TABLE' else ('异步物化视图' if relation['kind'] == 'MATERIALIZED VIEW' else '逻辑视图')) + ' | ' + cell(relation['purpose']) + ' | ' + NOTES[name][4] + ' |')

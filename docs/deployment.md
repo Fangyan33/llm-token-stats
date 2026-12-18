@@ -1,5 +1,17 @@
 # AI 网关构建、发布与源码部署
 
+## 重要修复｜2026-12-12 Observer 断流后网关段错误和请求超时
+
+旧版采集 Wasm 在 Observer 异常退出后可能导致网关请求超时，后续配置更新还可能触发 Envoy 段错误。修复版在 Kubernetes 1.22.17、Istio 1.13.5 原版控制面和数据面上完成单插件故障注入，192 个 SSE 请求全部通过，网关零重启。双插件场景仍需单独验收。
+
+**升级前先确认旧网关是否经历过断流。** 如果发生过断流或无法确认，热更新可能触发旧上下文清理。建议按以下顺序操作。
+
+1. 在独立网关验证新版 Wasm。
+2. 将流量切出旧实例，等待现有请求结束后再替换实例。
+3. 发布时同步更新 Observer 提供的 Wasm 和 EnvoyFilter 中的摘要。
+
+详见[故障复现、修复原理与上线注意事项](verification/observer-stream-disconnect.md)。
+
 使用 `make package DEPLOY_MODE=envoy` 生成[独立 Envoy 推理池](standalone-deployment.md)制品。后文介绍默认的 `DEPLOY_MODE=istio`。
 
 Istio 发行包提供用量采集和可选的并发限流。目标网关、业务路由和鉴权由 Istio 环境提供。部署步骤见[离线包部署手册](offline-deployment.md)。

@@ -225,3 +225,31 @@ func TestFailedNativeCancelRetainsCreditsUntilRelease(t *testing.T) {
 		t.Fatal("successful retry did not release credits")
 	}
 }
+
+func TestRemoteCloseRemovesHostStreamBeforeReuse(t *testing.T) {
+	for _, status := range []uint32{0, 13, 14} {
+		t.Run(strconv.Itoa(int(status)), func(t *testing.T) {
+			h, r := testHostAndRoot(t, "", func(c map[string]any) {
+				c["transport_streams_per_worker"] = 1
+			}, "test", "gateway")
+			id := selectedRequest(h)
+			h.Tick()
+			c := r.states[1].ch
+			call := proxytest.GrpcCalls()[0]
+			proxytest.EmitGrpcClose(r.id, call.Token, status)
+			if !call.Cancelled || c.token != 0 || len(r.states) != 0 || r.inflight != 0 || r.messages != 0 {
+				t.Fatal("remote close left host handle or pending observation")
+			}
+			if h.CallOnResponseBody(id, []byte("ok"), true) != types.ActionContinue {
+				t.Fatal("remote close blocked business")
+			}
+			c.retryAt = time.Now().Add(-time.Second)
+			selectedRequest(h)
+			token := c.token
+			proxytest.EmitGrpcClose(r.id, call.Token, status)
+			if token == 0 || token == call.Token || c.token != token || len(r.states) != 1 {
+				t.Fatal("stale close affected replacement stream")
+			}
+		})
+	}
+}

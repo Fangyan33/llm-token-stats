@@ -1,6 +1,6 @@
 # T+1 异步用量汇总验证记录
 
-日期：2026-10-28。环境：本地 Docker Compose，Apache Doris all-in-one 4.1.3；统计日期按 UTC。本记录区分代码检查、真实本地联调、静态清单检查与生产验收。
+2026-10-28 在本地 Docker Compose 环境中使用 Apache Doris all-in-one 4.1.3 验证日、月汇总。**本次按 UTC 统计日期**，后续时区变更见[北京时间日历验证](beijing-calendar-verification.md)。下文分别记录代码检查、本地联调、静态清单检查和待完成的生产验收。
 
 ## 实现交付
 
@@ -8,7 +8,7 @@
 - 手动指定分区刷新，严格只计算已结束日期；昨日及历史通知独立调度。
 - `usage_eligible` 不再依赖客户身份；历史在投影中按当前质量重算，原始 JSON/摘要不变。
 - 保留前 12 个完整自然月＋当月；Doris 预建日分区，Worker 按月首清理。
-- 输入集合、Doris 任务 ID、日版本和月依赖向量持久化；确认丢失、历史缺失和零行结果可恢复。
+- 系统保存任务输入、Doris 任务 ID、每日结果版本和每月依赖的日版本。即使确认消息丢失、任务历史缺失或查询返回零行，也可以恢复处理。
 - 单机文件锁、K8s Lease 与保守接管。当前镜像无法证明多 FE 全部 SQL 已结束时拒绝自动接管；不得把 Lease 超时当作强制 fencing。
 - 交付配置、镜像、CronJob/Lease/RBAC、SQL 查询、当前模型迁移和离线包。
 
@@ -31,7 +31,9 @@
 
 ## 产物与运行
 
-本次最终包位于 `dist/async-summary-package-final/`，包含已渲染的 `k8s/50-usage-worker.yaml`、001/002/003 最终初始化 SQL、三应用镜像、根 EnvoyFilter、manifest 和 SHA256SUMS。包为单节点开发验证配置，默认任务时间 01:00 UTC，控制面时区须核对为 UTC。
+本次最终包位于 `dist/async-summary-package-final/`，包含已渲染的 `k8s/50-usage-worker.yaml`、001/002/003 最终初始化 SQL、三应用镜像、根 EnvoyFilter、manifest 和 SHA256SUMS。
+
+包为单节点开发验证配置，默认任务时间 01:00 UTC，控制面时区须核对为 UTC。
 
 运行前必须把 collection_start_date 设为实际采集开始日期；示例/本次包中的 2026-10-28 仅表示新环境起点，不能用于声称已有历史完整覆盖。CLI 及回填操作见 [调度说明](../doris-summary-coordination.md)。
 

@@ -1,10 +1,12 @@
 # Service 端口并发限流设计
 
-Counter Service 支持按 Service 端口管理并发额度。空 API Key 规则定义共享池，非空 API Key 规则定义独立池。每条规则可以按东八区时间设置独立的每日时段。
+Counter Service 为每个 Service 端口分别管理并发额度。规则中 API Key 为空时，匹配该规则的请求共享一个并发池。指定 API Key 时，该 Key 使用独立的并发池。每条规则都可以按东八区时间单独设置每天的生效时段。
 
 ## 1. 计量范围
 
-网关先按限流插件自身的 `accepted_request_hosts` 匹配请求 `:authority`。匹配规则与采集插件相同，两份名单可独立配置。省略或空名单直接转发；`["*"]` 匹配所有合法 DNS 域名。命中后从单值 Authorization 通过 `pkg/credentials.Bearer` 提取 API Key，缺失或格式无效使用空 Key。
+网关先按限流插件自身的 `accepted_request_hosts` 匹配请求 `:authority`。匹配规则与采集插件相同，两份名单可独立配置。省略或空名单直接转发；`["*"]` 匹配所有合法 DNS 域名。
+
+匹配成功后，插件按 `api_key_header` 配置的顺序查找 API Key。对单值 Authorization，使用 `pkg/credentials.Bearer` 去掉 Bearer 前缀。其他请求头直接取值。未取得有效凭据时使用空 Key。
 
 每个 Kubernetes Service 端口单独分配额度，身份由命名空间、Service 名称和 Service 端口共同确定。例如，`ai/inference:8000` 和 `ai/inference:9000` 各有自己的共享池和独立池。
 
@@ -100,9 +102,13 @@ Counter Service 支持按 Service 端口管理并发额度。空 API Key 规则�
 {"active":true,"max_concurrent":10,"current_count":3,"remaining":7}
 ```
 
-`current_count` 只统计到期时间严格晚于 Redis 当前时间的租约，不直接使用 ZCARD。规则禁用、时段外或不存在时仍返回真实占用，`active=false`，`max_concurrent`、`remaining` 为 null。续约沿原池进行，故非活动池也可能存在占用。`remaining=max(0,max_concurrent-current_count)`；降额后允许占用大于新上限。查询不申请或释放租约，失败返回 503。
+`current_count` 只统计到期时间严格晚于 Redis 当前时间的租约，不直接使用 ZCARD。规则禁用、时段外或不存在时仍返回真实占用，`active=false`，`max_concurrent`、`remaining` 为 null。续约沿原池进行，故非活动池也可能存在占用。
 
-写入成功统一返回 `200 {"status":"ok"}`，删除返回 `200 {"status":"deleted"}`。查询、删除通过 query 指定相同身份，缺摘要不隐式选择共享池；列表为 `configs/cursor`，结束游标为字符串 `"0"`。没有 ETag 或规则历史。旧 `/config`、`/configs` 和明文 Key 管理格式不再支持；规则及租约使用新 `rl:conn:v2:` 键空间，旧规则不迁移。
+`remaining=max(0,max_concurrent-current_count)`；降额后允许占用大于新上限。查询不申请或释放租约，失败返回 503。
+
+写入成功统一返回 `200 {"status":"ok"}`，删除返回 `200 {"status":"deleted"}`。查询、删除通过 query 指定相同身份，缺摘要不隐式选择共享池；列表为 `configs/cursor`，结束游标为字符串 `"0"`。没有 ETag 或规则历史。
+
+旧 `/config`、`/configs` 和明文 Key 管理格式不再支持；规则及租约使用新 `rl:conn:v2:` 键空间，旧规则不迁移。
 
 ## 3. 请求准入与租约
 
@@ -121,7 +127,9 @@ Counter Service 以收到本次申请的时刻为准，按东八区（UTC+08:00�
 
 以上述两条分时规则为例，13:00 时 A 已占满两个独立槽，其他请求已占九个共享槽，A 的下一次申请可取得最后一个共享槽。18:00 整共享上限降为 4。此时若共享池仍有七个请求，七个请求都可继续续约，直到占用数降到三个，才可再发放一个共享槽。20:00 整 A 的独立窗口结束，A 的新请求直接争用共享槽。
 
-业务链路沿用 fail-open 约定。只有 Counter Service 返回有效的 `HTTP 200`、`allowed=false` 且 `reason=limit_exceeded` 时，插件才按策略拒绝，默认返回 429。Redis 查询失败、申请超时或响应非法时放行业务；暂停请求须有独立的超时恢复，恢复后忽略迟到的拒绝。续约和释放故障不得中断业务流。
+业务链路沿用 fail-open 约定。只有 Counter Service 返回有效的 `HTTP 200`、`allowed=false` 且 `reason=limit_exceeded` 时，插件才按策略拒绝，默认返回 429。
+
+Redis 查询失败、申请超时或响应非法时放行业务；暂停请求须有独立的超时恢复，恢复后忽略迟到的拒绝。续约和释放故障不得中断业务流。
 
 ## 4. 配置依赖与启动检查
 

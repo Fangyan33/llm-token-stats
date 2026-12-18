@@ -1,12 +1,20 @@
 # 通过第三方 API 解析服务、供应商与客户归属的实现计划
 
-> 历史资料。保留当时的设计、命令和结果，当前入口见[功能规格](../../spec/README.md)。
+> 本文已归档。下文的命令、默认值和验证结果对应当时的版本。当前行为请查阅[功能规格](../../spec/README.md)。
 
-迁移整理说明（2026-10-28）：本文保留归属功能实施记录；其中旧迁移编号、日/月实体表及补列流程已由最终初始化结构替代。当前执行顺序和对象清单以[数据库初始化说明](../../../deploy/doris/README.md)及[数据库字典](../../doris-database-schema.md)为准。
+**数据库迁移提示（2026-10-28）**
 
-修订日期：2026-10-23。状态：P0–P7 的占位链路、HTTP 查询、请求头认证、prd/stg/dev 环境枚举、名称快照持久化，以及响应包装、数值字符串错误码、responseMsg 脱敏日志和实例内结果缓存均已实现；401/403 在响应头确认时撤销旧值及未定稿候选。本地验证结果见第 8 节和验证记录。功能尚未上线，生产第三方地址、凭据及完整 G0–G5 尚待真实环境验收。
+新库可直接创建完整结构。下文的迁移编号、日/月实体表和补列步骤仅供追溯。当前执行顺序和对象清单以[数据库初始化说明](../../../deploy/doris/README.md)及[数据库字典](../../doris-database-schema.md)为准。
 
-Observer 在配置非空 HTTP/HTTPS URI 后启用真实 POST JSON 查询，使用独立的 x-remote-data 凭据；空 URI 继续返回 lookup_not_implemented。service_name、provider_name、customer_name 与 ID 一起冻结，经 Kafka、Consumer 写入 Doris 独立列及 event_json。环境仅接受 prd/stg/dev，不接受旧值或别名；不回填既有事件。业务 api_key 仍固定来自 Authorization: Bearer。
+截至 2026-10-23，P0–P7 的占位链路、HTTP 查询、请求头认证、prd/stg/dev 环境枚举、名称快照持久化，以及响应包装、数值字符串错误码、responseMsg 脱敏日志和实例内结果缓存均已实现；401/403 在响应头确认时撤销旧值及未定稿候选。本地验证结果见第 8 节和验证记录。
+
+功能尚未上线，生产第三方地址、凭据及完整 G0–G5 尚待目标环境验收。
+
+Observer 在配置非空 HTTP/HTTPS URI 后启用真实 POST JSON 查询，使用独立的 x-remote-data 凭据；空 URI 继续返回 lookup_not_implemented。
+
+service_name、provider_name、customer_name 与 ID 一起冻结，经 Kafka、Consumer 写入 Doris 独立列及 event_json。
+
+环境仅接受 prd/stg/dev，不接受旧值或别名；不回填既有事件。业务 api_key 仍固定来自 Authorization: Bearer。
 
 依据：[采集组件实现计划](gateway-collection-implementation.md)、[采集开发方案](../../spec/gateway-collection.md)、[Kafka 事件接入说明](../../kafka-event-integration-guide.md)、[日/月汇总设计](../../spec/daily-monthly-summary-design.md)。
 
@@ -19,9 +27,11 @@ Observer 在配置非空 HTTP/HTTPS URI 后启用真实 POST JSON 查询，使�
 
 三个名称须保存为请求发生时的归属快照，经 Observer → Kafka → Consumer 写入 Doris 明细，供后续查询使用。保存与查询规则见第 6.4 节。
 
-集群名称和部署环境由 Observer 配置固定，不能从业务请求或 Wasm 覆盖；两个 API 的 URI 配置项分别保留在 Observer 中，允许留空；非空时按第 4 节启用 HTTP 查询。部署环境仅接受 `prd`、`stg`、`dev`，分别对应生产、预发布、开发，不接受旧值或别名；当前实现与目标的切换边界见第 4.4 节。移除先前计划中的 PostgreSQL 查询、连接池、SQL/视图适配、完整目录刷新、PG Secret 和 PG fixture，不实现数据库回退路径。
+集群名称和部署环境由 Observer 配置固定，不能从业务请求或 Wasm 覆盖；两个 API 的 URI 配置项分别保留在 Observer 中，允许留空；非空时按第 4 节启用 HTTP 查询。
 
-彻底删除客户下属应用维度 application_id，包括协议字段、代码类型、身份校验、配置、数据库列、汇总分组和 Auth 应用层级。Wasm 不再上报 api_key_id、customer_id 或完整身份状态；Observer 以客户 API 返回的两项 ID 为准，不使用客户端自报 ID 或残留鉴权元数据补值。
+部署环境仅接受 `prd`、`stg`、`dev`，分别对应生产、预发布、开发，不接受旧值或别名；当前实现与目标的切换边界见第 4.4 节。移除先前计划中的 PostgreSQL 查询、连接池、SQL/视图适配、完整目录刷新、PG Secret 和 PG fixture，不实现数据库回退路径。
+
+彻底删除客户下属应用维度 application_id，包括协议字段、代码类型、身份校验、配置、数据库列、汇总分组和 Auth 应用层级。Wasm 不再上报 api_key_id、customer_id 或完整身份状态；Observer 以客户 API 返回的两项 ID 为准，不使用客户端自行上报 ID 或残留鉴权元数据补值。
 
 已确认的边界：
 
@@ -33,7 +43,9 @@ Observer 在配置非空 HTTP/HTTPS URI 后启用真实 POST JSON 查询，使�
 - 只维护一套事件及配置契约，直接更新当前 schema、样例和摘要；开发验证使用新契约合成数据，不接入旧格式开发消息。
 - 同一契约下的事件重放去重、内容冲突检查和 Consumer 位点屏障继续有效。
 
-P0–P7 覆盖采集组件和占位链路；本次增量实现 HTTP 适配、请求头认证、环境枚举切换及名称存储。当前已实现实例内有界成功结果缓存与短暂故障旧值回退，不做单次 HTTP 调用的自动重试；真实第三方业务联调由实际部署环境完成。真实 Auth 服务、汇总 Worker、统计查询 API、扣款和账单按各自工作包交付。
+P0–P7 覆盖采集组件和占位链路；本次增量实现 HTTP 适配、请求头认证、环境枚举切换及名称存储。当前已实现实例内有界成功结果缓存与短暂故障旧值回退，不做单次 HTTP 调用的自动重试；真实第三方业务联调由实际部署环境完成。
+
+真实 Auth 服务、汇总 Worker、统计查询 API、扣款和账单按各自工作包交付。
 
 ## 2. 调整前后对照
 
@@ -108,7 +120,9 @@ type CustomerResolver interface {
 var ErrLookupNotImplemented = errors.New("lookup_not_implemented")
 ```
 
-接口位于 internal/identitylookup/。ServiceIdentity 不能缺少任一 ID，CustomerIdentity 也必须成对成功；ID 均要求非空、合法 UTF-8、最多 128 字节。对于同一部署上下文，一个 Host 对应一个服务，一个服务归属一个供应商；允许一个服务多个域名、多个密钥归属同一客户。
+接口位于 internal/identitylookup/。ServiceIdentity 不能缺少任一 ID，CustomerIdentity 也必须成对成功；ID 均要求非空、合法 UTF-8、最多 128 字节。
+
+对于同一部署上下文，一个 Host 对应一个服务，一个服务归属一个供应商；允许一个服务多个域名、多个密钥归属同一客户。
 
 ServiceIdentity 和 CustomerIdentity 保留接口返回的名称，Observer 校验后连同 ID 冻结。Wasm 和 Start 无需增加名称字段，名称来源仅为归属接口。
 
@@ -130,7 +144,7 @@ ServiceIdentity 和 CustomerIdentity 保留接口返回的名称，Observer 校�
 api_key 来源已确认，固定为 `Authorization: Bearer <token>` 的 token；不增加其他请求头来源或来源切换配置。
 
 - 只读取单个 Authorization 值，Bearer 方案名按大小写不敏感识别，剥离方案名及分隔空格，保留 token 本身的大小写和字节内容；不把完整 Authorization 值交给客户查询接口。
-- 缺失、空 token、其他认证方案、重复 Authorization、逗号拼接或多凭证、token 内含空白或超长均为 invalid_api_key，不尝试回退到 x-api-key、URL/query/正文、客户端自报 ID 或 ext_authz 身份元数据。
+- 缺失、空 token、其他认证方案、重复 Authorization、逗号拼接或多凭证、token 内含空白或超长均为 invalid_api_key，不尝试回退到 x-api-key、URL/query/正文、客户端自行上报 ID 或 ext_authz 身份元数据。
 - api_key 最大长度初始为 4096 字节，协同校验请求头、wire、Start 帧和总内存上限。解析不修改业务原 Authorization；鉴权服务继续决定业务访问，统计归属解析不代替鉴权。
 - 检查现有 ext_authz 与 Wasm 的顺序以及头改写行为，保证 Wasm 能读取实际用于此次请求的 Bearer token；若上游鉴权会删除它，需要调整集成以保留该受保护输入，不能悄悄改用其他来源。
 - Wasm → Observer 的原始 token 只通过验证过的网格 mTLS/TLS 临时传输，不写入 Kafka、Doris、日志、指标、追踪、错误或磁盘，不打印 Start/wire 消息全文。成功、失败及取消均及时释放引用，可控缓冲尽力清零，不承诺运行时全部副本可擦除。
@@ -138,7 +152,9 @@ api_key 来源已确认，固定为 `Authorization: Bearer <token>` 的 token；
 
 ### 4.4 Observer 配置与以后接入的边界
 
-固定配置位置为 observer.cluster_name、observer.deployment_environment、observer.service_lookup.uri 和 observer.customer_lookup.uri。集群名称非空、合法 UTF-8、最多 128 字节；环境枚举仅为 `prd`、`stg`、`dev`。集群/环境缺失或非法仍按固定错误拒绝启动，接口未实现不属于配置错误。
+固定配置位置为 observer.cluster_name、observer.deployment_environment、observer.service_lookup.uri 和 observer.customer_lookup.uri。
+
+集群名称非空、合法 UTF-8、最多 128 字节；环境枚举仅为 `prd`、`stg`、`dev`。集群/环境缺失或非法仍按固定错误拒绝启动，接口未实现不属于配置错误。
 
 配置片段（空 URI 保持占位；启用时填写完整 HTTP/HTTPS URI 并通过环境变量提供凭据）：
 
@@ -155,7 +171,11 @@ api_key 来源已确认，固定为 `Authorization: Bearer <token>` 的 token；
 
 配置、事件 Schema、样例及部署上下文现已统一使用 `prd/stg/dev`。旧值没有兼容别名；历史记录不重写，旧格式开发消息不接入新契约。
 
-每个 service_lookup/customer_lookup 支持 uri、credential_env、ca_file、max_requests_per_second 和 cache。uri 为空时不调用第三方；非空时将完整 HTTP/HTTPS 端点直接使用，不拼接路径。URI 禁止 userinfo、query 和 fragment；地址、认证凭据不进入 Kafka 事件。credential_env 为环境变量名，ca_file 仅在 HTTPS 下用于补充私有 CA，HTTP 不读取该文件；HTTPS 不关闭证书或主机名校验。凭据轮换后重启 Observer 读取新值。
+每个 service_lookup/customer_lookup 支持 uri、credential_env、ca_file、max_requests_per_second 和 cache。
+
+uri 为空时不调用第三方；非空时将完整 HTTP/HTTPS 端点直接使用，不拼接路径。URI 禁止 userinfo、query 和 fragment；地址、认证凭据不进入 Kafka 事件。
+
+credential_env 为环境变量名，ca_file 仅在 HTTPS 下用于补充私有 CA，HTTP 不读取该文件；HTTPS 不关闭证书或主机名校验。凭据轮换后重启 Observer 读取新值。
 
 执行与资源配置：
 
@@ -168,15 +188,29 @@ api_key 来源已确认，固定为 `Authorization: Bearer <token>` 的 token；
 
 HTTP 客户端总超时为 2 秒；拨号（含 DNS 解析）和 TLS 握手另各设独立的 2 秒超时。请求仍按查询截止时间返回；Transport 在请求结束后继续执行的连接建立流程受上述阶段超时约束，失败连接关闭后释放每主机连接额度。阶段超时归类为 lookup_timeout。
 
-查询协调开始时设置请求级等待截止时间，查询上下文独立于观察流取消及观察截止时间。缓存命中直接返回，需要新远端任务时非阻塞申请并发额度；共享任务使用首次发起请求的截止时间，不被加入者延长。观察取消或超时后停止处理观察数据，已接纳查询继续到两侧完成或原查询截止时间；截止时先收取已提交结果，未返回侧按第 4.10 节复核旧值回退资格，无可用旧值时为 lookup_timeout。成功侧的 ID、名称和版本保留，两事件共用冻结快照，迟到结果不回写。底层任务真正退出后才释放查询额度，客户任务返回后清理其借用的 token；收尾不无限等待不响应取消的 resolver。所有退出路径仅定稿一次，ACK 失败不丢弃已校验的 End。查询成功不恢复观察完整性或有效统计资格。
+查询协调开始时设置请求级等待截止时间，查询上下文独立于观察流取消及观察截止时间。缓存命中直接返回，需要新远端任务时非阻塞申请并发额度；共享任务使用首次发起请求的截止时间，不被加入者延长。
 
-HTTP 不读取 ca_file；其 x-remote-data 和业务 api_key 的传输保护由部署链路提供。HTTPS 使用至少 TLS 1.2、系统 CA 及可选附加 CA，Observer 运行镜像包含系统 CA bundle，证书和主机名验证始终启用。两种协议均不使用环境代理、不跟随重定向、不自动重试；HTTPS 失败不自动降级到 HTTP。不记录完整请求/响应正文或凭据，responseMsg 仅按第 4.9 节脱敏记录；不保存 token 用于刷新；成功结果缓存见第 4.10 节，不缓存失败结果。第三方实际调用配额需在部署时据实调整，采集失败继续 fail-open；本地合成服务验证不等于真实第三方或生产 TLS 已验收。上述收尾保证限于 Observer 正常运行期间，不扩大进程退出、Kafka 投递或 Doris 可见性保证。
+观察取消或超时后停止处理观察数据，已接纳查询继续到两侧完成或原查询截止时间；截止时先收取已提交结果，尚未返回结果的接口按第 4.10 节检查能否沿用旧值，无可用旧值时为 lookup_timeout。
 
-成功解析结果的版本摘要已加入唯一事件模型：mapping_version 为 `[规则版本, cluster_name, deployment_environment, request_host, service_id, provider_id]` 的规范 JSON SHA-256，customer_mapping_version 为 `[规则版本, cluster_name, deployment_environment, api_key_id, customer_id]` 的同类摘要。二者均为 64 字符小写十六进制，排除密钥原文及进程随机值；占位结果版本均为 null。测试成功结果可生成摘要，不能将其称为第三方目录发布版本。
+保留查询成功时取得的 ID、名称和版本，两事件共用冻结快照，迟到结果不回写。底层任务真正退出后才释放查询额度，客户任务返回后清理其借用的 token；收尾不会无限期等待不响应取消的 resolver。
+
+所有退出路径仅定稿一次，ACK 失败不丢弃已校验的 End。查询成功不恢复观察完整性或有效统计资格。
+
+HTTP 不读取 ca_file；其 x-remote-data 和业务 api_key 的传输保护由部署链路提供。HTTPS 使用至少 TLS 1.2、系统 CA 及可选附加 CA，Observer 运行镜像包含系统 CA bundle，证书和主机名验证始终启用。
+
+两种协议均不使用环境代理、不跟随重定向、不自动重试；HTTPS 失败不自动降级到 HTTP。不记录完整请求/响应正文或凭据，responseMsg 仅按第 4.9 节脱敏记录；不保存 token 用于刷新；成功结果缓存见第 4.10 节，不缓存失败结果。
+
+第三方实际调用配额需在部署时据实调整，采集失败继续 fail-open；本地合成服务验证不等于真实第三方或生产 TLS 已验收。上述收尾保证限于 Observer 正常运行期间，不扩大进程退出、Kafka 投递或 Doris 可见性保证。
+
+成功解析结果的版本摘要已加入唯一事件模型：mapping_version 为 `[规则版本, cluster_name, deployment_environment, request_host, service_id, provider_id]` 的规范 JSON SHA-256，customer_mapping_version 为 `[规则版本, cluster_name, deployment_environment, api_key_id, customer_id]` 的同类摘要。
+
+二者均为 64 字符小写十六进制，排除密钥原文及进程随机值；占位结果版本均为 null。测试成功结果可生成摘要，不能将其称为第三方目录发布版本。
 
 ### 4.5 HTTP 公共协议与请求头认证
 
-两个接口统一使用 HTTP/HTTPS、POST 和 UTF-8 JSON。请求与 data 内的归属字段使用 snake_case，响应外层固定使用 responseCode、responseMsg、success、data。每次查询返回唯一归属，不提供批量或分页；JSON 根节点为对象。成功要求 HTTP 200、responseCode="000000"、success=true，原有归属 ID 与名称放入 data 对象。请求头示例：
+两个接口统一使用 HTTP/HTTPS、POST 和 UTF-8 JSON。请求与 data 内的归属字段使用 snake_case，响应外层固定使用 responseCode、responseMsg、success、data。
+
+每次查询返回唯一归属，不提供批量或分页；JSON 根节点为对象。成功要求 HTTP 200、responseCode="000000"、success=true，原有归属 ID 与名称放入 data 对象。请求头示例：
 
 ```http
 Content-Type: application/json
@@ -243,11 +277,15 @@ HTTP 200 响应：
 | provider_id | string | 是 | 该服务所属供应商的稳定 ID，非空、合法 UTF-8，最多 128 字节 |
 | provider_name | string | 是 | 供应商展示名称，非空、合法 UTF-8，最多 512 字节 |
 
-请求和成功响应的上述字段均不接受 null、数字或数组；两项 ID 及两项名称必须同时有效。相同 `[cluster_name, deployment_environment, request_host]` 必须解析出唯一服务和供应商，不能从多条冲突映射中任取一条；允许多个 Host 对应同一服务。无登记映射或查询出多条映射均返回 HTTP 200、responseCode="650013"、success=false，data 缺省或为 null。第三方入参检查失败，包括参数 ID/Host 为空或 Host 无法解析出 service_name，返回 HTTP 200、responseCode="100001"、success=false；其他内部故障仍按 HTTP 5xx 处理，不返回半成功结果。provider_id 仅表达服务所属供应商，不推断隐藏后端或重试的实际执行方。
+请求和成功响应的上述字段均不接受 null、数字或数组；两项 ID 及两项名称必须同时有效。相同 `[cluster_name, deployment_environment, request_host]` 必须解析出唯一服务和供应商，不能从多条冲突映射中任取一条；允许多个 Host 对应同一服务。
+
+无登记映射或查询出多条映射均返回 HTTP 200、responseCode="650013"、success=false，data 缺省或为 null。第三方入参检查失败，包括参数 ID/Host 为空或 Host 无法解析出 service_name，返回 HTTP 200、responseCode="100001"、success=false；其他内部故障仍按 HTTP 5xx 处理，不返回半成功结果。
+
+provider_id 仅表达服务所属供应商，不推断隐藏后端或重试的实际执行方。
 
 ### 4.7 客户归属查询
 
-端点：`POST /v1/lookup/customer`。该接口只接受业务 token，不接收客户端自报归属或部署上下文作为查询条件。
+端点：`POST /v1/lookup/customer`。该接口只接受业务 token，不接收客户端自行上报归属或部署上下文作为查询条件。
 
 | 请求字段 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
@@ -284,9 +322,13 @@ HTTP 200 响应：
 
 请求和成功响应的上述字段均不接受 null、数字或数组；两项 ID 及客户名称必须同时有效。JSON 字符串按正常规则转义，长度和字符限制针对解码后的 token，不能截断、修剪或改变原文。Observer 不得以 api_key_id、摘要或残留身份元数据代替查询输入。
 
-已停用、过期或吊销的密钥，只要仍能确定归属，就返回上述 HTTP 200 结果；该结果不表示允许业务访问，业务权限由独立鉴权决定。未查询到客户归属或查询出多条归属均返回 HTTP 200、responseCode="650013"、success=false，data 缺省或为 null；第三方入参校验失败返回 HTTP 200、responseCode="100001"、success=false。其他内部故障仍按 HTTP 5xx 处理。查询不返回密钥状态、业务授权或部分归属，不承诺目录已删除记录的历史恢复能力。
+已停用、过期或吊销的密钥，只要仍能确定归属，就返回上述 HTTP 200 结果；该结果不表示允许业务访问，业务权限由独立鉴权决定。未查询到客户归属或查询出多条归属均返回 HTTP 200、responseCode="650013"、success=false，data 缺省或为 null；第三方入参校验失败返回 HTTP 200、responseCode="100001"、success=false。其他内部故障仍按 HTTP 5xx 处理。
 
-service_name、provider_name、customer_name 均为查询时的展示名称，可以随重命名变化；归属唯一性仍以稳定 ID 为准，名称不参与 mapping_version、customer_mapping_version 或事件身份摘要。内部 Go 类型、Kafka 事件及 Doris 字段已扩展，名称连同 ID 保存为请求快照，具体要求见第 5.2、5.3 和 6.4 节。名称按解码后的 UTF-8 字节数限制为 512 字节，以保持事件和冻结快照有界；超长不能截断后当成功。当前代码已实现上述校验和保存。
+查询不返回密钥状态、业务授权或部分归属，不承诺目录已删除记录的历史恢复能力。
+
+service_name、provider_name、customer_name 均为查询时的展示名称，可以随重命名变化；归属唯一性仍以稳定 ID 为准，名称不参与 mapping_version、customer_mapping_version 或事件身份摘要。
+
+内部 Go 类型、Kafka 事件及 Doris 字段已扩展，名称连同 ID 保存为请求快照，具体要求见第 5.2、5.3 和 6.4 节。名称按解码后的 UTF-8 字节数限制为 512 字节，以保持事件和冻结快照有界；超长不能截断后当成功。当前代码已实现上述校验和保存。
 
 ### 4.8 错误契约与 Observer 映射
 
@@ -347,11 +389,17 @@ HTTP 适配器按以下规则分类；空 URI 占位仍直接返回 lookup_not_i
 - HTTP 400 + invalid_request、429 + rate_limited 保留原错误体匹配规则。旧 HTTP 404/409、普通 404 页面、其余状态与错误体不匹配或其他未约定响应（包括其他 2xx、3xx）为 lookup_invalid_response。
 - 本地预算不足为 lookup_overloaded；当前实现不排队、不自动重试。lookup_not_implemented 仅表示内部占位，HTTP 501 按 5xx 故障处理。
 
-两类查询独立保留成功结果。无法从缓存或远端取得有效结果的一侧，其 ID、名称和版本均为 null；成功结果的 mapping_version/customer_mapping_version 仍由 Observer 计算。两个事件共用冻结快照，不使用迟到结果重写历史事件。Kafka/Doris 保留原事件状态枚举，历史 unknown_host/unknown_api_key 仍可读取，但当前远端适配器不再根据错误码生成这两个状态。
+两类查询独立保留成功结果。无法从缓存或远端取得有效结果的一侧，其 ID、名称和版本均为 null；成功结果的 mapping_version/customer_mapping_version 仍由 Observer 计算。两个事件共用冻结快照，不使用迟到结果重写历史事件。
+
+Kafka/Doris 保留原事件状态枚举，历史 unknown_host/unknown_api_key 仍可读取，但当前远端适配器不再根据错误码生成这两个状态。
 
 ### 4.9 responseMsg 日志
 
-HTTP 适配器在每次查询及归属字段校验结束后，尝试将一条已脱敏、截断并序列化的日志非阻塞入队，由单个后台写入协程通过 Observer 现有标准错误日志输出带默认时间前缀的 JSON 记录：event=identity_lookup_response、level、lookup_type（service/customer）、http_status、responseCode、success、responseMsg、status。成功为 INFO/mapped，失败为 WARN 及固定映射状态；HTTP 尚无响应时省略 http_status。没有取得有效外层字段时仅记录固定诊断字段，不打印原始错误或正文。success 保留远端标志，status 表示该次 HTTP 调用的本地分类，缓存回退后的事件状态另按第 4.10 节确定；外层有效而 data 无效时，仍记录脱敏后的消息，该次调用状态为 lookup_invalid_response。
+HTTP 适配器在每次查询及归属字段校验结束后，尝试将一条已脱敏、截断并序列化的日志非阻塞入队，由单个后台写入协程通过 Observer 现有标准错误日志输出带默认时间前缀的 JSON 记录：event=identity_lookup_response、level、lookup_type（service/customer）、http_status、responseCode、success、responseMsg、status。
+
+成功为 INFO/mapped，失败为 WARN 及固定映射状态；HTTP 尚无响应时省略 http_status。没有取得有效外层字段时仅记录固定诊断字段，不打印原始错误或正文。
+
+success 保留远端标志，status 表示该次 HTTP 调用的本地分类，缓存回退后的事件状态另按第 4.10 节确定；外层有效而 data 无效时，仍记录脱敏后的消息，该次调用状态为 lookup_invalid_response。
 
 - 仅实际 HTTP 调用尝试记录 responseMsg，缓存命中和旧值回退不重放历史消息；实际调用的成功与业务失败均尝试记录 responseMsg；消息省略或为空时省略该日志字段，不影响归属结果。占位 resolver 不调用 HTTP 适配器，不产生此日志。
 - 401 的归属失败先于诊断正文处理生效，但仍保留原预算内完成的合法 responseMsg。正文处理结束后仅入队一条日志；超时或不完整正文只记录固定状态，不能为了日志延长查询截止时间或另起读取任务。
@@ -385,19 +433,33 @@ HTTP 适配器在每次查询及归属字段校验结束后，尝试将一条已
 | stale_if_error_seconds | 0–86400 秒，默认 900；TTL 到期后的额外宽限期，0 禁用旧值回退 |
 | stale_retry_interval_seconds | 1–300 秒，默认 5；瞬时失败后，同一旧条目在该间隔内不重复查询 |
 
-服务缓存键为规范 request_host、固定 cluster_name 和 deployment_environment 的完整组合。客户缓存键为原始、大小写敏感 API Key 的 HMAC-SHA256，使用该 Observer 启动时随机生成的进程内密钥；摘要仅作内部键，不进入日志、指标、Kafka 或 Doris。每个实例独立缓存与冷启动；配置和第三方凭据轮换后重启 Observer 生效。
+服务缓存键为规范 request_host、固定 cluster_name 和 deployment_environment 的完整组合。客户缓存键为原始、大小写敏感 API Key 的 HMAC-SHA256，使用该 Observer 启动时随机生成的进程内密钥；摘要仅作内部键，不进入日志、指标、Kafka 或 Doris。
 
-命中缓存先于远端并发额度和速率限制。同一缓存键的并发未命中只发起一次远端调用，其余请求共享结果且不保留自己的原始 token；缓存关闭时不合并。不同键的新任务继续受 lookup_max_concurrency 限制，不增加等待队列。部分命中时，另一侧过载不清除已知结果。发起任务的并发额度保留至实际 worker 退出，不响应取消的 resolver 不能通过超时绕过额度；不在持有缓存锁时调用 HTTP、日志输出或健康回调。
+每个实例独立缓存与冷启动；配置和第三方凭据轮换后重启 Observer 生效。
 
-TTL 过期后的首次请求等待刷新，成功后原子替换完整归属并重置 TTL。只有网络/连接故障、超时、HTTP 5xx、符合第 4.8 节契约的 429、以及本地并发/速率额度不足，允许回退宽限期内的旧值。HTTP 401/403、业务码 100001/650013、非法响应及其他非瞬时错误立即作废旧条目，按既有状态返回；lookup_unavailable 内部区分故障来源，不能仅按该公共状态决定回退。后续瞬时故障不能恢复已作废的条目。
+命中缓存先于远端并发额度和速率限制。同一缓存键的并发未命中只发起一次远端调用，其余请求共享结果且不保留自己的原始 token；缓存关闭时不合并。不同键的新任务继续受 lookup_max_concurrency 限制，不增加等待队列。部分命中时，另一侧过载不清除已知结果。
 
-401/403 的作废动作发生在响应头确认后、读取诊断正文前。查询保存固定的已确认失败，缓存键对应的未定稿候选共用可撤销状态；即使条目已过期或被 LRU 淘汰，已取出的旧副本仍须在冻结时复核该状态。同键并发共享者、重查间隔内命中和新鲜候选都不能越过已确认的失败。撤销状态只随活动查询/候选存活，定稿时释放，不形成持久负缓存；查询真正退出后允许新请求重新查询，新的完整成功结果可正常缓存。失败计数对同次查询只增加一次，已冻结事件不追溯改写。
+发起任务的并发额度保留至实际 worker 退出，不响应取消的 resolver 不能通过超时绕过额度；不在持有缓存锁时调用 HTTP、日志输出或健康回调。
 
-瞬时失败后，旧条目在重查间隔内直接返回；间隔结束后由下一次业务观察触发刷新。不存在定时刷新或保存 token 后台重试。宽限期以最后一次成功查询计算，失败、命中和重查均不延长，默认最多沿用至成功后的 45 分钟。截止时先处理已发布结果，再复核尚未完成侧的缓存资格和硬截止时间，避免超时竞态丢失旧值或使用已作废条目。迟到成功不写缓存；迟到的明确错误仍可作废旧条目，但不改写已冻结事件。
+TTL 过期后的首次请求等待刷新，成功后原子替换完整归属并重置 TTL。只有网络/连接故障、超时、HTTP 5xx、符合第 4.8 节契约的 429、以及本地并发/速率额度不足，允许回退宽限期内的旧值。
 
-命中或回退均使用既有 mapped、known 状态及完整 ID/名称，映射版本仍只按既有 ID 元组计算。名称和归属变更在缓存刷新后作用于新请求，历史 Kafka/Doris 事件不回源补写。默认正常情况下最多约 30 分钟反映变更，持续瞬时故障时最多约 45 分钟；容量淘汰或重启可能提前刷新。HTTP 响应包装和缓存来源不新增到事件契约。
+HTTP 401/403、业务码 100001/650013、非法响应及其他非瞬时错误立即作废旧条目，按既有状态返回；lookup_unavailable 内部区分故障来源，不能仅按该公共状态决定回退。后续瞬时故障不能恢复已作废的条目。
 
-/metrics 提供 metering_lookup_cache_service_*、metering_lookup_cache_customer_*：hits_total（新鲜命中）、misses_total（新鲜缓存未命中，含合并与宽限期命中）、shared_waits_total、stale_used_total、refresh_failures_total（填充/刷新或本地准入失败次数）、evictions_total（容量淘汰）及 entries（实际保存条目数，过期惰性清理）。指标只用两种固定查询类型，不包含 Host、token 或摘要。日志仍仅由实际 HTTP 调用产生，即使最终回退旧值也记录实际查询故障；日志交付保持有界、非阻塞。
+401/403 的作废动作发生在响应头确认后、读取诊断正文前。查询保存固定的已确认失败，缓存键对应的未定稿候选共用可撤销状态；即使条目已过期或被 LRU 淘汰，已取出的旧副本仍须在冻结时复核该状态。
+
+同键并发共享者、重查间隔内命中和新鲜候选都不能越过已确认的失败。撤销状态只随活动查询/候选存活，定稿时释放，不形成持久负缓存；查询真正退出后允许新请求重新查询，新的完整成功结果可正常缓存。失败计数对同次查询只增加一次，已冻结事件不会被事后修改。
+
+瞬时失败后，旧条目在重查间隔内直接返回；间隔结束后由下一次业务观察触发刷新。不存在定时刷新或保存 token 后台重试。宽限期以最后一次成功查询计算，失败、命中和重查均不延长，默认最多沿用至成功后的 45 分钟。
+
+截止时先处理已发布结果，再复核尚未完成侧的缓存资格和硬截止时间，避免超时竞态丢失旧值或使用已作废条目。迟到成功不写缓存；迟到的明确错误仍可作废旧条目，但不改写已冻结事件。
+
+命中或回退均使用既有 mapped、known 状态及完整 ID/名称，映射版本仍只按既有 ID 元组计算。名称和归属变更在缓存刷新后作用于新请求，历史 Kafka/Doris 事件不回源补写。
+
+默认正常情况下最多约 30 分钟反映变更，持续瞬时故障时最多约 45 分钟；容量淘汰或重启可能提前刷新。HTTP 响应包装和缓存来源不新增到事件契约。
+
+/metrics 提供 metering_lookup_cache_service_*、metering_lookup_cache_customer_*：hits_total（新鲜命中）、misses_total（新鲜缓存未命中，含合并与宽限期命中）、shared_waits_total、stale_used_total、refresh_failures_total（填充/刷新或本地准入失败次数）、evictions_total（容量淘汰）及 entries（实际保存条目数，过期惰性清理）。
+
+指标只用两种固定查询类型，不包含 Host、token 或摘要。日志仍仅由实际 HTTP 调用产生，即使最终回退旧值也记录实际查询故障；日志交付保持有界、非阻塞。
 
 ## 5. 协议、事件与语义
 
@@ -432,17 +494,31 @@ TTL 过期后的首次请求等待刷新，成功后原子替换完整归属并�
 | customer_mapping_status | mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited 之一 |
 | identity_status | 客户解析成功且两项 ID 有效时 known，否则 invalid；不代表鉴权决策 |
 
-服务 mapped 要求 request_host、service_id、provider_id、mapping_version 全部有效；其余服务状态两个 ID 和版本均为 null。客户 mapped 要求 api_key_id、customer_id、customer_mapping_version 全部有效；其余客户状态三者均为 null。不能保留非法/半成功响应中的 ID。
+服务 mapped 要求 request_host、service_id、provider_id、mapping_version 全部有效；其余服务状态两个 ID 和版本均为 null。
 
-mapped 还要求对应名称完整有效：服务的 service_name/provider_name 与 service_id/provider_id 同次成功，客户的 customer_name 与 api_key_id/customer_id 同次成功。失败侧名称与 ID 一起设为 null，不影响另一侧成功快照。三个名称键在 request_started 和 usage_observed 中均为必填键，可按解析状态取 null，不能省略、填空串、用 ID 代替名称或制造默认名称。Observer 对同一请求只冻结一次名称快照，两类事件携带完全一致的名称；当前占位路径也显式输出三个 null 键。
+客户 mapped 要求 api_key_id、customer_id、customer_mapping_version 全部有效；其余客户状态三者均为 null。不能保留非法/半成功响应中的 ID。
+
+mapped 还要求对应名称完整有效：服务的 service_name/provider_name 与 service_id/provider_id 同次成功，客户的 customer_name 与 api_key_id/customer_id 同次成功。
+
+失败侧名称与 ID 一起设为 null，不影响另一侧成功快照。三个名称键在 request_started 和 usage_observed 中均为必填键，可按解析状态取 null，不能省略、填空串、用 ID 代替名称或制造默认名称。
+
+Observer 对同一请求只冻结一次名称快照，两类事件携带完全一致的名称；当前占位路径也显式输出三个 null 键。
 
 正常占位路径中，合法输入产生 lookup_not_implemented，相关 ID 和版本均为 null；缺失/非法输入先产生 invalid_host 或 invalid_api_key，不能误报成未登记。两个查询的结果各自独立，占位错误不导致进程退出、网络等待或业务拒绝。
 
-其余查询状态在单一模型中保留定义，HTTP 状态码及错误体映射已在第 4.8 节约定，HTTP 适配器已实现该映射：HTTP 200 + responseCode="650013" 统一为 lookup_invalid_response，HTTP 200 + responseCode="100001" 为 lookup_unavailable；当前远端适配器不再生成 unknown_host/unknown_api_key，历史枚举继续保留；超时为 lookup_timeout，连接/TLS/接口认证/服务错误为 lookup_unavailable，非法响应为 lookup_invalid_response，预算不足和限流分别为 lookup_overloaded/lookup_rate_limited。不使用旧的 catalog_unavailable/catalog_stale 枚举。
+其余查询状态在单一模型中保留定义，HTTP 状态码及错误体映射已在第 4.8 节约定，HTTP 适配器已实现该映射：HTTP 200 + responseCode="650013" 统一为 lookup_invalid_response，HTTP 200 + responseCode="100001" 为 lookup_unavailable；当前远端适配器不再生成 unknown_host/unknown_api_key，历史枚举继续保留；超时为 lookup_timeout，连接/TLS/接口认证/服务错误为 lookup_unavailable，非法响应为 lookup_invalid_response，预算不足和限流分别为 lookup_overloaded/lookup_rate_limited。
 
-服务归属失败不清除客户或已观察 usage，不改变客户 identity_status。客户失败保留已知服务/供应商和 usage，但 identity_status=invalid、identity_invalid 异常、usage_eligible=false，不进入客户汇总。usage_eligible 仍是统计候选，不等于供应商已知或可收费。
+不使用旧的 catalog_unavailable/catalog_stale 枚举。
 
-采集范围由 Wasm 顶层 accepted_request_hosts 决定：支持精确域名、*.example.com（任意层级子域名，不含根域名）与 *（全部合法 DNS Host）。在读取凭据、分配正文改写资源或建立观察流前匹配规范 Host；无效、不匹配、缺省或空名单均直接透传，不产生采集事件。Observer / Consumer 已移除 accepted_service_ids，不维护 Host 白名单；服务 ID 变化及未映射状态不再触发准入拒绝，配置版本与事件一致性仍校验。历史空 Host/invalid_host 诊断事件仍按既有契约处理；Consumer 不调用 API。
+服务归属失败不清除客户或已观察 usage，不改变客户 identity_status。客户失败保留已知服务/供应商和 usage，但 identity_status=invalid、identity_invalid 异常、usage_eligible=false，不进入客户汇总。
+
+usage_eligible 仍是统计候选，不等于供应商已知或可收费。
+
+采集范围由 Wasm 顶层 accepted_request_hosts 决定：支持精确域名、*.example.com（任意层级子域名，不含根域名）与 *（全部合法 DNS Host）。
+
+在读取凭据、分配正文改写资源或建立观察流前匹配规范 Host；无效、不匹配、缺省或空名单均直接透传，不产生采集事件。Observer / Consumer 已移除 accepted_service_ids，不维护 Host 白名单；服务 ID 变化及未映射状态不再触发准入拒绝，配置版本与事件一致性仍校验。
+
+历史空 Host/invalid_host 诊断事件仍按既有契约处理；Consumer 不调用 API。
 
 ### 5.3 规范编码、摘要及冲突
 
@@ -452,7 +528,9 @@ mapped 还要求对应名称完整有效：服务的 service_name/provider_name 
 - 同一 event_id 的不同规范内容仍为冲突，即使差异仅在诊断字段；同内容重放幂等。同请求两个事件的客户、服务、上下文或解析快照不一致时隔离。
 - API 归属变化不回写既有事件；迟到结果不得造成同请求 start/usage 归属不同，不新增第三类修正事件。
 
-三个名称进入规范事件 JSON 和 payload_hash；只修改名称的同 event_id 消息仍属于内容冲突。名称不加入既有 identity_hash 或两类 mapping_version，但 Consumer 与请求视图须独立比较同请求的名称元组 `[service_name, provider_name, customer_name]`（保留 null），不一致时按请求快照冲突隔离，不能任取一个名称。不同请求可保存同一 ID 重命名前后的不同名称。同步更新事件 Schema、Go 类型及校验器、Python 契约校验、合成 JSON、规范编码和摘要金样。
+三个名称进入规范事件 JSON 和 payload_hash；只修改名称的同 event_id 消息仍属于内容冲突。名称不加入既有 identity_hash 或两类 mapping_version，但 Consumer 与请求视图须独立比较同请求的名称元组 `[service_name, provider_name, customer_name]`（保留 null），不一致时按请求快照冲突隔离，不能任取一个名称。不同请求可保存同一 ID 重命名前后的不同名称。
+
+同步更新事件 Schema、Go 类型及校验器、Python 契约校验、合成 JSON、规范编码和摘要金样。
 
 ## 6. 存储、汇总与开发数据准备
 
@@ -466,11 +544,15 @@ mapped 还要求对应名称完整有效：服务的 service_name/provider_name 
 4. Consumer 同步入库、证据查询及启动/周期巡检，仍在原始/拒收记录、冲突、日期通知和批次凭据全部可见后提交 Kafka offset。非法消息只保存坐标/摘要/固定原因，不落原始敏感消息。
 5. 在锁定的 Doris 4.1.3 上从空库执行完整初始化链，验证视图、Stream Load、NULL 和摘要。CREATE TABLE IF NOT EXISTS 不会更新已有开发表，使用新隔离库或仅含可重生成合成数据的本项目专用环境。
 
-P4 已统一 Consumer 数据库校验、DSN 一致性、Store 可见性/证据、巡检与 Stream Load 的库名；render_doris_sql.py 为全部初始化/参考 SQL 渲染经过验证的库名。本地默认 metering_development，K8s 每次独立 metering_k8s_<run-id>；旧共享 metering 表保留，不接收新契约写入。
+P4 已统一 Consumer 数据库校验、DSN 一致性、Store 可见性/证据、巡检与 Stream Load 的库名；render_doris_sql.py 为全部初始化/参考 SQL 渲染经过验证的库名。
+
+本地默认 metering_development，K8s 每次独立 metering_k8s_<run-id>；旧共享 metering 表保留，不接收新契约写入。
 
 ### 6.2 服务与供应商统计
 
-日/月维度改为 `cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source`。更新 002_usage_summaries.sql，从 usage_daily/usage_monthly 的列、唯一键及分组中删除应用维度，加入供应商及部署上下文；沿用现有表名，不建版本后缀表。
+日/月维度改为 `cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source`。
+
+更新 002_usage_summaries.sql，从 usage_daily/usage_monthly 的列、唯一键及分组中删除应用维度，加入供应商及部署上下文；沿用现有表名，不建版本后缀表。
 
 - 日/月参考 SQL 与查询模板显式按集群/环境分组或过滤，生产数据不能混入测试/开发数据；跨集群或环境合并必须为明确查询选择。
 - 原始 provider_id/service_id 保持 NULL；仅在需要非空汇总键时用空串表示未知桶，真实 ID 禁止为空，展示明确为“供应商未知/服务未知”。
@@ -481,13 +563,17 @@ P4 已统一 Consumer 数据库校验、DSN 一致性、Store 可见性/证据�
 
 ### 6.3 Auth 与第三方 API 的职责
 
-Auth 设计直接调整为客户 → API Key，删除应用表设计、application_id、应用外键、状态校验、缓存及管理接口示例。鉴权服务仍决定凭证、主体状态和访问授权；Observer 的归属以两个 API 为准，不读取可能残留的 customer_id/api_key_id 元数据。真实 Auth 尚未实现，测试 fixture 不替代生产鉴权。
+Auth 设计直接调整为客户 → API Key，删除应用表设计、application_id、应用外键、状态校验、缓存及管理接口示例。鉴权服务仍决定凭证、主体状态和访问授权；Observer 的归属以两个 API 为准，不读取可能残留的 customer_id/api_key_id 元数据。
+
+真实 Auth 尚未实现，测试 fixture 不替代生产鉴权。
 
 Observer 不依赖 PG 获取任何归属；Consumer 和汇总也不查询 PG 或第三方 API。第三方服务内部的数据来源由其负责，不进入本项目部署依赖。删除仅针对本项目原计划及新增实现，不删除其他系统数据库或已有数据。
 
 ### 6.4 名称快照持久化与后续查询
 
-实施前检查发现事件类型、Schema 和开发库均没有名称。现已扩展 internal/identitylookup/、internal/events/、事件 Schema、Consumer 写入和 Doris 表/视图；当前开发库 metering_development 已添加名称列，并保留既有行和原 event_json，历史名称保持 NULL。legacy metering 和历史 metering_k8s_* 不做结构更新。
+实施前检查发现事件类型、Schema 和开发库均没有名称。现已扩展 internal/identitylookup/、internal/events/、事件 Schema、Consumer 写入和 Doris 表/视图；当前开发库 metering_development 已添加名称列，并保留既有行和原 event_json，历史名称保持 NULL。
+
+legacy metering 和历史 metering_k8s_* 不做结构更新。
 
 保存与查询行为：
 
@@ -518,11 +604,17 @@ Observer 不依赖 PG 获取任何归属；Consumer 和汇总也不查询 PG 或
 
 本次增量已贯通第 4 节 HTTP 适配、x-remote-data 凭据注入、错误映射、有界异步定稿，以及第 6.4 节的名称存储和查询视图。未实现缓存或自动重试；真实第三方地址、生产凭据和实际配额仍须部署时提供，并在生产 G0–G5 中独立验收。
 
-重点调整 api/observation/v1/observation.proto、api/events/v1/、pkg/gatewayconfig/、pkg/observationwire/、internal/config/、采集运行模块、migrations/doris/metering/、scripts/validate_collection_contracts.py、scripts/render_gateway_filter.py、scripts/local_collection.py、scripts/k8s_collection.py、scripts/cleanup_k8s_collection.py、scripts/sql/、deploy/、tests/ 和 testdata/collection/。沿用现有事件目录，不为占位接口引入 PG 驱动或 HTTP 客户端依赖。
+重点调整 api/observation/v1/observation.proto、api/events/v1/、pkg/gatewayconfig/、pkg/observationwire/、internal/config/、采集运行模块、migrations/doris/metering/、scripts/validate_collection_contracts.py、scripts/render_gateway_filter.py、scripts/local_collection.py、scripts/k8s_collection.py、scripts/cleanup_k8s_collection.py、scripts/sql/、deploy/、tests/ 和 testdata/collection/。
+
+沿用现有事件目录，不为占位接口引入 PG 驱动或 HTTP 客户端依赖。
 
 ## 8. 验证与验收
 
-2026-10-16 的 P0–P7 范围已完成：52 项 Python 测试、Go 竞态/契约/构建/ABI、真实 Compose 完整链路及 K8S-WASM-001 均通过，清理已完成。具体结果和边界见[2026-10-16 验证记录](../../verification/gateway-collection-verification.md#2026-10-16-host--bearer-归属接口与唯一事件模型)。下面为该次验收断言，不表示真实第三方 HTTP 或新环境枚举已实现。
+2026-10-16 的 P0–P7 范围已完成：52 项 Python 测试、Go 竞态/契约/构建/ABI、真实 Compose 完整链路及 K8S-WASM-001 均通过，清理已完成。
+
+具体结果和边界见[2026-10-16 验证记录](../../verification/gateway-collection-verification.md#2026-10-16-host--bearer-归属接口与唯一事件模型)。
+
+下面为该次验收断言，不表示真实第三方 HTTP 或新环境枚举已实现。
 
 | 场景 | 2026-10-16 占位验收断言（历史） |
 | --- | --- |
@@ -539,11 +631,19 @@ Observer 不依赖 PG 获取任何归属；Consumer 和汇总也不查询 PG 或
 | 汇总 | 用新契约合成事件验证供应商/部署维度、未知桶、NULL/零及冲突语义；占位产生的未知客户只进入质量统计，不生成有效客户汇总 |
 | 密钥保护 | 使用仅供测试的随机哨兵 token，验证 Kafka key/value、Doris 各表/拒收、日志/追踪/错误/URL/指标均不包含它；token 只交给客户接口，接口返回后释放，验证 Wasm → Observer 真实 TLS 保护 |
 
-实施后运行 make test build wasm、make generate 差异核对及 `GOFLAGS='-count=1' make local-test`，另运行扩展后的 make k8s-test 和 make k8s-clean。实施后的本地/K8s 链路验证真实网关→Observer 占位→Kafka→Consumer→Doris 的原始事件与已观察 usage，不能要求占位路径生成已知客户或可归属供应商。已知身份消费、冲突及汇总 SQL 可用新契约合成 Kafka 事件另测，不能把合成输入描述为网关成功解析的身份。
+实施后运行 make test build wasm、make generate 差异核对及 `GOFLAGS='-count=1' make local-test`，另运行扩展后的 make k8s-test 和 make k8s-clean。
 
-Kubernetes 用例固定使用本地 Kubernetes 1.22.17 + Istio 1.13.5。网关、Observer、Consumer、模型/Auth fixture 在独立命名空间，Kafka/Doris 可复用本地 Compose，Consumer 不复用 Compose；不创建第三方 HTTP 或 PG 服务。使用新隔离 Doris 库、独立 Kafka topic/group，保留 Consumer 缩容/恢复归属证明。清理只删除本次归属命名空间、专属测试资源和 topic/group，不删除共享卷或无关数据。
+实施后的本地/K8s 链路验证真实网关→Observer 占位→Kafka→Consumer→Doris 的原始事件与已观察 usage，不能要求占位路径生成已知客户或可归属供应商。
 
-证据记录镜像版本、Wasm SHA-256、固定集群/环境、占位状态、请求/事件 ID、Consumer 位点、清理前后资源及“无第三方出站调用”的验证；不记录 token。镜像 tag 继续 Git tag 优先，否则使用 commit 短 hash。实际结果追加在本地验证记录，本地验证与生产 G0–G5 仍然区分。
+已知身份消费、冲突及汇总 SQL 可用新契约合成 Kafka 事件另测，不能把合成输入描述为网关成功解析的身份。
+
+Kubernetes 用例固定使用本地 Kubernetes 1.22.17 + Istio 1.13.5。网关、Observer、Consumer、模型/Auth fixture 在独立命名空间，Kafka/Doris 可复用本地 Compose，Consumer 不复用 Compose；不创建第三方 HTTP 或 PG 服务。
+
+使用新隔离 Doris 库、独立 Kafka topic/group，保留 Consumer 缩容/恢复归属证明。清理只删除本次归属命名空间、专属测试资源和 topic/group，不删除共享卷或无关数据。
+
+证据记录镜像版本、Wasm SHA-256、固定集群/环境、占位状态、请求/事件 ID、Consumer 位点、清理前后资源及“无第三方出站调用”的验证；不记录 token。
+
+镜像 tag 继续 Git tag 优先，否则使用 commit 短 hash。实际结果追加在本地验证记录，本地验证与生产 G0–G5 仍然区分。
 
 2026-10-19 增量执行代码、Schema、SQL、文档一致性、HTTP 适配和真实本地链路验证；下表为验收要求，具体命令和结果另记于验证记录。合成归属服务不代表真实第三方目录已验收：
 
@@ -573,7 +673,9 @@ Kubernetes 用例固定使用本地 Kubernetes 1.22.17 + Istio 1.13.5。网关�
 5. 在单元测试注入合成 resolver 验证已知归属分支，在独立合成事件链路验证 Consumer/DDL/汇总；默认占位部署不调用第三方；HTTP 合成测试证明适配和保存链路，不代表真实第三方目录及客户/供应商数据已验收。
 6. 失败时关闭采集并保留脱敏诊断，修复后重新初始化隔离数据并统一部署；完成后运行清理脚本并记录资源核对，未来真实对接与正式灰度另行验收。
 
-已确认：api_key 固定来自 Authorization: Bearer；两个查询 API 采用第 4 节的 POST JSON 请求/响应、x-remote-data 认证及错误契约，目标环境仅接受 prd/stg/dev。默认 URI 为空时运行占位；配置实际 HTTP/HTTPS URI 和凭据后启用真实适配。环境枚举和名称保存已实现，实际地址、凭据及配额按部署环境提供。不能以占位通过或契约定义完成声称第三方集成或有效客户归属已经完成。
+已确认：api_key 固定来自 Authorization: Bearer；两个查询 API 采用第 4 节的 POST JSON 请求/响应、x-remote-data 认证及错误契约，目标环境仅接受 prd/stg/dev。
+
+默认 URI 为空时运行占位；配置实际 HTTP/HTTPS URI 和凭据后启用真实适配。环境枚举和名称保存已实现，实际地址、凭据及配额按部署环境提供。不能以占位通过或契约定义完成声称第三方集成或有效客户归属已经完成。
 
 2026-10-16 注释增量：当前模型初始化链增加 007_schema_comments.sql，为已有当前模型补数据库注释；完整对象职责与字段字典见[数据库表文档](../../doris-database-schema.md)。该增量不为旧模型提供升级或兼容。
 
@@ -581,4 +683,6 @@ Kubernetes 用例固定使用本地 Kubernetes 1.22.17 + Istio 1.13.5。网关�
 
 同日修复增量：HTTP/HTTPS 双协议、运行镜像系统 CA、独立查询截止时间、取消保留单侧结果及 End ACK 故障定稿均已实现。无缓存全量测试、镜像 CA 检查和完整本地链路已通过，详见[修复验证记录](../../verification/gateway-collection-verification.md)。
 
-2026-10-21 契约增量：第 4.5–4.9 节已按第三方实际响应增加 data 包装、HTTP 200 业务错误码及 responseMsg 脱敏日志。85 项 Python 检查、Go 竞态、构建/ABI 通过；本地完整集成在临时独立消费组下通过（451.185 秒），原组恢复元数据缺失问题未修改，详见[验证记录](../../verification/gateway-collection-verification.md)。不改 Kafka 事件或 Doris 结构，不扩大真实第三方与生产验收结论。
+2026-10-21 契约增量：第 4.5–4.9 节已按第三方实际响应增加 data 包装、HTTP 200 业务错误码及 responseMsg 脱敏日志。85 项 Python 检查、Go 竞态、构建/ABI 通过；本地完整集成在临时独立消费组下通过（451.185 秒），原组恢复元数据缺失问题未修改，详见[验证记录](../../verification/gateway-collection-verification.md)。
+
+不改 Kafka 事件或 Doris 结构，不扩大真实第三方与生产验收结论。

@@ -24,3 +24,5 @@ require (
 )
 
 replace github.com/Fangyan33/llm-token-stats => ../..
+
+replace github.com/tetratelabs/proxy-wasm-go-sdk => ../../third_party/proxy-wasm-go-sdk

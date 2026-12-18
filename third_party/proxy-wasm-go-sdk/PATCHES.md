@@ -17,3 +17,5 @@ native emulator 增加 gRPC 调用与迟到 ACK 注入；Resume 清空已转发�
 - 同步增加真实 TinyGo/Wasm 回归：分别由宿主调用 malloc 和 proxy_on_memory_allocate，验证响应/属性切片及头部字符串接管后 C pin 归零、跨 GC 内容有效、Go-owned/空缓冲与重复转换无副作用。make wasm 自动运行该检查，测试探针不进入发布产物。
 
 - 2026-11-12：native HTTP host emulator 的 GetBufferBytes 返回读取副本，模拟 Envoy native 正文到 Wasm 线性内存的复制边界。清零 SDK 读取缓冲不再误改模拟业务正文；仅修改测试宿主，不改变生产 SDK 读取实现或基底版本。
+
+- 2026-12-12：移除未使用的 gRPC initial/trailing metadata 空回调导出。Istio 1.13.5 在没有健康端点时可能同步返回本地错误，嵌套进入元数据回调并在 doAfterVmCallActions 中反复处理延迟关闭。保留消息与关闭回调，采集 Wasm ABI 检查禁止重新引入这两个导出。

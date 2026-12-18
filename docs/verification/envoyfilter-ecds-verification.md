@@ -2,18 +2,24 @@
 
 ## 最终行为
 
-- Kubernetes EnvoyFilter 名称保持固定；启用态通过 ECDS 加载 Wasm，提供 Lua 透传默认值、立即使用默认配置和代码缓存缺失 NACK。关闭态直接使用 Lua，无下载依赖。
+- 启用和关闭采集时使用同一个 Kubernetes EnvoyFilter 名称。启用时通过 ECDS 加载 Wasm，在插件就绪前立即使用默认 Lua 配置透传请求。代码缓存缺失时返回 NACK。关闭时直接使用 Lua，无需下载 Wasm。
 - 清单及插件参数均为块式 YAML。插件参数使用 `google.protobuf.Struct`；Wasm 使用有界、无反射的 Protobuf 解码，继续接受旧 JSON 输入，字段及 `schema_version=1` 不变。
 - 保留命名空间、工作负载及鉴权顺序隔离。重推只原子切换指定资源的 ECDS 扩展/订阅名称，以 resourceVersion 防并发覆盖，不重启网关、不改变 VM 初始化参数。默认每 15 秒重试，最多 120 秒。
-- 目标网关关闭 Agent 远程下载转换，保留 Istio outbound 集群的 mTLS；导出 ECDS 指标。加载计数仅证明配置安装，SSE 改写与实际事件入库另行验证。
+- 目标网关关闭 Agent 远程下载转换，保留 Istio outbound 集群的 mTLS；导出 ECDS 指标。加载计数只能证明配置已安装。还需单独检查 SSE 是否按预期改写，以及事件是否实际入库。
 
 ## 运行时与构建调整
 
-早期实现在原始 proxyv2:1.13.5 / Envoy 1.21.3-dev 复现 ECDS 更新段错误；改用独立订阅后，依赖 panic/recover 的 yaml.v3 又在 TinyGo/Wasm 中触发不可恢复 trap。因此最终实现不在 VM 内解析 YAML，改用有界 Struct 解码。早期失败不能证明最终实现仍会崩溃，也不能据此断言整个 1.13.x 无法规避。上游相关生命周期问题见 [Envoy #14930](https://github.com/envoyproxy/envoy/issues/14930)，尚未通过 ASAN 确认本地故障与其同根因。
+早期实现在原始 proxyv2:1.13.5 / Envoy 1.21.3-dev 复现 ECDS 更新段错误；改用独立订阅后，依赖 panic/recover 的 yaml.v3 又在 TinyGo/Wasm 中触发不可恢复 trap。
+
+因此最终实现不在 VM 内解析 YAML，改用有界 Struct 解码。早期失败不能证明最终实现仍会崩溃，也不能据此断言整个 1.13.x 无法规避。上游相关生命周期问题见 [Envoy #14930](https://github.com/envoyproxy/envoy/issues/14930)，尚未通过 ASAN 确认本地故障与其同根因。
 
 生产模板暂时保留排除 1.13.x 的版本匹配；`--proxy-version` 只在隔离测试资源中覆盖该限制。旧代理应用原生产模板时继续转发，不安装新采集插件。
 
-候选数据平面使用原始 `istio/proxyv2:1.14.6`，实际 Envoy 为 `a757eae4ff3ad133fc75efa953e6642436316f98/1.22.7-dev`。TinyGo 0.40.1 使用 `-buildmode=wasi-legacy`，避免命令入口返回后调用受限 `proc_exit`；ABI 检查拒绝套接字、文件系统和进程退出导入。旧 JSON 与 Struct 均通过真实 Envoy 离线初始化检查。
+候选数据平面使用原始 `istio/proxyv2:1.14.6`，实际 Envoy 为 `a757eae4ff3ad133fc75efa953e6642436316f98/1.22.7-dev`。
+
+TinyGo 0.40.1 使用 `-buildmode=wasi-legacy`，避免命令入口返回后调用受限 `proc_exit`；ABI 检查拒绝套接字、文件系统和进程退出导入。
+
+旧 JSON 与 Struct 均通过真实 Envoy 离线初始化检查。
 
 ## 1.14.6 候选验证结果
 
@@ -27,7 +33,9 @@
 
 ## 1.13.5 当前集群复测
 
-2026-11-03，在当前 `kind-kind` 集群新建 `metering-wasm-ecds-1135` 隔离命名空间。控制面、隔离 Istio 网关、独立集成网关及所有临时 Envoy 均使用 1.13.5，实际网关 Envoy 为 `725ec273d665639aa9f6e0e9014af562a457c2f4/1.21.3-dev`。继续使用上述 SHA-256 的同一份 Wasm，未为旧版本另行构建插件。测试仅覆盖其拥有的 EnvoyFilter 版本匹配，确保实际执行 ECDS，而非插件未安装时的透传。
+2026-11-03，在当前 `kind-kind` 集群新建 `metering-wasm-ecds-1135` 隔离命名空间。控制面、隔离 Istio 网关、独立集成网关及所有临时 Envoy 均使用 1.13.5，实际网关 Envoy 为 `725ec273d665639aa9f6e0e9014af562a457c2f4/1.21.3-dev`。
+
+继续使用上述 SHA-256 的同一份 Wasm，未为旧版本另行构建插件。测试仅覆盖其拥有的 EnvoyFilter 版本匹配，确保实际执行 ECDS，而非插件未安装时的透传。
 
 本轮执行：
 
@@ -44,7 +52,9 @@ python3 scripts/k8s_collection.py test --context kind-kind --namespace metering-
 - 运行时热更新被拒绝后保留旧有效配置，切换关闭态不依赖下载；1→2 副本网关扩容与重推通过，18 条事件消费完成。
 - 两个隔离 Istio 网关及测试组件均零重启；原 `istio-system` 网关前后 Pod 名称、UID、重启次数完全一致。本次未复现早期两类崩溃。
 
-本地诊断：`.tmp/k8s-collection/kind-kind/metering-wasm-ecds-1135/257edbb47d0f/`，包括完整 `integration.log`、`ecds-faults.result.json`、`gateway-scale.result.json`、真实版本和最终 Pod 镜像/状态。该结果支持最终组合在本次 1.13.5 场景下通过验收，不能外推为所有 1.13.x 或任意 Envoy 生命周期、宿主故障均已覆盖。
+本地诊断：`.tmp/k8s-collection/kind-kind/metering-wasm-ecds-1135/257edbb47d0f/`，包括完整 `integration.log`、`ecds-faults.result.json`、`gateway-scale.result.json`、真实版本和最终 Pod 镜像/状态。
+
+该结果支持最终组合在本次 1.13.5 场景下通过验收，不能外推为所有 1.13.x 或任意 Envoy 生命周期、宿主故障均已覆盖。
 
 ## 验证边界
 

@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"container/heap"
 	"encoding/json"
 	"math"
 	"time"
@@ -14,6 +15,8 @@ import (
 type httpCallDispatcher func(string, [][2]string, []byte, [][2]string, uint32, func(int, int, int)) (uint32, error)
 
 type activeLease struct {
+	id          string
+	index       int
 	config      config.CounterServiceConfig
 	expiresAt   time.Time
 	nextRenewAt time.Time
@@ -53,8 +56,8 @@ func (r *rootContext) configureRenewalTimer() {
 			period = interval
 		}
 	}
-	for _, lease := range r.activeLeases {
-		if interval := renewalInterval(lease.config.LeaseTTLMS); interval < period {
+	for interval := range r.leaseIntervals {
+		if interval < period {
 			period = interval
 		}
 	}
@@ -88,7 +91,14 @@ func (r *rootContext) trackLease(id string, cs config.CounterServiceConfig, star
 		proxywasm.LogWarn("acquire response arrived after the conservative lease deadline; failing open without renewal")
 		return
 	}
+	r.removeLease(id)
+	lease.id = id
 	r.activeLeases[id] = lease
+	if r.leaseIntervals == nil {
+		r.leaseIntervals = make(map[time.Duration]int)
+	}
+	r.leaseIntervals[renewalInterval(cs.LeaseTTLMS)]++
+	heap.Push(&r.leaseSchedule, lease)
 	// Configuration may have changed while acquire was pending. Include this
 	// lease's original TTL before the next tick can miss its renewal deadline.
 	r.configureRenewalTimer()
@@ -98,42 +108,50 @@ func (r *rootContext) OnTick() {
 	defer r.recoverRoot("timer")
 	now := r.currentTime()
 	for _, pending := range r.pendingTokens {
-		if !now.Before(pending.tokenDeadline) && proxywasm.SetEffectiveContext(pending.contextID) == nil {
-			pending.finishToken()
+		if !now.Before(pending.tokenDeadline) && !r.runWatchdog(pending, pending.finishToken) {
+			return
 		}
 	}
 	for _, pending := range r.pendingAcquires {
-		if !now.Before(pending.acquireDeadline) {
-			r.resumePendingAcquire(pending)
+		if !now.Before(pending.acquireDeadline) && !r.runWatchdog(pending, pending.resumeAfterFailedOpen) {
+			return
 		}
 	}
 	r.configureRenewalTimer()
-	for id, lease := range r.activeLeases {
+	for len(r.leaseSchedule) > 0 {
+		lease := r.leaseSchedule[0]
+		if now.Before(lease.due()) {
+			break
+		}
 		if !now.Before(lease.expiresAt) {
-			r.loseLease(id, "lease expired before renewal was confirmed")
+			r.loseLease(lease.id, "lease expired before renewal was confirmed")
 			continue
 		}
-		if lease.pending || now.Before(lease.nextRenewAt) {
-			continue
+		r.dispatchRenew(lease.id, lease, now)
+		if lease.index >= 0 {
+			heap.Fix(&r.leaseSchedule, lease.index)
 		}
-		r.dispatchRenew(id, lease, now)
 	}
 }
 
-func (r *rootContext) resumePendingAcquire(h *httpContext) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			safeLogCriticalf("acquire watchdog panic: %v; will retry", recovered)
-		}
-	}()
+// A watchdog may start a second callout. Bind it to the paused request,
+// then restore the root before dispatching renewals for unrelated streams.
+func (r *rootContext) runWatchdog(h *httpContext, fn func()) (restored bool) {
 	if err := proxywasm.SetEffectiveContext(h.contextID); err != nil {
 		if err == proxywasmtypes.ErrorStatusNotFound {
+			h.clearPendingToken()
 			h.clearPendingAcquire()
 		}
-		return
+		return true
 	}
-	defer func() { _ = proxywasm.SetEffectiveContext(r.contextID) }()
-	h.resumeAfterFailedOpen()
+	defer func() {
+		restored = proxywasm.SetEffectiveContext(r.contextID) == nil
+		if recovered := recover(); recovered != nil {
+			safeLogCriticalf("watchdog panic: %v", recovered)
+		}
+	}()
+	fn()
+	return true
 }
 
 func (r *rootContext) dispatchRenew(id string, lease *activeLease, startedAt time.Time) {
@@ -179,6 +197,11 @@ func (r *rootContext) onRenewResponse(id string, lease *activeLease, startedAt t
 		return
 	}
 	lease.pending = false
+	defer func() {
+		if lease.index >= 0 {
+			heap.Fix(&r.leaseSchedule, lease.index)
+		}
+	}()
 	if !r.currentTime().Before(lease.expiresAt) {
 		r.loseLease(id, "renewal response arrived after the conservative lease deadline")
 		return
@@ -225,6 +248,6 @@ func (r *rootContext) onRenewResponse(id string, lease *activeLease, startedAt t
 }
 
 func (r *rootContext) loseLease(id, reason string) {
-	delete(r.activeLeases, id)
+	r.removeLease(id)
 	proxywasm.LogWarnf("lease renewal stopped: %s; business request remains open and concurrency may exceed the limit", reason)
 }

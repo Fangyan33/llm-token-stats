@@ -1,6 +1,6 @@
 # 请求体 token 原型实现与网关 RSS 验证
 
-本报告归档 2026-11-12 的原型实验。2026-11-13 已接入正式请求事件，并移除原型专用代码和 CLI；下文实现描述、命令和测量只代表当时版本，当前配置与操作见[正式输入计数说明](../spec/request-collection.md)。
+**这份报告记录 2026-11-12 的原型实验。** 2026-11-13，输入估算已接入正式请求事件，原型专用代码和 CLI 随之移除。下文的命令和测量数据只适用于原型版本。当前操作步骤见[正式输入计数说明](../spec/request-collection.md)。
 
 日期：2026-11-12。实现基于 `ebdde344153d` 工作区；本轮未提交、打包或部署生产。
 
@@ -23,19 +23,27 @@
 - 固定 `o200k_base / text_tools_v1`：字符串 content、文本块，以及规范 JSON 编码的 tool_calls/function_call/tools/functions 分别计数求和；不逐传输片段分词，不添加聊天模板补偿，不计算媒体本身。完整合法正文才给出数值，合法空字符串可为 0；缺失、非法、不完整、超限、过载为 null。
 - 显式 `--request-token-evidence` 启用原型证据输出，文件必须不存在，权限 0600，写入队列有界。只记录关联标识、计数、编码、大小、耗时和固定原因，不写正文或凭据。
 
-新增 Observer 原生依赖 `github.com/tiktoken-go/tokenizer v0.7.0` 及间接依赖 regexp2 v1.11.5。Go 1.25.0、TinyGo 0.40.1、proxy-wasm-go-sdk v0.24.0 不升级，tokenizer 不编入 Wasm。本轮 SDK 仅修正原生测试宿主对 HTTP 缓冲复制语义的模拟，生产 SDK 未改；记录见 PATCHES.md。
+新增 Observer 原生依赖 `github.com/tiktoken-go/tokenizer v0.7.0` 及间接依赖 regexp2 v1.11.5。Go 1.25.0、TinyGo 0.40.1、proxy-wasm-go-sdk v0.24.0 不升级，tokenizer 不编入 Wasm。
+
+本轮 SDK 仅修正原生测试宿主对 HTTP 缓冲复制语义的模拟，生产 SDK 未改；记录见 PATCHES.md。
 
 网关与 Observer 协议增加请求方向状态和停止通知。升级时先部署新 Observer，再更新 Wasm 和开启请求体开关；旧 Observer 不能接收新请求方向协议。配置和计数细则见[使用说明](../spec/request-collection.md)。
 
 ## 对照方法
 
-本地机器 8 CPU、约 11.77 GiB 内存，Envoy 与 Observer、负载端及 fixture 共用主机资源。使用实际 `istio/proxyv2:1.14.6` 的 Envoy V8 Wasm，8 个 Envoy Worker、64 条客户端 HTTP/2 连接。Observer GOMAXPROCS=8，分词 Worker 自动为 7，parser_budget_bytes=10 GiB。Kafka 在压测期间运行，Consumer/Doris 在业务阶段结束后才启动并做精确核对，避免其 CPU 干扰 RSS 比较。
+本地机器 8 CPU、约 11.77 GiB 内存，Envoy 与 Observer、负载端及 fixture 共用主机资源。使用实际 `istio/proxyv2:1.14.6` 的 Envoy V8 Wasm，8 个 Envoy Worker、64 条客户端 HTTP/2 连接。
+
+Observer GOMAXPROCS=8，分词 Worker 自动为 7，parser_budget_bytes=10 GiB。Kafka 在压测期间运行，Consumer/Doris 在业务阶段结束后才启动并做精确核对，避免其 CPU 干扰 RSS 比较。
 
 生产的“8 个副本”不等同于本地 8 个 Envoy Worker。此处是本地真实 Envoy 进程的对照，不能称为生产同规格 istio-ingressgateway 容量验证。
 
-每轮三组：A 完全不加载插件；B 加载插件并关闭请求体采集；C 加载插件并开启请求体采集、完成分词。每组重新启动 Envoy 和 Observer，三轮顺序依次为 ABC、CAB、BCA。每组预热 60 秒、稳态 300 秒，停止发压后排空 60 秒流。2 QPS 下每组 720 请求，稳定约 120 条活跃流；9 组共 6480 请求。
+每轮三组：A 完全不加载插件；B 加载插件并关闭请求体采集；C 加载插件并开启请求体采集、完成分词。每组重新启动 Envoy 和 Observer，三轮顺序依次为 ABC、CAB、BCA。
 
-输入严格沿用 20% 1M、50% 200K、20% 500K、10% 100K。每组分别为 144、360、144、72 请求。合成 content 为重复 ` word`，由独立官方 Python tiktoken 向量确认四档 token 数；实际正文含协议字段约为 5,000,125、1,000,125、2,500,125、500,125 字节，每组总上传 1,476,090,000 字节。它覆盖大正文传输，但不代表各种自然语言、工具结构或病态超长词的分词性能。
+每组预热 60 秒、稳态 300 秒，停止发压后排空 60 秒流。2 QPS 下每组 720 请求，稳定约 120 条活跃流；9 组共 6480 请求。
+
+输入严格沿用 20% 1M、50% 200K、20% 500K、10% 100K。每组分别为 144、360、144、72 请求。合成 content 为重复 ` word`，由独立官方 Python tiktoken 向量确认四档 token 数；实际正文含协议字段约为 5,000,125、1,000,125、2,500,125、500,125 字节，每组总上传 1,476,090,000 字节。
+
+它覆盖大正文传输，但不代表各种自然语言、工具结构或病态超长词的分词性能。
 
 以 `/proc/<envoy-pid>/status` 的 VmRSS 为准。C−B 度量新增请求体功能，C−A 度量插件总增量；预算 **2048 MiB 作用于 C−A**。稳态比例为 `(C 稳态中位数−B 稳态中位数)/B 稳态中位数`。保留峰值差、按负载相对时间对齐的最大采样差、稳态中位数差和排空后残留；采样最大值不能保证采样间没有更高峰值。
 
@@ -53,7 +61,9 @@ Observer 的计数完整率、队列和 CPU 仅用于检查负载是否有效，
 
 C−B 三轮稳态增量中位数为 18.01 MiB。B 的 RSS 包含原有响应采集和 Wasm 固定开销；C−A 不能误写成“请求体开关新增内存”。每组重启控制了对照条件，也意味着本实验没有验证同一 VM 连续多轮负载后的长期堆保留。
 
-9 组实际稳态均为 2 QPS，全部业务完成、0 错误，客户端逐请求校验原正文 SHA256 不变。C 共 2160 条证据均已知且计数正确，0 缺失、0 重复、0 null，负载结束后等待队列为 0。B 共 2160 条证据均为 disabled/null。B/C 的 4320 请求对应 8640 条 Doris 事件，6 组均无缺失、重复或不合法事件，Kafka lag 归零；响应仍为服务端合成 usage，输入估算未写正式事件。
+9 组实际稳态均为 2 QPS，全部业务完成、0 错误，客户端逐请求校验原正文 SHA256 不变。C 共 2160 条证据均已知且计数正确，0 缺失、0 重复、0 null，负载结束后等待队列为 0。B 共 2160 条证据均为 disabled/null。
+
+B/C 的 4320 请求对应 8640 条 Doris 事件，6 组均无缺失、重复或不合法事件，Kafka lag 归零；响应仍为服务端合成 usage，输入估算未写正式事件。
 
 最终报告标志为 `diagnostic_valid=true`、`capacity_accepted=false`、`rss_evaluation_valid=false`、`rss_within_budget=null`。低负载各组采样差虽小于 2 GiB，目标容量预算结论仍留空。
 
@@ -72,7 +82,9 @@ C−B 三轮稳态增量中位数为 18.01 MiB。B 的 RSS 包含原有响应采
 
 5 QPS 长流首轮 A/B/C 业务请求都完成，但 C 的输入计数未达到完整要求；已停止剩余两轮，保留原始结果，未进行这一候选负载的 Doris 审计。重新选择 2 QPS 后，完成上述全部三轮及入库核对。短流选择只提供候选，不能证明长流容量。
 
-原生 Go 分词基准中，四档各重复 3 次，按目标分布加权平均约 0.613 CPU 秒/请求。简单计算 200 QPS 对应约 122.6 CPU 核，70% 利用率约 175.1 核；这是本地特定合成文本、当前 Go tokenizer 的微基准估算，不是部署规格承诺。现有 8 CPU 主机还承担 Envoy/fixture 等，不能靠扩大等待队列达到完整输入计数的 200 QPS。队列满时按设计将本次估算置 null，业务继续转发。本报告不评估 Observer RSS。
+原生 Go 分词基准中，四档各重复 3 次，按目标分布加权平均约 0.613 CPU 秒/请求。简单计算 200 QPS 对应约 122.6 CPU 核，70% 利用率约 175.1 核；这是本地特定合成文本、当前 Go tokenizer 的微基准估算，不是部署规格承诺。
+
+现有 8 CPU 主机还承担 Envoy/fixture 等，不能靠扩大等待队列达到完整输入计数的 200 QPS。队列满时按设计将本次估算置 null，业务继续转发。本报告不评估 Observer RSS。
 
 ## 功能、故障及构建验证
 
@@ -88,7 +100,9 @@ C−B 三轮稳态增量中位数为 18.01 MiB。B 的 RSS 包含原有响应采
 | 真实 Envoy 故障 | 上传中停止 Observer、随后恢复 | 中断请求业务继续、正文 SHA256 不变，恢复后的输入计数及正式事件正常 |
 | 本地 RSS | 上述 9 组，2 QPS/60 秒 SSE | 完整诊断对照通过；200 QPS 容量未通过 |
 
-32/128 MiB 精确边界正文使用空 messages 文本加非计数字段 padding，验证传输和大小保护；不能据此声称完成 128 MiB 有效文本的分词性能验证。开启请求体的真实 Envoy 用例不等同于完整 Kubernetes 故障矩阵覆盖；VM/Envoy 进程故障、生产环境和长期复用仍是独立验证边界。
+32/128 MiB 精确边界正文使用空 messages 文本加非计数字段 padding，验证传输和大小保护；不能据此声称完成 128 MiB 有效文本的分词性能验证。
+
+开启请求体的真实 Envoy 用例不等同于完整 Kubernetes 故障矩阵覆盖；VM/Envoy 进程故障、生产环境和长期复用仍是独立验证边界。
 
 本轮自身 Docker 资源和隔离 Kubernetes 测试命名空间已清理，原始诊断文件保留；已有 kind 控制面和 buildkit 容器保留。
 

@@ -1,6 +1,6 @@
 # 请求头、正文与输入估算实现
 
-状态为已实现。行为及契约见[功能规格](../request-collection.md)。
+功能已实现。对外行为和数据格式见[功能规格](../request-collection.md)。
 
 ## 从 Wasm 回调到开始事件
 
@@ -14,15 +14,21 @@
 响应侧 → 按正常路径解析、ACK 和定稿，可先产生 usage_observed
 ```
 
-Observer 在独立有界池分词。等待条数和字节先达到任一限制即拒绝本次计数；任务出队后继续持有正文与执行额度。请求方向计入 parser_budget_bytes，最多使用其中一半，拼接/JSON/BPE 前另预留 `32 × body_bytes + 65536` 临时额度。运行任务持有槽位直到返回，关闭时不创建替补 goroutine。逻辑额度不能代替网关 RSS 对照验收。
+Observer 使用独立的分词池。等待队列的条数或字节数只要有一项达到上限，就跳过本次计数。任务出队后继续占用正文和执行额度，直到任务返回才释放执行槽位。关闭时不会启动替补 goroutine。
+
+请求处理最多可使用 parser_budget_bytes 的一半。拼接正文、解析 JSON 和执行 BPE 前，还需要预留 `32 × body_bytes + 65536` 的临时额度。验收网关内存时仍需对照测量启用前后的 RSS。
 
 选择器在配置加载时用 [Compile](../../../internal/requestbody/select.go) 校验并编译。任务中用完整 JSON 的扫描结果获取字段，先限制 model 转义长度再解码。最终 [Fit](../../../internal/requestbody/fit.go) 按配置顺序计入整个事件的 JSON 编码开销。分词算法位于 [count.go](../../../internal/requesttokens/count.go)，只由 Observer 使用；原生依赖为 `github.com/tiktoken-go/tokenizer v0.7.0`。不可用的模型字段不应覆盖有效输入估算，不可用的计数也不应抹除已验证的模型字段。
 
 ## 读写升级
 
-输入估算沿用现有 token 类型化列。先升级 Consumer 接受请求输入 estimated，再升级 Observer，最后更新 Wasm 并显式开启开关。schema_version 保持 1；旧 Consumer 会拒绝带估算的请求事件，不能先开启采集。关闭开关可恢复原有请求事件形态，响应契约和汇总口径保持一致。
+输入估算沿用现有 token 类型化列。先升级 Consumer 接受请求输入 estimated，再升级 Observer，最后更新 Wasm 并显式开启开关。schema_version 保持 1；旧 Consumer 会拒绝带估算的请求事件，不能先开启采集。
 
-已有库先执行 007 添加 Map 列，确认列变更完成，再执行 008 更新明细视图。Kafka 模式随后升级 Consumer，两种模式均在升级 Observer 后配置选择器。禁用选择器可将 `request_body_selectors` 恢复为空列表，已入库字段仍可查询。日、月汇总使用原有的列和统计口径。
+关闭开关可恢复原有请求事件形态，响应契约和汇总口径保持一致。
+
+已有库先执行 007 添加 Map 列，确认列变更完成，再执行 008 更新明细视图。Kafka 模式随后升级 Consumer，两种模式均在升级 Observer 后配置选择器。
+
+禁用选择器可将 `request_body_selectors` 恢复为空列表，已入库字段仍可查询。日、月汇总使用原有的列和统计口径。
 
 ## 验证
 

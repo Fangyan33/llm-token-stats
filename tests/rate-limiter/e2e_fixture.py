@@ -39,6 +39,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/control":
             with LOCK:
                 self.reply(200, dict(STATE))
+        elif self.path == "/counter-health":
+            conn = http.client.HTTPConnection(os.environ["COUNTER_ADDR"], timeout=0.5)
+            try:
+                conn.request("GET", "/health")
+                status = conn.getresponse().status
+            except (OSError, http.client.HTTPException):
+                status = 503
+            finally:
+                conn.close()
+            self.reply(status, {})
         elif self.path == "/health":
             self.reply(200, {"ok": True})
         elif self.path == "/wasm/invalid.wasm":

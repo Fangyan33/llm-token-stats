@@ -1,6 +1,13 @@
 # Doris 日/月统计调度与恢复
 
-采集支持 Observer 直写 Doris 或经 Kafka 和 Consumer 入库。T+1 汇总由 `usage-worker` 调度 Doris 异步物化视图，不新增 PostgreSQL。Consumer 的入库屏障顺序保持为：原始/拒收可见 → 冲突标记可见 → 日期通知可见 → 批次凭据可见 → Kafka offset 提交。Consumer 不等待汇总。
+每天由 `usage-worker` 刷新 Doris 异步物化视图，先计算已结束日期的用量，再汇总到对应月份（T+1）。Observer 直写和 Kafka 两种模式共用这套调度机制，无需额外部署 PostgreSQL。
+
+Kafka 模式下，Consumer 按以下顺序确认 Doris 中的数据可查，随后提交 offset，无需等待汇总完成。
+
+1. 原始事件或拒收记录。
+2. 请求冲突标记。
+3. 需要重算的日期通知。
+4. 本批次的处理凭据。
 
 ## 状态与责任
 
@@ -12,7 +19,19 @@
 | summary_mv_refresh_inputs | Worker 捕获的精确日期通知集合，仅关联 SUCCEEDED 日任务的输入才被确认 |
 | summary_mv_refresh_state | 每期最近成功版本、覆盖、活动任务和月份依赖的日版本集合 |
 
-runs/state 的 record_json 保存结构化恢复字段。PENDING/RUNNING/UNCERTAIN 表示尚未确认；SUCCEEDED 表示任务和指标核验通过；FAILED 表示明确失败；GAP 表示缺少源分区或日覆盖；EXPIRED 表示超过自然月窗口。coverage_start/coverage_end 表示已执行统计计算的日期范围，不证明 Kafka 没有丢失或积压；需同时检查 consumer_partition_gaps 与 lag。最近成功 ID/时间不因开始新任务而清空，但查询不能把运行中的当前 MV 当成已确认的旧快照。
+排查刷新任务时，先看 `summary_mv_refresh_runs` 和 `summary_mv_refresh_state` 的 `record_json`。
+
+| 状态 | 含义 |
+| --- | --- |
+| `PENDING`、`RUNNING`、`UNCERTAIN` | 任务待执行、正在执行或结果未确定，均不能确认成功 |
+| `SUCCEEDED` | 任务和指标均已核验通过 |
+| `FAILED` | 已确认任务失败 |
+| `GAP` | 缺少源分区，或月汇总所需的日结果不全 |
+| `EXPIRED` | 统计期已超出按自然月计算的保留窗口 |
+
+`coverage_start` 和 `coverage_end` 只表示已计算的日期范围。排查 Kafka 数据缺失或积压时，还需检查 `consumer_partition_gaps` 和消费延迟（lag）。
+
+启动新任务时会保留上次成功的 ID 和时间。刷新期间，物化视图中的数据可能已变化，不能把当前查询结果当作上次成功的快照。
 
 日任务将输入集合、个数和摘要持久化后才提交 SQL。捕获中断时放弃未提交任务，通知继续待处理。刷新完成后先保存成功覆盖，再将 run 置为 SUCCEEDED；中断由下轮根据 Doris 任务恢复。月任务比较完整日版本集合，不依赖一条可能丢失的“月 dirty 更新”。
 
@@ -47,7 +66,12 @@ dist/usage-worker --config configs/usage-worker.local.json --once \
 
 ## 并发与接管
 
-所有 K8s 任务入口共用一个预建 Lease。holder 包含 Pod 名、Pod UID 和本次进程 UUID。每 20 秒续约，续约失败立即停止新操作；超过 45 秒无续约确认也停止。Lease 不是 Doris 强制 fencing：过期接管前必须确认旧 Pod 已终止或消失，且 Doris 没有在途刷新及该库在途 SQL（单 FE 检查 PROCESSLIST；多 FE 无法证明全部 SQL 结束时停止自动接管，须人工核验后清理旧 Lease）；无法确认则退出告警。
+所有 Kubernetes 任务共用一个预建的 Lease。持有者标识由 Pod 名、Pod UID 和进程 UUID 组成。任务每 20 秒续约一次。续约失败时立即停止发起新操作，超过 45 秒未收到续约确认时也会停止。
+
+**Lease 过期不会阻止旧进程继续向 Doris 提交 SQL。** 接管前必须确认以下两点，无法确认时退出并告警。
+
+1. 旧 Pod 已终止或消失。
+2. Doris 没有正在执行的刷新任务或针对该库的 SQL。单 FE 环境检查 `PROCESSLIST`。多 FE 环境若无法确认全部 SQL 已结束，应停止自动接管，人工核验后再清理旧 Lease。
 
 本地模式使用所有入口共用的文件锁，只适合单机/隔离库，不能与 K8s 同库混用。Forbid 仅约束同一 CronJob，不能独立代替 Lease。
 
@@ -61,10 +85,19 @@ Worker 提交前记录既有任务 ID 基线，只匹配新出现且目标完全
 
 ## 迁移与交付
 
-当前模型按 001_init.sql、002_consumer_coordination.sql、003_usage_summaries.sql 初始化。001 定义原始事实及明细诊断，002 定义通知、消费凭据和恢复事实，003 定义请求诊断投影、基于 usage_effective 的日汇总、累加日结果的月汇总及刷新状态。全部采用最终定义，不再创建旧汇总表，也不执行历史补丁。
+新库按顺序执行以下四个脚本，直接创建当前结构，无需创建旧汇总表或执行历史补丁。
+
+1. `001_init.sql` 创建原始事件表、冲突和拒收记录表，以及明细与诊断视图。
+2. `002_consumer_coordination.sql` 创建日期通知、消费凭据和分区恢复表。
+3. `003_usage_summaries.sql` 创建请求统计视图、日/月物化视图和刷新状态表。日汇总读取 `usage_effective`，月汇总累加每日结果。
+4. `004_observer_direct.sql` 创建 Observer 直写所需的拒收记录表和批次凭据表。
 
 已有北京时间库升级日/月视图的顺序见[数据库部署说明](../deploy/doris/README.md)。其他旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Observer，Kafka 模式同时部署 Consumer，最后开启汇总任务及历史回填。
 
-本次日期口径切换同样要求空库：已有 UTC 分区不能通过 `CREATE TABLE IF NOT EXISTS` 转成北京时间。初始化工具会拒绝动态分区时区不为 `Asia/Shanghai` 的旧表，禁止混写两个日期口径。标准 Unix 毫秒和 Lease RFC3339 时间保持原定义，日志时间戳仍可使用 UTC；数据库审计时间与业务日期固定使用北京时间。
+从 UTC 切换到北京时间时需要空库。已有 UTC 分区不能通过 `CREATE TABLE IF NOT EXISTS` 转成北京时间。初始化工具会拒绝动态分区时区不为 `Asia/Shanghai` 的旧表，禁止混写两个日期口径。
 
-查询示例见 scripts/sql/query_usage_mv.sql，状态查询见 scripts/sql/summary_mv_status.sql。监控至少检查最后成功统计日期、最老未完成日期、失败/不确定任务、待更新月份和 GAP；K8s 任务退出非零应告警。
+标准 Unix 毫秒和 Lease RFC3339 时间保持原定义，日志时间戳仍可使用 UTC；数据库审计时间与业务日期固定使用北京时间。
+
+查询示例见[用量统计 SQL](../scripts/sql/query_usage_mv.sql)和[刷新状态 SQL](../scripts/sql/summary_mv_status.sql)。
+
+监控至少检查最后成功统计日期、最老未完成日期、失败/不确定任务、待更新月份和 GAP；K8s 任务退出非零应告警。

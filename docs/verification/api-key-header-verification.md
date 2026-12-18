@@ -19,7 +19,9 @@
 | TestBearerPrivacyAndInvalidInputs | PASS | 真实采集链路，合法/重复/拼接/缺失/非 Bearer 凭据；检查业务转发、Doris、Kafka 及组件日志的隐私。 |
 | TestWasmConfigurationDiagnosticsAndFailOpen | PASS | JSON 和 Struct 各注入多字段错误、类型错误和 API key 头名重复；核对诊断、业务正文透传与敏感内容不入日志。 |
 
-成功运行诊断目录：`.tmp/k8s-collection/kind-kind/metering-wasm-api-key-headers/314ecc989bbd/`，含 `result.json` 与 `integration.log`；入口日志 `/tmp/api-key-k8s-rerun.log`。采集 Wasm SHA-256 为 `83cb82955615c782e86111ee96a2be60595edd787c76c1f063b28374858d2624`。
+成功运行诊断目录：`.tmp/k8s-collection/kind-kind/metering-wasm-api-key-headers/314ecc989bbd/`，含 `result.json` 与 `integration.log`；入口日志 `/tmp/api-key-k8s-rerun.log`。
+
+采集 Wasm SHA-256 为 `83cb82955615c782e86111ee96a2be60595edd787c76c1f063b28374858d2624`。
 
 首轮新增用例的合成接收端漏填 ACK 原因码，触发 Wasm 协议保护而漏采，业务仍为 200。修正接收端后，重跑相同三个顶层用例及其全部子用例通过，未放宽断言。首轮诊断保留于同目录下的 `e29a79bf5d09/`。
 

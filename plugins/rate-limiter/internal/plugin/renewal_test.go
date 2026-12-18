@@ -352,3 +352,25 @@ func TestMissingCredentialsFailOpenOnDispatchOrTimerFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestLeaseScheduleHandlesPendingExpiryAndReplacement(t *testing.T) {
+	r, host, now := newRenewalHost(t, nil)
+	cs := r.counterService
+	r.trackLease("long", cs, *now)
+	cs.LeaseTTLMS = 300
+	r.trackLease("short", cs, *now)
+	*now = now.Add(100 * time.Millisecond)
+	host.Tick()
+	require.True(t, r.activeLeases["short"].pending)
+	require.False(t, r.activeLeases["long"].pending)
+	*now = now.Add(200 * time.Millisecond)
+	host.Tick()
+	require.NotContains(t, r.activeLeases, "short")
+	require.Len(t, r.leaseSchedule, 1)
+	r.trackLease("long", cs, *now)
+	require.Len(t, r.leaseSchedule, 1)
+	require.Equal(t, map[time.Duration]int{100 * time.Millisecond: 1}, r.leaseIntervals)
+	r.removeLease("long")
+	require.Empty(t, r.leaseSchedule)
+	require.Empty(t, r.leaseIntervals)
+}

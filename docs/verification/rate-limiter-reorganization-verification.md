@@ -1,6 +1,6 @@
 # 限流合仓验证
 
-2026-12-10 在 `kind-kind` 的 Kubernetes 1.22.17 和 Istio 1.13.5 上执行，代理镜像为 `istio/proxyv2:1.13.5`。
+**合仓后的双插件测试未全部通过。** 2026-12-10 在 `kind-kind` 上执行测试，集群使用 Kubernetes 1.22.17、Istio 1.13.5 和代理镜像 `istio/proxyv2:1.13.5`。下文分别记录构建、单项测试和故障场景的结果。
 
 - `make test` 通过，覆盖 137 项 Python 用例及根模块、采集 Wasm、限流 Wasm 的 Go race 测试。两个 Wasm 通过 ABI 检查。
 - `make k8s-test-rate-limiter` 的 69 项全部通过。两个网关副本验证了新 Host 名单、API Key 并发配额、超限拒绝、故障放行和恢复。报告位于 `dist/e2e/20261210-071429/report.md`。

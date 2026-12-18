@@ -3,3 +3,4 @@ routing:
   weights:
     running_requests: 4
     context_length: 8
+    kv_cache: 2

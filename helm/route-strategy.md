@@ -67,7 +67,14 @@
   • 调度请求仅携带可信等级和脱敏身份，不向 EPP 传递明文 API Key，不向模型透传调度控制头。
   • 队列满、等待超时或 EPP 故障时，回退至池内正常转发。
 
-  ### 5. 混合加权策略
+  ### 5. KV Cache 利用率感知
+
+  routing:
+    strategy: kv_cache
+
+  EPP 从模型推理端口的 /metrics 读取 vllm:kv_cache_usage_perc，使用 kv-cache-utilization-scorer 按 1 减去利用率评分。利用率越低，得分越高，同分轮询。该策略可独立启用，排队阈值 kv_cache_threshold 不参与选址评分。
+
+  ### 6. 混合加权策略
 
   routing:
     strategy: weighted
@@ -75,6 +82,7 @@
     weights:
       running_requests: 4
       context_length: 8
+      kv_cache: 2
 
     priority_queue:
       enabled: true
@@ -83,6 +91,9 @@
 
   综合得分 = 运行请求数得分 × 4
            + 上下文匹配得分 × 8
+           + KV Cache 得分 × 2
+
+  kv_cache 权重可选，取值为 1 到 100 的整数，省略时只使用原有两项评分。
 
   使用 EPP 原生评分机制，选择综合得分最高的实例，同分轮询。权重只表示相对重要程度，无需合计为 100。
 
@@ -94,7 +105,9 @@
   ──────────────────  ────────────────────────  ────────────────
    context_length      输入 Token 长度           是
   ──────────────────  ────────────────────────  ────────────────
-   weighted            运行请求数与上下文加权    是
+   kv_cache            KV Cache 利用率          是
+  ──────────────────  ────────────────────────  ────────────────
+   weighted            多项得分加权              是
 
   开启排队的轮询模式由 EPP 负责排队，出队后继续使用轮询选址。
 

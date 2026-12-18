@@ -3,6 +3,7 @@
 {{- $mix := eq $r.strategy "weighted" -}}
 {{- $context := or $mix (eq $r.strategy "context_length") -}}
 {{- $running := or $mix (eq $r.strategy "running_requests") -}}
+{{- $kv := or (eq $r.strategy "kv_cache") (and $mix (hasKey $r.weights "kv_cache")) -}}
 {{- $bands := dict -}}
 {{- $order := list -}}
 {{- range $name, $value := $q.priorities -}}
@@ -75,6 +76,9 @@ plugins:
   {{- if $running }}
   - type: running-requests-size-scorer
   {{- end }}
+  {{- if $kv }}
+  - type: kv-cache-utilization-scorer
+  {{- end }}
   - type: metrics-data-source
     parameters:
       scheme: http
@@ -91,5 +95,9 @@ schedulingProfiles:
       {{- if $running }}
       - pluginRef: running-requests-size-scorer
         weight: {{ ternary $r.weights.running_requests 1 $mix }}
+      {{- end }}
+      {{- if $kv }}
+      - pluginRef: kv-cache-utilization-scorer
+        weight: {{ ternary $r.weights.kv_cache 1 $mix }}
       {{- end }}
       - pluginRef: max-score-picker

@@ -115,13 +115,14 @@ epp:
   resources: {}
 
 routing:
-  # least_request（与独立发行包一致） / round_robin / running_requests / context_length / weighted
+  # least_request（与独立发行包一致） / round_robin / running_requests / kv_cache / context_length / weighted
   strategy: least_request
   context_length:
     label: llm-d.ai/context-length-range
   weights:
     running_requests: 4
     context_length: 8
+    # kv_cache: 2  # 仅 weighted 使用，省略时不参与评分
   priority_queue:
     # 启用 auth 后由网关注入等级和身份，关闭 auth 时须由可信入口覆盖
     enabled: false

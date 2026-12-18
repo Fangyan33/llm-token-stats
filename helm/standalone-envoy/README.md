@@ -121,10 +121,20 @@ auth:
 | least_request | 默认与发行包一致，按 Envoy 本地活跃请求数选择实例。开启排队后仍由 Envoy 选址 |
 | round_robin | 由 Envoy 轮询。开启排队后由 EPP 对同分候选轮询 |
 | running_requests | 从模型推理端口的 HTTP /metrics 读取 vllm:num_requests_running，运行请求较少的实例得分高 |
+| kv_cache | 从模型推理端口的 HTTP /metrics 读取 `vllm:kv_cache_usage_perc`，优先选择 KV Cache 利用率低的实例 |
 | context_length | 根据估算输入 Token 数和模型 Pod 上的 llm-d.ai/context-length-range 标签过滤并评分 |
-| weighted | 上下文范围过滤后按上下文匹配分和运行请求数得分加权求和，最高分胜出，同分轮询 |
+| weighted | 上下文范围过滤后按上下文匹配分、运行请求数得分和可选的 KV Cache 得分加权求和，最高分胜出，同分轮询 |
 
-上下文标签示例为 `0-8192` 和 `8193-131072`，两端都包含。无范围标签的实例仍可入选。估算值可能与模型 tokenizer 不同。权重是 1 到 100 的整数，无需合计为 100。以下示例同时启用两项评分和优先级排队。
+单独按 KV Cache 利用率选址时，使用 [kv_cache.yaml](examples/kv_cache.yaml)。Chart 自动启用 EPP，无需开启排队。
+
+```yaml
+routing:
+  strategy: kv_cache
+```
+
+模型上报 0 到 1 的利用率，EPP 按 `1 − 利用率` 评分。例如 20% 得 0.8 分，80% 得 0.2 分，优先选择前者。最高分相同的实例轮询。`routing.priority_queue.kv_cache_threshold` 只参与排队判断，不会按阈值剔除实例。指标缺失时沿用 EPP 原生处理，短时间内可能仍选中原实例，不能依赖缺失指标触发轮询。
+
+上下文标签示例为 `0-8192` 和 `8193-131072`，两端都包含。无范围标签的实例仍可入选。估算值可能与模型 tokenizer 不同。权重是 1 到 100 的整数，无需合计为 100。省略 `routing.weights.kv_cache` 时，weighted 仍只使用上下文和运行请求数两项评分。以下示例同时启用三项评分和优先级排队。
 
 ```yaml
 routing:
@@ -132,6 +142,7 @@ routing:
   weights:
     context_length: 8
     running_requests: 4
+    kv_cache: 2
   priority_queue:
     enabled: true
     priorities:

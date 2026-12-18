@@ -49,7 +49,7 @@ class ChartTests(unittest.TestCase):
         render("istio.hosts=a.example.com", invalid=True)
 
     def test_strategies(self):
-        for mode in ("least_request", "round_robin", "context_length", "running_requests", "weighted"):
+        for mode in ("least_request", "round_robin", "context_length", "running_requests", "kv_cache", "weighted"):
             for queue in (True, False):
                 with self.subTest(mode=mode, queue=queue):
                     docs = render("routing.strategy=" + mode,
@@ -90,6 +90,14 @@ class ChartTests(unittest.TestCase):
                                          mode in ("weighted", "running_requests"))
                         self.assertEqual("context-length-aware" in plugins,
                                          mode in ("weighted", "context_length"))
+                        kv = "kv-cache-utilization-scorer"
+                        self.assertEqual(kv in plugins, mode == "kv_cache")
+                        profile = cfg["schedulingProfiles"][0]["plugins"]
+                        if mode == "kv_cache":
+                            self.assertEqual(profile, [{"pluginRef": kv, "weight": 1},
+                                                       {"pluginRef": "max-score-picker"}])
+                        else:
+                            self.assertNotIn(kv, [entry["pluginRef"] for entry in profile])
                         self.assertEqual("flowControl" in cfg, queue)
                         self.assertEqual("qos-contract" in plugins, queue)
                         if queue:
@@ -98,6 +106,23 @@ class ChartTests(unittest.TestCase):
                             qos = next(p["parameters"] for p in cfg["plugins"] if p["type"] == "qos-contract")
                             self.assertEqual(qos["defaultTeam"]["class"], "middle")
                             self.assertEqual([c["name"] for c in qos["classes"]], ["high", "middle", "low"])
+
+    def test_weighted_kv_cache(self):
+        for queue in (True, False):
+            with self.subTest(queue=queue):
+                docs = render("routing.strategy=weighted", "routing.weights.kv_cache=7",
+                              "routing.priority_queue.enabled=" + str(queue).lower())
+                data = next(d["data"] for d in docs if d["kind"] == "ConfigMap"
+                            and d["metadata"]["name"] == "deepseek-epp")
+                cfg = yaml.safe_load(data["plugins.yaml"])
+                self.assertIn({"type": "kv-cache-utilization-scorer"}, cfg["plugins"])
+                self.assertEqual(cfg["schedulingProfiles"][0]["plugins"], [
+                    {"pluginRef": "context-length-aware", "weight": 8},
+                    {"pluginRef": "running-requests-size-scorer", "weight": 4},
+                    {"pluginRef": "kv-cache-utilization-scorer", "weight": 7},
+                    {"pluginRef": "max-score-picker"},
+                ])
+                self.assertEqual("flowControl" in cfg, queue)
 
     def test_auth(self):
         render("auth.enabled=true", invalid=True)
@@ -236,6 +261,8 @@ class ChartTests(unittest.TestCase):
         for bad in ("redis.host=old", "observer.config_map=old", "observer.doris_secret=old",
                     "upstream.probe=http", "upstream.port=8000", "upstream.selector.app=vllm",
                     "routing.strategy=unknown", "routing.weights.context_length=0",
+                    "routing.weights.kv_cache=0", "routing.weights.kv_cache=-1",
+                    "routing.weights.kv_cache=1.5", "routing.weights.kv_cache=101",
                     "routing.priority_queue.priorities.high=0",
                     "routing.priority_queue.priorities.other=10",
                     r"upstream.members.pods[0].selector.app\.kubernetes\.io/instance=deepseek,upstream.members.pods[0].port=8000"):

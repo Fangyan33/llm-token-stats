@@ -14,5 +14,5 @@
 {{- end -}}
 
 {{- define "pool.epp" -}}
-{{- if or .Values.routing.priority_queue.enabled (has .Values.routing.strategy (list "running_requests" "context_length" "weighted")) -}}true{{- end -}}
+{{- if or .Values.routing.priority_queue.enabled (has .Values.routing.strategy (list "running_requests" "kv_cache" "context_length" "weighted")) -}}true{{- end -}}
 {{- end -}}

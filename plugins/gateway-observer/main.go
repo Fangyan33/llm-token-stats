@@ -109,6 +109,8 @@ type root struct {
 	q                  deadlines
 	budget             *podBudget
 	requestBudget      *podBudget
+	injectionBudget    *podBudget
+	paused             map[uint32]*httpContext
 	metrics            map[string]proxywasm.MetricCounter
 	gauges             map[string]proxywasm.MetricGauge
 	gaugeValues        [3]int64
@@ -218,6 +220,16 @@ func (r *root) OnPluginStart(_ int) types.OnPluginStartStatus {
 		} else {
 			r.budget.owner = r
 		}
+		if r.cfg.InjectStreamUsageEnabled && r.cfg.Enabled {
+			cfg := r.cfg
+			cfg.PodInflightBytes = injectionPodLimit
+			r.injectionBudget, budgetErr = newPodBudget(cfg, r.instanceID+"/stream-usage")
+			if budgetErr != nil {
+				r.logBudgetInitialization(budgetErr, "stream_usage", "skip_injection")
+			} else {
+				r.paused = make(map[uint32]*httpContext)
+			}
+		}
 		if r.cfg.RequestBodyCaptureEnabled && r.cfg.Enabled {
 			requestCfg := r.cfg
 			requestCfg.PodInflightBytes /= 4
@@ -266,6 +278,9 @@ func (r *root) drop(s *state, reason string) {
 	r.resourceMetrics()
 }
 func (r *root) cleanup() {
+	r.resumeExpired(true)
+	r.injectionBudget.close()
+	r.injectionBudget = nil
 	for _, c := range r.channels {
 		if c != nil {
 			r.failChannel(c, "shutdown")
@@ -649,6 +664,7 @@ func (r *root) OnClose(token, status uint32) {
 	}
 }
 func (r *root) OnTick() {
+	r.resumeExpired(false)
 	remaining := 256
 	for _, c := range r.channels {
 		if c == nil {
@@ -689,6 +705,9 @@ type httpContext struct {
 	root       *root
 	id         uint32
 	selected   bool
+	inject     bool
+	buffered   int
+	resumeAt   time.Time
 	cfg        gatewayconfig.Config
 	instanceID string
 	s          *state
@@ -770,6 +789,10 @@ func (h *httpContext) OnHttpRequestHeaders(_ int, eos bool) types.Action {
 	h.cfg = r.cfg
 	h.instanceID = r.instanceID
 	r.count("requests_selected")
+	if !eos && r.injectionBudget != nil {
+		// Snapshot original request headers before removing Content-Length.
+		defer h.prepareInjection()
+	}
 	if r.budget == nil || !r.budget.take(0, 0, 1) {
 		r.budget.logFailure(r, "observation_admission_failed", "skip_observation")
 		r.count("dropped_stream_limit")
@@ -807,19 +830,23 @@ func (h *httpContext) OnHttpRequestHeaders(_ int, eos bool) types.Action {
 	return types.ActionContinue
 }
 func (h *httpContext) OnHttpRequestBody(n int, eos bool) types.Action {
-	if n >= 0 && h.root.active(h.s) {
+	if n >= h.buffered && h.root.active(h.s) {
 		if h.cfg.RequestBodyCaptureEnabled {
-			h.observeRequest(n, eos)
+			h.observeRequest(h.buffered, n-h.buffered, eos)
 		}
-		h.s.offset[0] += uint64(n)
+		h.s.offset[0] += uint64(n - h.buffered)
 		h.s.eos[0] = eos
+	}
+	if h.inject {
+		return h.injectUsage(n, eos)
 	}
 	return types.ActionContinue
 }
 func (h *httpContext) OnHttpRequestTrailers(_ int) types.Action {
+	h.finishInjection()
 	if h.root.active(h.s) {
 		if h.cfg.RequestBodyCaptureEnabled {
-			h.observeRequest(0, true)
+			h.observeRequest(0, 0, true)
 		}
 		h.s.eos[0] = true
 	}
@@ -910,6 +937,7 @@ func (h *httpContext) OnHttpStreamDone() {
 		return
 	}
 	h.closed = true
+	h.finishInjection()
 	s := h.s
 	if !h.root.active(s) {
 		return

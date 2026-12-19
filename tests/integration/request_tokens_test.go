@@ -153,6 +153,11 @@ func TestRequestInputTokensThroughGatewayToDoris(t *testing.T) {
 
 func requestCaptureConfig(t *testing.T, bootstrap []byte, enabled bool) map[string]any {
 	t.Helper()
+	return requestOptionsConfig(t, bootstrap, enabled, false)
+}
+
+func requestOptionsConfig(t *testing.T, bootstrap []byte, enabled, inject bool) map[string]any {
+	t.Helper()
 	var cfg map[string]any
 	if err := json.Unmarshal(bootstrap, &cfg); err != nil {
 		t.Fatal(err)
@@ -167,6 +172,7 @@ func requestCaptureConfig(t *testing.T, bootstrap []byte, enabled bool) map[stri
 		t.Fatal(err)
 	}
 	settings["request_body_capture_enabled"] = enabled
+	settings["inject_stream_usage_enabled"] = inject
 	encoded, _ := json.Marshal(settings)
 	configuration["value"] = string(encoded)
 	return cfg
@@ -204,5 +210,60 @@ func checkStoredRequestBody(t *testing.T, db *sql.DB, xid string, captured, dire
 	var sourceCount int
 	if err := db.QueryRow("SELECT COUNT(*) FROM metering_development.events_raw WHERE x_request_id=? AND (observer_source_id IS NOT NULL)=?", xid, direct).Scan(&sourceCount); err != nil || sourceCount != 2 {
 		t.Fatalf("unexpected ingest source: %d %v", sourceCount, err)
+	}
+}
+
+func TestStreamUsageInjection(t *testing.T) {
+	bootstrap, err := os.ReadFile("../../dist/envoy.remote.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _, _ := startEnvoy(t, requestOptionsConfig(t, bootstrap, true, true), true)
+	for _, tc := range []struct {
+		name, extra string
+		delay       time.Duration
+		inject      bool
+	}{
+		{"single", "", 0, true},
+		{"split", "", 50 * time.Millisecond, true},
+		{"timeout", "", 800 * time.Millisecond, false},
+		{"explicit_false", `,"stream_options":{"include_usage":false}`, 0, false},
+		{"oversize", `,"padding":"` + strings.Repeat("x", 512<<10) + `"`, 10 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := `{"test_case":"injection","stream":true` + tc.extra
+			body := prefix + "}"
+			var reader io.Reader = strings.NewReader(body)
+			if tc.delay > 0 {
+				r, w := io.Pipe()
+				defer r.Close()
+				reader = r
+				go func() {
+					defer w.Close()
+					_, _ = io.WriteString(w, body[:12])
+					time.Sleep(tc.delay)
+					_, _ = io.WriteString(w, body[12:])
+				}()
+			}
+			req, err := http.NewRequest("POST", base+"/v1/chat/completions", reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "model.example.invalid"
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-request-id", uuid(t))
+			res, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			data, err := io.ReadAll(res.Body)
+			if tc.inject {
+				body = prefix + `,"stream_options":{"include_usage":true}}`
+			}
+			if err != nil || res.StatusCode != 200 || res.Header.Get("x-test-body-sha256") != fmt.Sprintf("%x", sha256.Sum256([]byte(body))) || bytes.Contains(data, []byte(`"usage"`)) != tc.inject {
+				t.Fatalf("unexpected forwarding or usage, status=%d err=%v", res.StatusCode, err)
+			}
+		})
 	}
 }

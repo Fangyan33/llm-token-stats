@@ -21,6 +21,7 @@ type Config struct {
 	SchemaVersion             int64    `json:"schema_version"`
 	Enabled                   bool     `json:"enabled"`
 	MetricsEnabled            bool     `json:"metrics_enabled"`
+	InjectStreamUsageEnabled  bool     `json:"inject_stream_usage_enabled,omitempty"`
 	RequestBodyCaptureEnabled bool     `json:"request_body_capture_enabled"`
 	ConfigVersion             string   `json:"config_version"`
 	ObserverCluster           string   `json:"observer_cluster"`

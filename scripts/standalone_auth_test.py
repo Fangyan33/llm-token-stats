@@ -31,7 +31,15 @@ class Mock(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("content-length", "0")))
+        if self.headers.get("transfer-encoding", "").lower() == "chunked":
+            parts = []
+            while size := int(self.rfile.readline().split(b";", 1)[0], 16):
+                parts.append(self.rfile.read(size))
+                self.rfile.readline()
+            self.rfile.readline()
+            body = b"".join(parts)
+        else:
+            body = self.rfile.read(int(self.headers.get("content-length", "0")))
         name = self.server.role
         self.server.events.append((name, self.path, self.headers, body))
         status, data = 200, b'{"allowed":true}'
@@ -68,7 +76,7 @@ class StandaloneAuth(unittest.TestCase):
                 "docker", "build", "-q", "-f", ROOT / "deploy/standalone/Dockerfile", stage
             ], text=True).strip()
 
-    def start(self, broken=False, queue=True, invalid_pool=False, simulator=False):
+    def start(self, broken=False, queue=True, invalid_pool=False, simulator=False, inject=False):
         self.events = []
         servers = {}
         for role in ("auth-service", "epp-pick", "models", "counter-service"):
@@ -89,6 +97,7 @@ class StandaloneAuth(unittest.TestCase):
         raw = subprocess.check_output([
             "helm", "template", "deepseek", ROOT / "helm/standalone-envoy", "-n", "ai",
             "--set", "auth.enabled=true,service.port=8150,"
+            f"observer.inject_stream_usage_enabled={str(inject).lower()},"
             f"{auth_settings},routing.priority_queue.enabled={str(queue).lower()}"])
         files = next(d["data"] for d in yaml.safe_load_all(raw)
                      if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "deepseek")
@@ -184,6 +193,35 @@ class StandaloneAuth(unittest.TestCase):
         self.assertNotIn(TIER, model)
         self.assertNotIn(IDENTITY, model)
         self.assertEqual(model.get("authorization"), "Bearer " + KEY)
+
+    def test_stream_usage_injection(self):
+        self.start(inject=True)
+        self.auth.answer = (200, b'{"allowed":true,"reason":"authorized","inference_tier":"high"}', 0)
+        original = b'{"stream":true}'
+        rewritten = b'{"stream":true,"stream_options":{"include_usage":true}}'
+        padding = b" " * (512 * 1024 - len(original))
+        for delay, body, expected in (
+            (0, original, rewritten),
+            (.1, original, rewritten),
+            (.8, original, original),
+            (0, original + padding, rewritten + padding),
+            (0, original + padding + b" ", original + padding + b" "),
+        ):
+            with self.subTest(delay=delay, size=len(body)):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+                self.addCleanup(conn.close)
+                conn.putrequest("POST", PATH, skip_host=True)
+                conn.putheader("Host", "deepseek.ai.test")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(len(body)))
+                conn.endheaders()
+                conn.send(body[:5])
+                time.sleep(delay)
+                conn.send(body[5:])
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertTrue(res.read() == expected, "unexpected upstream body")
+                conn.close()
 
     def test_auth_simulator(self):
         self.start(simulator=True)

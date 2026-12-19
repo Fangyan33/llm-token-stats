@@ -12,8 +12,9 @@ Wasm 在资源限额内将响应分片发送给 Observer。Observer 解析数据
 
 支持 OpenAI 兼容的 Chat Completions JSON 和 SSE 响应。请求与响应的处理规则如下。
 
-- **响应**中的 `usage` 由模型服务提供。网关不会添加或覆盖 `include_usage`。缺失的响应值保持 `null/unknown`，不估算也不补零。
-- **请求正文**默认不读取，即使上下文达到 1M token，也不会为采集复制请求正文。显式开启采集后，Wasm 只能在限额内分片发送，不能解析、校验、完整缓冲或改写正文。输入估算只写入开始事件。
+- **响应**中的 `usage` 由模型服务提供。网关默认不添加 `include_usage`，始终保留客户端显式值。缺失的响应值保持 `null/unknown`，不估算也不补零。
+- **可选注入** 仅显式开启 `inject_stream_usage_enabled` 时，Wasm 可为流式聊天请求暂缓转发、解析并补入缺失的 `stream_options.include_usage: true`，保留客户端显式值。正文上限 512 KiB，Pod 独立缓冲预算 128 MiB，首片起最多等待 500 ms。超限、超时或失败时放行原正文。
+- **请求正文**默认不读取，即使上下文达到 1M token，也不会为采集复制请求正文。显式开启采集后，采集逻辑只能在限额内分片发送，不能解析、校验、完整缓冲或改写正文。输入估算只写入开始事件。
 - **请求大小**由网关原有的业务配置限制。32 MiB 是透传测试使用的边界值。
 
 Wasm 保留请求头元数据、状态及时间事实，request_model 由 Observer 从已采集请求正文提取，仅写开始事件，关闭采集或未知为 null；response_model 仍来自响应。
@@ -333,6 +334,7 @@ Kafka 模式按分区连续提交 offset。原始或拒收记录、冲突标记�
   "transport_batch_max_bytes": 32768,
   "transport_batch_max_frames": 128,
   "metrics_enabled": false,
+  "inject_stream_usage_enabled": false,
   "request_body_capture_enabled": false,
   "api_key_header": [
     "Authorization"
@@ -388,6 +390,14 @@ Wasm 在响应正文回调入口采集 `BodyChunk.observed_elapsed_us`，同一�
 时间缺失或倒退只降级相应时间字段，不改变 usage 接纳。Consumer 按原值写入 Doris，明细视图计算 TTFT/TPOT；性能与用量链路不使用请求估算，也不保存逐片段时间列表。
 
 详细口径、NULL 条件及查询示例见[请求性能指标](request-performance.md)。
+
+## 流式请求用量注入
+
+仅显式开启 `inject_stream_usage_enabled` 时，Wasm 可为流式聊天请求暂缓转发、解析并补入缺失的 `stream_options.include_usage: true`，保留客户端显式值。正文上限 512 KiB，Pod 独立缓冲预算 128 MiB，首片起最多等待 500 ms。超限、超时或失败时放行原正文。
+
+该选项默认关闭，独立于 `request_body_capture_enabled`。仅处理命中采集规则的未压缩 `POST /v1/chat/completions` JSON 请求，要求 `stream` 为布尔值 `true`。`stream_options` 缺失或为 `null` 时创建对象。双开时旁路采集客户端原始正文。候选请求会移除 `Content-Length`，即使最终没有注入，HTTP/1.1 上游也可能收到分块传输。启用前请确认上游兼容该选项和分块传输。
+
+分片请求从首个正文回调开始计时，每个暂停请求预留 512 KiB。Pod 最多同时为 256 个请求预留额度。500 ms 到期后由下一次定时回调恢复转发。128 MiB 只约束分片缓冲预留量，进程 RSS 还包括 Envoy 和 Wasm 的其他开销。请求是否为流式要在正文完整后才能判断，因此非流式分片请求也可能短暂等待。
 
 ## 请求体输入 token 采集
 

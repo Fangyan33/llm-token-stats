@@ -47,8 +47,8 @@ func RewriteUsage(b []byte, max int) ([]byte, error) {
 		if e != nil || inner == nil {
 			return nil, ErrInvalid
 		}
-		if u, ok := inner["include_usage"]; ok {
-			es = append(es, edit{opts.Start + u.Start, opts.Start + u.End, []byte("true")})
+		if _, ok := inner["include_usage"]; ok {
+			return b, nil
 		} else {
 			comma := []byte(",")
 			if len(inner) == 0 {

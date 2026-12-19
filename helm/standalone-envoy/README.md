@@ -182,3 +182,16 @@ helm lint --strict .
 python3 tests/test_render.py
 helm template deepseek . -n ai -f examples/priority_queue.yaml
 ```
+
+## 流式请求用量注入
+
+该功能默认关闭。使用包含新版 gateway-observer Wasm 的 Envoy 镜像，在 values 中开启以下选项。
+
+```yaml
+observer:
+  inject_stream_usage_enabled: true
+```
+
+网关只处理命中采集规则的未压缩 `POST /v1/chat/completions` JSON 请求。当 `stream: true` 且缺少 `stream_options.include_usage` 时，网关补入 `true`。客户端显式传入的 `false` 会保留。此功能独立于正文采集，无需修改 Observer 服务配置。
+
+网关需要读完正文才能判断是否为流式请求。分片正文最多等待 500 ms，单请求上限 512 KiB，每个 Pod 的独立缓冲预算为 128 MiB。超限、超时或注入失败时发送原正文。候选请求会移除 `Content-Length`，即使最终未注入，HTTP/1.1 上游也可能收到分块传输。启用前请确认上游兼容该选项和分块传输。

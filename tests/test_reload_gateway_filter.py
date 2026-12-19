@@ -45,6 +45,28 @@ class ReloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Reloader('kind-kind', 'test', 'another-filter', rate_limiter=True)
 
+    def test_coexistence_apply_never_restores_an_old_subscription(self):
+        from k8s_coexistence import fresh_subscription
+
+        for limiter in (False, True):
+            original = self.resource()
+            if limiter:
+                original['metadata']['name'] = 'rate-limiter-plugin'
+                config = original['spec']['configPatches'][0]['patch']['value']['typed_config']['config']
+                config['name'] = 'rate-limiter-wasm'
+            previous = copy.deepcopy(original)
+            first = fresh_subscription(original)
+            second = fresh_subscription(original)
+            self.assertEqual(original, previous)
+            names = set()
+            for resource in (original, first, second):
+                index, _ = extension(resource, rate_limiter=limiter)
+                names.add(resource['spec']['configPatches'][index]['patch']['value']['name'])
+                self.assertEqual(resource['metadata'], original['metadata'])
+                self.assertEqual(resource['spec']['configPatches'][index]['patch']['value']['typed_config'],
+                                 original['spec']['configPatches'][index]['patch']['value']['typed_config'])
+            self.assertEqual(len(names), 3)
+
     def test_stats_must_belong_to_requested_extension(self):
         samples = parse_stats('http.extension_config_discovery.llm-token-stats-test.config_reload: 2\n'
                               'extension_config_discovery.http_filter.llm-token-stats-test.config_reload: 3\n'

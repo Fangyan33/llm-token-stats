@@ -66,6 +66,9 @@ resources:
             transport_batch_max_frames: 128
             metrics_enabled: false
             request_body_capture_enabled: false
+            {{- if .Values.observer.inject_stream_usage_enabled }}
+            inject_stream_usage_enabled: true
+            {{- end }}
             api_key_header:
               - x-sfe-api-key
               - Authorization

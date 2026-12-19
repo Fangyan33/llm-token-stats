@@ -128,7 +128,7 @@ func main() {
 			if req.TestCase == "multiple_usage" || req.TestCase == "missing_done" {
 				fmt.Fprint(out, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
 			}
-			if req.TestCase != "missing_usage" && req.TestCase != "performance_missing_usage" {
+			if (req.TestCase != "injection" || req.Options.Include) && req.TestCase != "missing_usage" && req.TestCase != "performance_missing_usage" {
 				fmt.Fprint(out, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n")
 			}
 			if req.TestCase != "missing_done" {

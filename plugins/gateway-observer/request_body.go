@@ -23,7 +23,7 @@ func (h *httpContext) sendRequestStop() {
 	h.root.commit(s, false, n)
 	s.requestStopSent = true
 }
-func (h *httpContext) observeRequest(size int, eos bool) {
+func (h *httpContext) observeRequest(start, size int, eos bool) {
 	s := h.s
 	r := h.root
 	if !r.active(s) || s.requestComplete {
@@ -49,7 +49,7 @@ func (h *httpContext) observeRequest(size int, eos bool) {
 		var b []byte
 		var err error
 		if count > 0 {
-			b, err = proxywasm.GetHttpRequestBody(from, count)
+			b, err = proxywasm.GetHttpRequestBody(start+from, count)
 		}
 		if err != nil || len(b) != count {
 			r.repeatedLog(logsafe.Error, "request_body_read_failed", "host_status", hostError(err), "expected_bytes", strconv.Itoa(count), "actual_bytes", strconv.Itoa(len(b)), "action", "skip_request_body_capture")

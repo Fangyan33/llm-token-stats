@@ -43,6 +43,10 @@ spec:
             inclusionRegexps:
               - ".*extension_config_discovery.*"
     spec:
+      # Resolve service.namespace.svc.cluster.local before appending search domains.
+      dnsConfig:
+        options:
+          - {name: ndots, value: "4"}
       containers:
         - name: istio-proxy
           image: docker.io/istio/proxyv2:1.13.5

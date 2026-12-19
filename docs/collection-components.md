@@ -285,7 +285,7 @@ Observer / Consumer 不维护服务或 Host 白名单，仍校验配置版本、
 
 ## 网关响应采集
 
-请求头和正文直接 Continue；默认不读取请求正文，显式开启 request_body_capture_enabled 时仅有界分片旁路发送，禁止在 Wasm 中解析、校验、完整缓冲或改写。
+默认不读取请求正文。开启 `request_body_capture_enabled` 仅旁路发送原正文，采集本身直接 Continue。仅显式开启 `inject_stream_usage_enabled` 时，Wasm 可为流式聊天请求暂缓转发、解析并补入缺失的 `stream_options.include_usage: true`，保留客户端显式值。正文上限 512 KiB，Pod 独立缓冲预算 128 MiB，首片起最多等待 500 ms。超限、超时或失败时放行原正文。
 
 模型服务负责返回 usage；缺失时保存 null/unknown，request_model 由 Observer 从已采集正文提取，仅写请求事件，关闭或未知为 null。
 

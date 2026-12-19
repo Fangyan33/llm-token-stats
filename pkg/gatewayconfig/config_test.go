@@ -267,3 +267,29 @@ func TestUserHeaderLists(t *testing.T) {
 		}
 	}
 }
+
+func TestInjectStreamUsageSwitch(t *testing.T) {
+	b, err := os.ReadFile("../../configs/gateway-observer.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	const key = "inject_stream_usage_enabled"
+	delete(raw, key)
+	b, _ = json.Marshal(raw)
+	if c, err := Decode(b); err != nil || c.InjectStreamUsageEnabled {
+		t.Fatal("expected default off", err)
+	}
+	for _, value := range []any{false, true, nil, "true", 1} {
+		raw[key] = value
+		b, _ = json.Marshal(raw)
+		c, err := Decode(b)
+		want, valid := value.(bool)
+		if (err == nil) != valid || valid && c.InjectStreamUsageEnabled != want {
+			t.Fatal("unexpected switch result", value, err)
+		}
+	}
+}

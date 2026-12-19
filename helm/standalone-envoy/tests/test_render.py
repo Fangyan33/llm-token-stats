@@ -26,6 +26,20 @@ def render(*settings, invalid=False, chart=CHART, release="deepseek"):
 
 
 class ChartTests(unittest.TestCase):
+    def test_stream_usage(self):
+        key = "inject_stream_usage_enabled"
+        for value in (None, "false", "true"):
+            docs = render(*([] if value is None else [f"observer.{key}={value}"]))
+            config = next(doc["data"]["gateway-observer.yaml"] for doc in docs
+                          if "gateway-observer.yaml" in doc.get("data", {}))
+            plugin = yaml.safe_load(config)["resources"][0]["typed_config"]["config"]
+            settings = plugin["configuration"]["value"]
+            if value == "true":
+                self.assertIs(settings[key], True)
+            else:
+                self.assertNotIn(key, settings)
+        render(f"observer.{key}=invalid", invalid=True)
+
     def test_istio(self):
         for settings, hosts in [
             ([], ["deepseek.ai.paic.com.cn"]),

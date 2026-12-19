@@ -38,7 +38,8 @@
 ### 6.1 用量采集
 
 - 业务经网关直达模型服务，Wasm 有界异步旁路，Observer 定稿写入本副本 SQLite 后直写 Doris 或发 Kafka。Consumer 确认 Doris 可见后提交 offset。旁路、指标和入库故障均不得影响转发。
-- 请求和响应回调直接 `Continue`。默认不读请求正文，开启 `request_body_capture_enabled` 后才旁路发送。请求和响应每片最多 16 KiB，保留响应原回调时间。JSON、SSE、tokenizer 和计时解析由 Observer 完成。Wasm 禁止解析、校验、完整缓冲或改写正文。
+- 采集本身的请求和响应回调直接 `Continue`。默认不读请求正文，开启 `request_body_capture_enabled` 后才旁路发送。请求和响应每片最多 16 KiB，保留响应原回调时间。JSON、SSE、tokenizer 和计时解析由 Observer 完成。采集逻辑禁止解析、校验、完整缓冲或改写正文。
+- 仅显式开启 `inject_stream_usage_enabled` 时，Wasm 可为流式聊天请求暂缓转发、解析并补入缺失的 `stream_options.include_usage: true`，保留客户端显式值。正文上限 512 KiB，Pod 独立缓冲预算 128 MiB，首片起最多等待 500 ms。超限、超时或失败时放行原正文。
 - 输入估算仅写 `request_started.usage.input_tokens`，标为 `estimated`，不补齐响应或计入有效用量。响应只用服务端上报值。估算失败或上报缺失保留 `null/unknown`。`request_model` 仅在完整合法请求的开始事件写入，其余为 `null`。
 - 每 Worker 使用固定数量共享 gRPC 流，单次观察结束不关流。Pod 级 SharedData CAS 跨 Worker 限制观察、待发和未确认记录。额度不足立即跳过，超时或传输故障有界清理，业务和旁路均不重发。
 - 单 Pod 目标为 200 QPS、60 秒流，启用前后额外 RSS ≤ 2048 MiB（含 Wasm 和 Envoy native 状态）。负载分布和对照实测见[采集规格](docs/spec/gateway-collection.md#11-容量与验收)。

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from k8s_collection import ROOT, decode_resources, require, run, wait_for, walk, write_json
 from package_distribution import RATE_LIMITER_WASM, RUNTIME_IMAGES, build_counter_image
-from reload_gateway_filter import Reloader
+from reload_gateway_filter import Reloader, extension as validate_extension
 
 COUNTER = 'rate-limiter-counter-service'
 REDIS = 'rate-limiter-redis'
@@ -40,6 +40,20 @@ def build_images(h):
         run(['kind', 'load', 'docker-image', image, '--name', h.args.kind_cluster], timeout=240, capture=False)
 
 
+def fresh_subscription(resource):
+    """Keep the EnvoyFilter identity but never reapply a retired ECDS name."""
+    limiter = resource['metadata']['name'] == LIMITER
+    index, _ = validate_extension(resource, rate_limiter=limiter)
+    updated = copy.deepcopy(resource)
+    patches = updated['spec']['configPatches']
+    http = next(p for p in patches if p['applyTo'] == 'HTTP_FILTER')
+    prefix = 'llm-token-stats-rate-limiter-ecds-' if limiter else 'llm-token-stats-ecds-'
+    name = prefix + uuid.uuid4().hex
+    patches[index]['patch']['value']['name'] = name
+    http['patch']['value']['name'] = name
+    return updated
+
+
 def checks(h):
     ns = h.namespace
     selector = {'istio': ns}
@@ -50,6 +64,7 @@ def checks(h):
     # tests identity selection without an extra live-stream configuration update.
     observer_patch = next(p for p in observer['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
     observer_cfg = observer_patch['patch']['value']['typed_config']['config']['configuration']['value']
+    observer_cfg['inject_stream_usage_enabled'] = True
     observer_cfg['user_id_header'] = ['x-quota-user', 'x-sfe-user-id']
     previous_image = h.args.rate_limiter_upgrade_image
     current_image = h.images['counter-service']
@@ -255,7 +270,7 @@ def checks(h):
         workload['spec']['template']['metadata'].setdefault('annotations', {})['sidecar.istio.io/inject'] = 'false'
         h.apply(workload)
         rollout('deployment/' + COUNTER)
-        h.apply(limiter)
+        h.apply(fresh_subscription(limiter))
         pods = set_wasm_conversion('false')
         require(h.get('-n', ns, 'get', 'envoyfilter', LIMITER)['metadata']['uid'] == old_uid,
                 '升级重建了限流 EnvoyFilter')
@@ -264,11 +279,11 @@ def checks(h):
                           '/root/rate-limiter-plugin.wasm').split()[0]
         require(actual == hashlib.sha256(RATE_LIMITER_WASM.read_bytes()).hexdigest(), '升级后的镜像与独立 Wasm 不一致')
     else:
-        h.apply(limiter)
+        h.apply(fresh_subscription(limiter))
         limit(0)
         pods = sorted(p['metadata']['name'] for p in h.pods(GATEWAY))
         require(len(pods) == 2, '共存测试需要两个网关副本')
-    h.apply(observer)
+    h.apply(fresh_subscription(observer))
     active_observer = Reloader(h.args.context, ns, h.filter_name).reload()['discovery_name']
     active_limiter = reload_limiter()
     wait_policy_denial(pods)
@@ -281,7 +296,7 @@ def checks(h):
     remove_filter(LIMITER)
     expect_filter_order(pods, active_observer, None)
     record('limiter_disabled', [traffic(pod, 200, observed=True) for pod in pods])
-    h.apply(limiter)
+    h.apply(fresh_subscription(limiter))
     active_limiter = reload_limiter()
     wait_policy_denial(pods)
     expect_filter_order(pods, active_observer, active_limiter)
@@ -290,7 +305,7 @@ def checks(h):
     remove_filter(h.filter_name)
     expect_filter_order(pods, None, active_limiter)
     record('observer_disabled', [traffic(pod, 429) for pod in pods])
-    h.apply(observer)
+    h.apply(fresh_subscription(observer))
     active_observer = Reloader(h.args.context, ns, h.filter_name).reload()['discovery_name']
     expect_filter_order(pods, active_observer, active_limiter)
     record('observer_restored', [traffic(pod, 429, observed=True) for pod in pods])
@@ -314,7 +329,7 @@ def checks(h):
     ordered_headers = 'user_id_header:\n  - x-quota-user\n  - x-sfe-user-id\n'
     require(original_headers in cfg['value'], '模板缺少用户身份候选配置')
     cfg['value'] = cfg['value'].replace(original_headers, ordered_headers)
-    h.apply(quota_filter)
+    h.apply(fresh_subscription(quota_filter))
     active_limiter = reload_limiter()
     expect_filter_order(pods, active_observer, active_limiter)
     cases = [traffic(pods[0], 400, observed=True),
@@ -345,16 +360,18 @@ def checks(h):
                          user_headers={'x-quota-user': 'x' * 513, 'x-sfe-user-id': 'bounded'}, expected_user='bounded'))
     record('token_quota_shared_across_gateways', cases)
 
+    check_stream_usage(h, pods, record)
+
     invalid_user_filter = copy.deepcopy(quota_filter)
     invalid_patch = next(p for p in invalid_user_filter['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
     invalid_cfg = invalid_patch['patch']['value']['typed_config']['config']['configuration']
     invalid_cfg['value'] = invalid_cfg['value'].replace(ordered_headers, 'user_id_header: null\n')
-    h.apply(invalid_user_filter)
+    h.apply(fresh_subscription(invalid_user_filter))
     active_limiter = reload_limiter()
     expect_filter_order(pods, active_observer, active_limiter)
     record('invalid_user_id_configuration_fail_open', [
         traffic(pod, 200, observed=True, user_headers={'x-quota-user': 'alice'}, expected_user='alice') for pod in pods])
-    h.apply(quota_filter)
+    h.apply(fresh_subscription(quota_filter))
     active_limiter = reload_limiter()
     expect_filter_order(pods, active_observer, active_limiter)
     record('user_id_configuration_recovered', [
@@ -383,9 +400,12 @@ def checks(h):
     require(quota_management('DELETE', query) == {'status': 'deleted'}, '规则删除失败')
     quota_management('PUT', body={**quota_identity, 'enabled': True, 'periods': [{'max_tokens': 14}]})
     require(applied('alice', 0), '删除再创建未清除累计用量')
+    # The following concurrency probes intentionally omit the user header.
+    # A leftover token rule would reject them with 400 before acquire runs.
+    require(quota_management('DELETE', query) == {'status': 'deleted'}, '清理重建的测试 Token 规则失败')
     record('token_quota_management_reset', reset_cases)
 
-    h.apply(limiter)
+    h.apply(fresh_subscription(limiter))
     active_limiter = reload_limiter()
     limit(0)
     wait_policy_denial(pods)
@@ -415,11 +435,28 @@ def checks(h):
 
     limit(0)
     wait_policy_denial(pods)
-    h.apply(host_scope(limiter, ['other.example.invalid']))
+    h.apply(fresh_subscription(host_scope(limiter, ['other.example.invalid'])))
     active_limiter = reload_limiter()
     expect_filter_order(pods, active_observer, active_limiter)
     record('independent_host_lists', [traffic(pod, 200, observed=True) for pod in pods])
     return results
+
+
+def check_stream_usage(h, pods, record):
+    injection = []
+    for pod in pods:
+        with h.forwarding(pod):
+            for opt_out in (False, True):
+                body = {'model': 'fixture', 'test_case': 'injection', 'stream': True}
+                if opt_out:
+                    body['stream_options'] = {'include_usage': False}
+                identifier = str(uuid.uuid4())
+                status, data, _ = h.request('/v1/chat/completions', body, identifier,
+                                            extra_headers={'x-quota-user': identifier})
+                require(status == 200 and (b'"usage"' in data) == (not opt_out),
+                        '双插件流式 usage 注入与客户端设置不符')
+                injection.append({'pod': pod, 'opt_out': opt_out, 'status': status})
+    record('stream_usage_injection', injection)
 
 
 def quota_management_checks(h, observer, limiter, scale, rollout, traffic,
@@ -495,8 +532,10 @@ def quota_management_checks(h, observer, limiter, scale, rollout, traffic,
                     if p['applyTo'] == 'EXTENSION_CONFIG')
     expect_filter_order(pods, extension(observer), extension(limiter))
     def wait_decision(expected, user=None):
+        outcomes = {}
+
         def ready():
-            outcomes = []
+            outcomes.clear()
             for pod in pods:
                 with h.forwarding(pod):
                     try:
@@ -505,11 +544,16 @@ def quota_management_checks(h, observer, limiter, scale, rollout, traffic,
                     except urllib.error.HTTPError as exc:
                         status = exc.code
                         exc.close()
-                    outcomes.append(status)
-            return outcomes == [expected] * len(pods)
-        wait_for('两个网关的实际配额决策恢复', ready, 90)
+                    outcomes[pod] = status
+            return len(outcomes) == len(pods) and all(code == expected for code in outcomes.values())
+
+        try:
+            wait_for('两个网关的实际配额决策恢复', ready, 90)
+        except RuntimeError as exc:
+            raise RuntimeError(f'{exc}，预期 HTTP {expected}，最近一次各副本状态 {outcomes}') from exc
 
     wait_decision(400)
+    check_stream_usage(h, pods, record)
     record('quota_management_admission', [traffic(pods[0], 400, observed=True),
         traffic(pods[0], 200, observed=True, user='alice', expected_user='alice')])
     wait_for('alice 实际入账14', lambda: used('alice') == 14, 60)

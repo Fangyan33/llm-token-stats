@@ -43,6 +43,7 @@
   "transport_batch_max_bytes": 32768,
   "transport_batch_max_frames": 128,
   "metrics_enabled": false,
+  "inject_stream_usage_enabled": false,
   "request_body_capture_enabled": false,
   "api_key_header": [
     "Authorization"

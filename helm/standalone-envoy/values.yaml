@@ -48,6 +48,8 @@ upstream: {}
 
 # 每个推理池独立生成 observer.json，连接信息由 standalone-common 提供
 observer:
+  # 流式聊天请求缺少 stream_options.include_usage 时补入 true。
+  inject_stream_usage_enabled: false
   image:
     repository: llm-token-stats-observer
     tag: "d52290eecdd5-common"

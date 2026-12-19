@@ -336,6 +336,7 @@ VM / Envoy 自身崩溃、节点故障、生产第三方归属服务、生产容
 | `TestBearerPrivacyAndInvalidInputs` | 验证合法、重复、逗号拼接、缺失和非 Bearer 凭据的归属与业务转发，核对开始与响应事件中的密钥摘要或 null，确保 Doris 事件、Kafka 消息及组件日志均未泄漏原始凭据。 | [tests/integration/identity_lookup_test.go](../tests/integration/identity_lookup_test.go#L21) |
 | `TestClientRequestIDsRemainSeparateObservations` | 核对客户端请求 ID 的优先级、回退规则与持久化。同一客户端 ID 的重试仍各自生成独立的 `observation_id`。子用例为 `priority`、`retry_fallback`、`empty_fallback`、`invalid_fallback`、`long_fallback`、`duplicate_fallback`、`missing`、`invalid`。 | [tests/integration/request_ids_test.go](../tests/integration/request_ids_test.go#L18) |
 | `TestRequestHeadersThroughGatewayToDoris` | 验证用户 ID 请求头的优先级、变更和关闭，以及额外头、重复头和原始 `Content-Length` 的快照，核对事件 JSON、Doris 列和查询视图。 | [tests/integration/request_headers_test.go](../tests/integration/request_headers_test.go#L24) |
+| `TestStreamUsageInjection` | 在真实代理中核对单片、分片、超时、显式关闭与超限请求的上游正文摘要及 SSE 用量。 | [测试源码](../tests/integration/request_tokens_test.go) |
 | `TestRequestInputTokensThroughGatewayToDoris` | 核对开启和关闭请求体采集时的业务正文、请求模型、输入估算、响应上报用量和有效用量视图。`capture_true`、`capture_false` 分别覆盖 `text`、`empty_text`、`one_million`、`invalid_messages`、`missing_body`、`missing_usage`、`invalid_model`、`missing_model`。 | [tests/integration/request_tokens_test.go](../tests/integration/request_tokens_test.go#L21) |
 | `TestRequestBodyDirectToDoris` | 在 Doris 直写模式验证请求正文透传、选择字段的 Map 写入，以及值的 UTF-8 截断和输入估算失败时独立提取字段。 | [tests/integration/request_body_direct_test.go](../tests/integration/request_body_direct_test.go#L24) |
 | `TestHTTPNamesThroughKafkaToDoris` | 使用合成服务和客户归属接口查询名称，将旧名称和更新后的快照写入 Kafka、Doris 并核对类型列和视图。子用例为 `http`、`https`。 | [tests/integration/name_snapshots_test.go](../tests/integration/name_snapshots_test.go#L38) |
@@ -399,6 +400,10 @@ Kubernetes 各组还会检查本轮依赖 Pod 就绪且未重启，并比对既�
 
 ## 双插件共存
 
+测试网关使用 `ndots:4`，优先按完整名称解析 `service.namespace.svc.cluster.local`。若缺身份请求持续返回 200，先核对 Envoy 管理接口 `clusters` 中 `rate-limiter-counter-service` 的实际地址与 Service ClusterIP，再检查远程 Wasm 下载和配额决策。
+
+共存脚本在热应用前为配置和 HTTP 过滤器分配同一个新 ECDS 订阅名，避免恢复旧订阅。排查热更新时，应同时核对订阅名、Pod 重启次数和上一实例的日志。详见[双插件对照记录](verification/stream-usage-injection.md#订阅与策略隔离后的完整回归)。
+
 过滤器顺序、共享身份、跨副本扣费或任一插件停用行为变化时，单独执行 `coexistence`。默认走 Kafka，直写模式追加 `--observer-output-mode doris`。不能与其他组或 `--test` 混用。
 
 ```bash
@@ -408,6 +413,7 @@ make k8s-test K8S_TEST_ARGS='--context kind-kind --group coexistence'
 | 场景 | [脚本](../scripts/k8s_coexistence.py)中的检查 |
 | --- | --- |
 | 安装、停用和恢复 | 分别先装限流和采集，确认两个副本过滤器顺序、429 采集及单插件行为。升级时追加 `--rate-limiter-upgrade-image <旧镜像>`，先检查旧策略，再核对升级和 Redis PVC。 |
+| 流式用量注入 | 在两个副本分别验证缺失时补入 `include_usage` 和保留显式 `false`。 |
 | 身份和配额 | 跨网关共享额度、用户头候选和回退、缺失用户 400、超额 429、非法配置放行和恢复、管理重置。 |
 | 依赖故障 | Counter Service 或 Redis 停机时验证真实转发，恢复后重新拒绝超额请求。Observer 停机时分别验证允许和拒绝，恢复后核对采集。 |
 | 域名 | 两个插件的 Host 列表独立生效。 |

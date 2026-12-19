@@ -30,7 +30,7 @@ func Decode(b []byte) (Config, error) {
 	fields, _ := strictjson.Fields(b, 64, 100000)
 	for _, named := range []struct{ name, code string }{
 		{"accepted_request_hosts", "config_request_hosts"}, {"logical_request_id_headers", "config_request_id_headers"},
-		{"observation_max_ms", "config_limit"}, {"metrics_enabled", "config_metrics"}, {"request_body_capture_enabled", "config_metrics"},
+		{"observation_max_ms", "config_limit"}, {"metrics_enabled", "config_metrics"}, {"inject_stream_usage_enabled", "config_invalid"}, {"request_body_capture_enabled", "config_metrics"},
 		{"user_id_header", "config_request_headers"}, {"extra_request_headers", "config_request_headers"},
 	} {
 		if span, present := fields[named.name]; present {

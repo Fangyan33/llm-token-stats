@@ -3,6 +3,7 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -67,7 +68,7 @@ class StandaloneAuth(unittest.TestCase):
                 "docker", "build", "-q", "-f", ROOT / "deploy/standalone/Dockerfile", stage
             ], text=True).strip()
 
-    def start(self, broken=False, queue=True, invalid_pool=False):
+    def start(self, broken=False, queue=True, invalid_pool=False, simulator=False):
         self.events = []
         servers = {}
         for role in ("auth-service", "epp-pick", "models", "counter-service"):
@@ -78,10 +79,17 @@ class StandaloneAuth(unittest.TestCase):
             self.addCleanup(server.shutdown)
             servers[role] = server
         self.auth = servers["auth-service"]
+        auth_settings = f"auth.host=127.0.0.1,auth.port={self.auth.server_port}"
+        if simulator:
+            port = free_port()
+            auth_settings = f"auth.port={port}"
+            self.simulator = subprocess.Popen([ROOT / "dist/auth-simulator"], env=dict(os.environ, PORT=str(port)))
+            self.addCleanup(self.simulator.wait, timeout=5)
+            self.addCleanup(self.simulator.terminate)
         raw = subprocess.check_output([
             "helm", "template", "deepseek", ROOT / "helm/standalone-envoy", "-n", "ai",
-            "--set", "auth.enabled=true,auth.host=127.0.0.1,service.port=8150,"
-            f"auth.port={self.auth.server_port},routing.priority_queue.enabled={str(queue).lower()}"])
+            "--set", "auth.enabled=true,service.port=8150,"
+            f"{auth_settings},routing.priority_queue.enabled={str(queue).lower()}"])
         files = next(d["data"] for d in yaml.safe_load_all(raw)
                      if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "deepseek")
         config = yaml.safe_load(files["envoy.yaml"])
@@ -176,6 +184,28 @@ class StandaloneAuth(unittest.TestCase):
         self.assertNotIn(TIER, model)
         self.assertNotIn(IDENTITY, model)
         self.assertEqual(model.get("authorization"), "Bearer " + KEY)
+
+    def test_auth_simulator(self):
+        self.start(simulator=True)
+        for key, expected, tier in [(None, 401, None), ("unknown", 403, None),
+                                    ("key-high", 200, "high"), ("key-middle", 200, "middle"),
+                                    ("key-low", 200, "low"), (None, 200, "middle")]:
+            if not key and expected == 200:
+                self.simulator.terminate()
+                self.simulator.wait(timeout=5)
+            self.events.clear()
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            conn.request("POST", PATH, b"{}", {"x-sfe-api-key": key} if key else {})
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            self.assertEqual(response.status, expected)
+            if expected != 200:
+                self.assertFalse(self.events)
+                continue
+            picker, = [event[2] for event in self.events if event[0] == "epp-pick"]
+            self.assertEqual(picker.get(TIER), tier)
+            self.assertTrue(any(event[0] == "models" for event in self.events))
 
     def test_auth_contract(self):
         self.start()

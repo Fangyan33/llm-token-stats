@@ -1,4 +1,14 @@
 {{- define "pool.sidecars" -}}
+{{- if and .Values.auth.enabled (not .Values.auth.host) }}
+- name: auth-service
+  image: {{ printf "%s:%s" .Values.auth.image.repository .Values.auth.image.tag | quote }}
+  imagePullPolicy: {{ .Values.auth.image.pull_policy }}
+  resources:
+    {{- toYaml .Values.auth.resources | nindent 4 }}
+  env:
+    - name: PORT
+      value: {{ include "pool.authPort" . | quote }}
+{{- end }}
 {{- range $name := list "observer" "counter-service" }}
 {{- $cfg := ternary $.Values.observer $.Values.counter_service (eq $name "observer") }}
 - name: {{ $name }}

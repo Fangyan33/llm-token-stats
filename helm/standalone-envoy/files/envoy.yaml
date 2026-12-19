@@ -192,8 +192,12 @@ static_resources:
   clusters:
 {{- if .Values.auth.enabled }}
     - name: auth-service
+{{- if .Values.auth.host }}
       type: STRICT_DNS
       dns_lookup_family: V4_ONLY
+{{- else }}
+      type: STATIC
+{{- end }}
       connect_timeout: "2s"
       load_assignment:
         cluster_name: auth-service
@@ -202,8 +206,8 @@ static_resources:
               - endpoint:
                   address:
                     socket_address:
-                      address: {{ required "启用认证必须设置 auth.host" .Values.auth.host | quote }}
-                      port_value: {{ .Values.auth.port }}
+                      address: {{ default "127.0.0.1" .Values.auth.host | quote }}
+                      port_value: {{ include "pool.authPort" . }}
 {{- end }}
     -
       name: models

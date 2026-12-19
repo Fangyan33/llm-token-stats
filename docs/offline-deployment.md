@@ -102,7 +102,7 @@ kubectl --context "$CONTEXT" -n "$METERING_NAMESPACE" rollout status statefulset
 
 ### API key 请求头默认值
 
-`make package` 为采集和限流两个插件生成相同的候选顺序：
+`make package DEPLOY_MODE=istio` 为采集和限流两个插件生成相同的候选顺序：
 
 ```yaml
 api_key_header:

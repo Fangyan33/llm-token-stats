@@ -12,7 +12,7 @@
 
 详见[故障复现、修复原理与上线注意事项](verification/observer-stream-disconnect.md)。
 
-使用 `make package DEPLOY_MODE=envoy` 生成[独立 Envoy 推理池](standalone-deployment.md)制品。后文介绍默认的 `DEPLOY_MODE=istio`。
+默认使用 `make package` 生成[独立 Envoy 推理池](standalone-deployment.md)制品。后文介绍显式指定的 `DEPLOY_MODE=istio`。
 
 Istio 发行包提供用量采集和可选的并发限流。目标网关、业务路由和鉴权由 Istio 环境提供。部署步骤见[离线包部署手册](offline-deployment.md)。
 
@@ -61,18 +61,18 @@ docker push "$CONSUMER_IMAGE"
 ### 分发镜像与完整 Kubernetes 清单
 
 ```sh
-make package # Host 默认匹配全部合法 DNS 域名
+make package DEPLOY_MODE=istio # Host 默认匹配全部合法 DNS 域名
 # 只采集指定域名：
-make package PACKAGE_ARGS="--accepted-request-host api.company.com --accepted-request-host '*.company.com'"
+make package DEPLOY_MODE=istio PACKAGE_ARGS="--accepted-request-host api.company.com --accepted-request-host '*.company.com'"
 # 指定目标集群、命名空间、StorageClass 和输出目录：
-make package PACKAGE_DIR=dist/target-package \
+make package DEPLOY_MODE=istio PACKAGE_DIR=dist/target-package \
   PACKAGE_ARGS='--accepted-request-host api.company.com --namespace metering --cluster-name kind --storage-class standard'
 # 需要离线携带 Kafka、Doris、Istio proxyv2 镜像时显式开启：
-make package PACKAGE_DIR=dist/package-with-dependencies \
+make package DEPLOY_MODE=istio PACKAGE_DIR=dist/package-with-dependencies \
   PACKAGE_ARGS='--accepted-request-host api.company.com --include-dependency-images'
 ```
 
-`make package` 构建两个 Wasm 和 Observer、Consumer、usage-worker、Counter Service 四个应用镜像。可分别用 `make wasm-observer` 和 `make wasm-limiter` 构建对应插件。两个 Wasm 仅随镜像交付，应用镜像共用 `images/images.tar`，默认平台为 `linux/amd64`。增加 `--include-dependency-images` 时同时归档 Redis 8.6.1、Kafka 3.9.2、Doris 4.1.3 和 Istio proxyv2 1.13.5。
+`make package DEPLOY_MODE=istio` 交付采集和限流两个 Wasm 和 Observer、Consumer、usage-worker、Counter Service 四个应用镜像。可分别用 `make wasm-observer` 和 `make wasm-limiter` 构建对应插件。两个 Wasm 仅随镜像交付，应用镜像共用 `images/images.tar`，默认平台为 `linux/amd64`。增加 `--include-dependency-images` 时同时归档 Redis 8.6.1、Kafka 3.9.2、Doris 4.1.3 和 Istio proxyv2 1.13.5。
 
 默认部署使用 Doris 直写。Kafka 的 broker、Consumer 和切换配置随包放在 `options/kafka/`。应用镜像归档包含 Consumer，供离线启用 Kafka 选项。默认部署需要在目标节点准备 Doris 镜像，启用 Kafka 时再准备 Kafka 镜像。Istio 复用已有网关。`manifest.json` 记录镜像及可选清单路径。
 
@@ -94,7 +94,7 @@ Kafka 默认使用 24 分区、单副本，数据保留 72 小时。存储默认
 
 ### GitHub Release 下载包
 
-[构建检查](../.github/workflows/collection.yaml)和[发布工作流](../.github/workflows/release.yaml)仅在推送 `v*` tag 时触发。普通分支推送与 PR 不触发，也不配置手动启动入口。发布工作流检出该 tag，运行 `make test` 和 `make package`，校验包内摘要，压缩后上传到该 tag 的 GitHub Release。当前发布平台为 `linux/amd64`，使用 Go 1.25.0 和 TinyGo 0.40.1；无需镜像仓库或额外 PAT，发布使用工作流自带的 `GITHUB_TOKEN` 和 `contents: write` 权限。
+[构建检查](../.github/workflows/collection.yaml)和[发布工作流](../.github/workflows/release.yaml)仅在推送 `v*` tag 时触发。普通分支推送与 PR 不触发，也不配置手动启动入口。发布工作流检出该 tag，运行 `make test` 和 `make package DEPLOY_MODE=istio`，校验包内摘要，压缩后上传到该 tag 的 GitHub Release。当前发布平台为 `linux/amd64`，使用 Go 1.25.0 和 TinyGo 0.40.1；无需镜像仓库或额外 PAT，发布使用工作流自带的 `GITHUB_TOKEN` 和 `contents: write` 权限。
 
 Release 默认携带 Observer、Consumer、usage-worker 和 Counter Service 镜像，以及两个 Wasm，提供默认 Doris 清单和 `options/kafka/` 可选清单，不携带 Redis、Kafka、Doris、Istio proxyv2 镜像。目标环境需能拉取或预先导入依赖镜像。
 

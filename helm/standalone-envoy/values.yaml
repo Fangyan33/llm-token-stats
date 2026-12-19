@@ -12,9 +12,15 @@ istio:
   hosts: []
 auth:
   enabled: false
-  # 外部 Auth Service，仅填写主机名或 IPv4
+  # 留空使用同 Pod 的认证服务。默认模拟器仅供测试。
   host: ""
-  port: 8080
+  # 本地默认 8082，外部默认 8080
+  port: null
+  image:
+    repository: llm-token-stats-auth-simulator
+    tag: "1ca672dacbfe"
+    pull_policy: IfNotPresent
+  resources: {}
   timeout_ms: 100
   log_level: info
 # 省略 members 时，默认选择带 sfe-inference-pool=<release 名> 标签的 Pod，端口为 8000。

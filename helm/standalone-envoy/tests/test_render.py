@@ -125,11 +125,28 @@ class ChartTests(unittest.TestCase):
                 self.assertEqual("flowControl" in cfg, queue)
 
     def test_auth(self):
-        render("auth.enabled=true", invalid=True)
+        render("auth.enabled=true", "auth.port=8080", invalid=True)
+        for opts, port, image in [
+                ([], 8082, "llm-token-stats-auth-simulator:"),
+                (["auth.port=8123", "auth.image.repository=real", "auth.image.tag=v2"], 8123, "real:v2")]:
+            docs = render("auth.enabled=true", *opts)
+            pod = next(d["spec"]["template"]["spec"] for d in docs if d["kind"] == "StatefulSet")
+            sidecar, = [c for c in pod["containers"] if c["name"] == "auth-service"]
+            self.assertTrue(sidecar["image"].startswith(image))
+            self.assertEqual(sidecar["env"], [{"name": "PORT", "value": str(port)}])
+            data = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and "envoy.yaml" in d["data"])
+            clusters = yaml.safe_load(data["envoy.yaml"])["static_resources"]["clusters"]
+            auth, = [c for c in clusters if c["name"] == "auth-service"]
+            self.assertEqual(auth["type"], "STATIC")
+            endpoint = auth["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
+            self.assertEqual(endpoint["address"]["socket_address"], {"address": "127.0.0.1", "port_value": port})
+            self.assertIn(f'authority: "127.0.0.1:{port}"', data["auth-wasm.yaml"])
         args = ("auth.enabled=true", "auth.host=auth.ai.svc.cluster.local", "service.port=8150")
         render(*args, "auth.timeout_ms=0", invalid=True)
         for queue in (True, False):
             docs = render(*args, "routing.priority_queue.enabled=" + str(queue).lower())
+            self.assertFalse(any(c["name"] == "auth-service" for d in docs if d["kind"] == "StatefulSet"
+                                 for c in d["spec"]["template"]["spec"]["containers"]))
             data = next(d["data"] for d in docs if d["kind"] == "ConfigMap"
                         and d["metadata"]["name"] == "deepseek")
             cfg = yaml.safe_load(data["envoy.yaml"])["static_resources"]

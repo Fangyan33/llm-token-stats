@@ -42,7 +42,7 @@ def package_options(environment):
              if environment.get('RELEASE_ACCEPTED_REQUEST_HOSTS', '').strip() else ['*'])
     namespace = bundle.dns_name(environment.get('RELEASE_NAMESPACE') or 'metering')
     gateway_namespace = bundle.dns_name(environment.get('RELEASE_GATEWAY_NAMESPACE') or 'istio-system')
-    options = ['--namespace', namespace, '--gateway-namespace', gateway_namespace]
+    options = ['--mode', 'istio', '--namespace', namespace, '--gateway-namespace', gateway_namespace]
     options += ['--envoyfilter-name', bundle.filter_name(
         environment.get('RELEASE_ENVOYFILTER_NAME') or bundle.DEFAULT_FILTER_NAME)]
     for host in hosts:

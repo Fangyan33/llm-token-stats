@@ -4,7 +4,7 @@ GOPATH ?= /tmp/metering-go
 export GOCACHE GOMODCACHE GOPATH
 PROTOC ?= protoc
 PACKAGE_DIR ?= dist/package
-DEPLOY_MODE ?= istio
+DEPLOY_MODE ?= envoy
 ARCH ?= amd64
 OUTPUT_DIR ?= $(CURDIR)/dist
 .PHONY: build-rate-limiter counter-service test-rate-limiter
@@ -21,6 +21,10 @@ build-rate-limiter: counter-service wasm-limiter
 counter-service:
 	mkdir -p "$(OUTPUT_DIR)"
 	CGO_ENABLED=0 GOOS=linux GOARCH="$(ARCH)" go build -trimpath $(COUNTER_SERVICE_BUILD_TAGS) -o "$(OUTPUT_DIR)/rate-limiter-counter-service" ./cmd/counter-service
+.PHONY: auth-simulator
+auth-simulator:
+	mkdir -p "$(OUTPUT_DIR)"
+	CGO_ENABLED=0 GOOS=linux GOARCH="$(ARCH)" go build -trimpath -o "$(OUTPUT_DIR)/auth-simulator" ./cmd/auth-simulator
 wasm: wasm-observer wasm-limiter wasm-auth
 wasm-observer:
 	mkdir -p dist
@@ -36,7 +40,7 @@ wasm-auth:
 	cd plugins/auth && tinygo build -target=wasi -buildmode=wasi-legacy -scheduler=none -o ../../dist/auth-plugin.wasm .
 	python3 scripts/check_wasm_abi.py dist/auth-plugin.wasm --auth
 .PHONY: test-standalone-auth
-test-standalone-auth: wasm
+test-standalone-auth: wasm auth-simulator
 	helm lint --strict helm/standalone-common --set doris.dsn=synthetic
 	helm lint --strict helm/standalone-envoy
 	python3 -m unittest discover -s helm/standalone-envoy/tests

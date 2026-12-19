@@ -6,7 +6,7 @@
 
 使用 Helm 3。先按[公共 Chart 手册](../standalone-common/README.md)在目标命名空间安装一次共享资源，再为每个推理池安装本 Chart。Helm 部署无需应用发行包的 01_application 清单。
 
-- 将发行包的三个项目镜像导入节点或分别设置 image、observer.image、counter_service.image 的 repository 和 tag。Envoy 镜像需内置 /usr/local/bin/discovery 和三个 Wasm。
+- 将发行包中的镜像导入节点。包内 Chart 已写入本次构建的项目镜像版本，若使用私有仓库，可覆盖各组件的 repository。Envoy 镜像需内置 /usr/local/bin/discovery 和三个 Wasm。
 - 启用 EPP 前准备 EPP 镜像。升级时移除旧的 epp.service_account_name 配置。
 
 默认创建与 release 同名、同命名空间的 Istio Gateway 和 VirtualService。需要集群已安装 Istio CRD，入口网关标签为 `istio: ingressgateway`。无需 Istio 入口时，安装或升级加 `--set istio.enabled=false`，仍可通过池 Service 访问。
@@ -95,20 +95,23 @@ upstream:
 
 Observer 将 SQLite 写入每个 Pod 自己的 emptyDir，不创建 PVC。容器重启时保留，Pod 删除或滚动更新会清空本地数据。升级前请排空未投递记录。旧版带 PVC 的 StatefulSet 需要重建，旧 PVC 请在确认数据后另行处理。由旧 Chart 的单容器 Deployment 迁移时，先准备好公共配置和 Secret，建议通过新 release 验证并切流。
 
-## 外部认证
+## 认证服务
 
-默认关闭。启用前用当前源码构建包含 `/opt/wasm/auth-plugin.wasm` 的 Envoy 镜像并指定新 tag。旧版默认镜像缺少插件时会透传请求。外部服务需提供 [POST /authorize](../../docs/spec/api-key-auth.md)，仅在可信网络内使用 HTTP。
+默认关闭。使用 `make package` 生成的 Chart 和镜像，设置 `auth.enabled=true` 后，每个 Envoy Pod 增加一个认证容器。Auth Wasm 在限流和采集之前调用 `127.0.0.1:8082` 的 [POST /authorize](../../docs/spec/api-key-auth.md)。入口身份为命名空间和 release 名，例如 `ai/deepseek`。
 
 ```yaml
 auth:
   enabled: true
-  host: auth.ai.svc.cluster.local
-  port: 8080
+  host: ""
+  port: null
   timeout_ms: 100
-  log_level: info
 ```
 
-认证先于限流和采集。认证请求通过 `service` 标识推理池入口，例如 `ai/deepseek`，不传 `port` 或 `upstream_cluster`。`auth.port` 是连接外部认证服务的 HTTP 端口。401/403 仅由明确拒绝产生。加载失败、超时或服务异常会放行业务，部署后务必使用已知拒绝样例核对。离线包可使用 `make package DEPLOY_MODE=envoy PACKAGE_ARGS='--pool-name deepseek --auth-host auth.ai.svc.cluster.local --auth-port 8080'`，构建后将其中 Envoy 镜像的 tag 填入 Chart 的 `image.tag`。
+**默认镜像仅供测试。** 使用 `x-sfe-api-key` 或 Bearer 传入 `key-high`、`key-middle`、`key-low` 分别获得 high、middle、low。缺少 Key 返回 401，其他 Key 返回 403。模拟器不区分用户和推理池。
+
+生产环境应设置 `auth.image.repository` 和 `auth.image.tag`，替换为实现同一协议的服务。容器应在回环地址监听环境变量 `PORT` 指定的端口。设置 `auth.host` 后改用外部服务，不创建认证容器，默认端口为 8080。两种方式均可用 `auth.port` 覆盖端口。升级时检查旧 values 是否保留了 8080，该端口已由 Envoy 监听。仅在可信网络使用 HTTP。
+
+加载失败、超时或服务异常时放行，部署后用已知拒绝样例核对。仅使用源码 Chart 时请自行指定包含认证 Wasm 的网关镜像和匹配的认证镜像。
 
 同时开启排队时，网关清除客户端传入的两个调度头。授权通过可返回 `{"allowed":true,"reason":"authorized","inference_tier":"high"}`，Wasm 写入 `x-inference-tier` 和 SHA-256 摘要形式的 `x-llm-d-inference-fairness-id`。未知或缺失等级使用 middle，豁免及故障使用 middle 和 anonymous。调度头不会转发到模型。
 

@@ -515,7 +515,8 @@
       "required": [
         "enabled",
         "host",
-        "port",
+        "image",
+        "resources",
         "timeout_ms",
         "log_level"
       ],
@@ -527,8 +528,10 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9.-]*$"
         },
+        "image": {"$ref": "#/definitions/image"},
+        "resources": {"type": "object"},
         "port": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 1,
           "maximum": 65535
         },

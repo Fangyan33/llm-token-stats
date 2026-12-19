@@ -6,16 +6,31 @@
 
 ## 制作与导入
 
-在源码目录执行下列命令。也可使用环境变量 `DEPLOY_MODE=envoy make package` 或 `PACKAGE_ARGS="--mode envoy"`。省略模式默认生成 Istio 包。输出目录必须为空。
+安装 Helm 3 和 Python 的 PyYAML 后，在源码目录执行 `make package`，默认生成独立 Envoy 包，输出目录 `dist/package` 必须为空。Istio 包使用 `make package DEPLOY_MODE=istio`。下面的示例自定义了输出目录和模型选择器。
 
 ```sh
 make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/envoy \
   PACKAGE_ARGS='--namespace metering --pool-name deepseek --model-namespace ai --model-label inference-pool=deepseek --model-port 8000 --replicas 2 --include-dependency-images'
 ```
 
-认证默认关闭。在 PACKAGE_ARGS 中追加 `--auth-host auth.metering.svc.cluster.local --auth-port 8080` 即可启用外部 HTTP 认证，服务端需自行提供。插件先于限流和采集调用 `POST /authorize`，超时 100 ms。上述 deepseek 池的认证请求使用 `"service": "metering/llm-token-stats-pool-deepseek"`，不传端口或 Cluster。插件加载失败、配置不可用及服务故障均放行，请通过已知应拒绝的请求验证认证生效。
+认证默认关闭。原生清单在 `PACKAGE_ARGS` 中追加 `--enable-auth` 即可使用本地测试模拟器（127.0.0.1:8082）。追加 `--auth-host auth.metering.svc.cluster.local --auth-port 8080` 即可启用外部 HTTP 认证，服务端需自行提供。插件先于限流和采集调用 `POST /authorize`，超时 100 ms。上述 deepseek 池的认证请求使用 `"service": "metering/llm-token-stats-pool-deepseek"`，不传端口或 Cluster。插件加载失败、配置不可用及服务故障均放行，请通过已知应拒绝的请求验证认证生效。
 
-从这里起在制品根目录操作。执行 `sha256sum -c SHA256SUMS`，再用 `docker load -i images/images.tar` 导入，并将镜像同步至所有目标节点或内网仓库，使用仓库时同步修改清单镜像地址。默认归档网关、Observer、Counter Service、Consumer 和 usage-worker。Redis、Doris 和可选 Kafka 需按 manifest.json 的 external_images 另行提供，加上示例中的依赖开关可一并归档。
+从这里起在制品根目录操作。执行 `sha256sum -c SHA256SUMS`，再用 `docker load -i images/images.tar` 导入，并将镜像同步至所有目标节点或内网仓库，使用仓库时同步修改清单镜像地址。默认归档网关、认证模拟器、Observer、Counter Service、Consumer 和 usage-worker。Redis、Doris 和可选 Kafka 需按 manifest.json 的 external_images 另行提供，加上示例中的依赖开关可一并归档。
+
+### 使用发行包中的 Helm Chart
+
+准备好 Redis 和 Doris 后，可用以下命令替代原生推理池清单。先在命名空间安装一次公共 Chart，再安装各推理池。请用受保护的 values 文件提供 `doris.dsn` 和 Redis 配置。示例关闭 Istio 入口，启用测试认证。
+
+```sh
+helm upgrade --install llm-token-stats-common helm/standalone-common-*.tgz -n metering -f "$COMMON_VALUES"
+helm upgrade --install llm-token-stats-pool-default helm/standalone-envoy-*.tgz -n metering \
+  --set istio.enabled=false --set auth.enabled=true
+```
+
+`helm show values helm/standalone-envoy-*.tgz` 可查看已写入的镜像版本。Envoy、Discovery、Observer、Counter Service 和模拟器直接使用本次构建的镜像。EPP 保留独立版本，需要时用 `--enable-epp` 将其归档。原生清单的认证和路由开关不改写 Chart 默认开关。
+
+模拟器仅供测试。使用 `x-sfe-api-key` 或 `Authorization: Bearer <测试 Key>`，`key-high`、`key-middle`、`key-low` 分别返回 high、middle、low。缺少 Key 返回 401，未知 Key 返回 403。生产环境请替换 `auth.image` 或指定外部 `auth.host`。以下步骤适用于原生清单。
+
 
 ## 首次部署
 
@@ -129,7 +144,7 @@ upstream_port: 8080
 
 ## 启用池级 EPP
 
-在源码目录执行以下命令。参数只适用于独立 Envoy 包。新包默认归档六个镜像，包括 `ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0`。
+在源码目录执行以下命令。参数只适用于独立 Envoy 包。启用 EPP 后归档七个项目及调度镜像，包括 `ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0`。
 
 ```sh
 make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/package-epp \

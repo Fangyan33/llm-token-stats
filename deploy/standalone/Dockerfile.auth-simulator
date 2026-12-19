@@ -1,0 +1,4 @@
+FROM scratch
+COPY --chmod=0555 auth-simulator /auth-simulator
+USER 65532:65532
+ENTRYPOINT ["/auth-simulator"]

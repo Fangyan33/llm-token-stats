@@ -449,6 +449,12 @@ def build_counter_image(args, image):
 
 def prepare_images(args, images):
     if args.mode == 'envoy':
+        with tempfile.TemporaryDirectory(prefix='auth-', dir=ROOT / 'dist') as staging:
+            run(['make', '-C', str(ROOT), 'auth-simulator', 'ARCH=' + args.platform.split('/')[1],
+                 'OUTPUT_DIR=' + staging], capture=False)
+            run(['docker', 'build', '--platform', args.platform, '--network', args.build_network,
+                 '-f', 'deploy/standalone/Dockerfile.auth-simulator', '-t', images['auth-simulator'], staging],
+                capture=False)
         with tempfile.TemporaryDirectory(prefix='gateway-', dir=ROOT / 'dist') as staging:
             standalone_discovery.build(staging, args.platform.split('/')[1])
             for path in (WASM_FILE, RATE_LIMITER_WASM, AUTH_WASM):
@@ -487,6 +493,54 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def set_chart_images(path, images):
+    # 只替换标量，保留 values 中的注释、示例、锚点和原有缩进。
+    import yaml
+
+    source = path.read_text()
+    root = dict((key.value, node) for key, node in yaml.compose(source).value)
+    replacements = []
+    for section, image in [('', images['gateway']), ('observer', images['observer']),
+                           ('counter_service', images['counter-service']),
+                           ('auth', images['auth-simulator']), ('epp', standalone_epp.IMAGE)]:
+        parent = root if not section else {k.value: v for k, v in root[section].value}
+        fields = {k.value: v for k, v in parent['image'].value}
+        repository, tag = image.rsplit(':', 1)
+        for key, value in [('repository', repository), ('tag', tag)]:
+            node = fields[key]
+            replacements.append((node.start_mark.index, node.end_mark.index, json.dumps(value)))
+    for start, end, value in sorted(replacements, reverse=True):
+        source = source[:start] + value + source[end:]
+    path.write_text(source)
+
+
+def package_charts(output, images):
+    import yaml
+
+    destination = output / 'helm'
+    destination.mkdir()
+    charts = {}
+    with tempfile.TemporaryDirectory() as staging:
+        for name in ('standalone-common', 'standalone-envoy'):
+            chart = Path(staging) / name
+            shutil.copytree(ROOT / 'helm' / name, chart,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            flags = []
+            if name == 'standalone-envoy':
+                set_chart_images(chart / 'values.yaml', images)
+            else:
+                flags = ['--set', 'doris.dsn=synthetic']
+            run(['helm', 'lint', '--strict', chart, *flags], capture=False)
+            run(['helm', 'template', 'test', chart, *flags])
+            run(['helm', 'package', chart, '--destination', destination], capture=False)
+            version = yaml.safe_load((chart / 'Chart.yaml').read_text())['version']
+            archive = destination / f'{name}-{version}.tgz'
+            if not archive.is_file():
+                raise ValueError(f'缺少 Chart 归档 {archive}')
+            charts[name] = {'version': version, 'path': str(archive.relative_to(output))}
+    return charts
+
+
 def package(args):
     target = args.output.resolve()
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
@@ -501,7 +555,7 @@ def package(args):
         gateway_config['enabled'] = True
         validate_config(gateway_config, release=True)
     else:
-        if args.auth_host or args.enable_epp or args.pool_name or args.model_label or args.model_namespace:
+        if args.enable_auth or args.auth_host or args.auth_port is not None or args.enable_epp or args.pool_name or args.model_label or args.model_namespace:
             raise ValueError('池配置仅用于 --mode envoy')
         labels = selector(args.gateway_label)
     tag = resolve_image_tag()
@@ -510,7 +564,8 @@ def package(args):
     components = PROJECT_COMPONENTS
     if standalone:
         images['gateway'] = f'llm-token-stats-envoy:{tag}'
-        components += ('gateway',)
+        images['auth-simulator'] = f'llm-token-stats-auth-simulator:{tag}'
+        components += ('gateway', 'auth-simulator')
         if args.enable_epp:
             images['epp'] = standalone_epp.IMAGE
             components += ('epp',)
@@ -527,6 +582,8 @@ def package(args):
             render_manifests(args, images, output)
             render_gateway_filter(args, labels, gateway_config, output / '03_envoyfilter')
         render_rate_limiter(args, {} if standalone else labels, images, output)
+        if standalone:
+            charts = package_charts(output, images)
         # 配置、工作负载标签、Wasm 校验全部通过后，才构建镜像并导出。
         records = prepare_images(args, archived_images)
         (output / 'images').mkdir()
@@ -550,7 +607,8 @@ def package(args):
             for key in ('gateway_filter_name', 'rate_limiter_filter_name', 'gateway_selector'):
                 del manifest[key]
             manifest.update(deploy_mode='envoy', gateway_namespace=args.namespace,
-                            auth_wasm_sha256=auth_sha, auth_enabled=bool(args.auth_host),
+                            auth_wasm_sha256=auth_sha, auth_enabled=bool(args.enable_auth or args.auth_host),
+                            charts=charts,
                             gateway_identity_source='node.metadata.NAMESPACE/NAME or GATEWAY_POD_NAMESPACE/GATEWAY_POD_NAME',
                             gateway_service=name, model_selector=labels, model_port=args.model_port,
                             model_namespace=args.model_namespace or args.namespace)
@@ -568,9 +626,10 @@ def package(args):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode', choices=['istio', 'envoy'], default='istio')
-    p.add_argument('--auth-host', help='独立 Envoy 外部认证服务 DNS 名或 IPv4，省略时关闭认证')
-    p.add_argument('--auth-port', type=int, default=8080, help='外部认证服务 HTTP 端口')
+    p.add_argument('--mode', choices=['istio', 'envoy'], default='envoy')
+    p.add_argument('--enable-auth', action='store_true', help='启用认证，默认使用本地测试模拟器')
+    p.add_argument('--auth-host', help='启用外部认证，指定 DNS 名或 IPv4')
+    p.add_argument('--auth-port', type=int, help='认证端口，本地默认 8082，外部默认 8080')
     p.add_argument('--enable-epp', action='store_true', help='独立 Envoy 每池部署一个 llm-d-router EPP')
     p.add_argument('--pool-name', type=dns_name)
     p.add_argument('--model-namespace', type=dns_name)

@@ -21,7 +21,7 @@ class DistributionTests(unittest.TestCase):
         if not any(v == '--accepted-request-host' or v.startswith('--accepted-request-host=') for v in values):
             values = (*values, '--accepted-request-host', 'model.example.invalid',
                       '--accepted-request-host', '*.example.invalid')
-        return bundle.parser().parse_args(list(values))
+        return bundle.parser().parse_args(['--mode', 'istio', *values])
 
     def test_invalid_explicit_host_list_is_rejected_before_packaging(self):
         for patterns in ([], [''], ['K.example.com'], ['api.example.com:443'],
@@ -234,7 +234,7 @@ class DistributionTests(unittest.TestCase):
             wasm_file = root / 'test.wasm'
             wasm_file.write_bytes(b'\x00asm\x01\x00\x00\x00synthetic')
             args = bundle.parser().parse_args([
-                '--output', str(root / 'package'), '--database', 'offline_data',
+                '--mode', 'istio', '--output', str(root / 'package'), '--database', 'offline_data',
                 '--namespace', 'offline-metering', '--gateway-namespace', 'offline-gateway',
                 '--gateway-label', 'app=canary', '--gateway-label', 'istio=ingressgateway',
                 '--envoyfilter-name', 'llm-token-stats-envoyfilter-wasm-canary',

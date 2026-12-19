@@ -1,8 +1,8 @@
 # API Key 认证与服务授权
 
-2026-12-17 · 独立 Envoy 已实现认证 Wasm。Auth Service 由外部提供，管理 API、Redis 和 Istio 部署仍为设计。开发步骤见[实现计划](plan/api-key-auth.md)。
+独立 Envoy 已实现认证 Wasm 和测试模拟器。Auth Service 默认作为同 Pod 的 sidecar，支持外部服务，管理 API、Redis 和 Istio 部署仍为设计。开发步骤见[实现计划](plan/api-key-auth.md)。
 
-本规格取代早期平台方案中的独立凭证管理与 `ext_authz` 接入设想。认证 Wasm 直接调用外部 Auth Service，无需配置 Istio CUSTOM 或修改 MeshConfig。已有部署的其他过滤器和本地合成 fixture 不由本设计移除。
+本规格取代早期平台方案中的独立凭证管理与 `ext_authz` 接入设想。认证 Wasm 直接调用 Auth Service，无需配置 Istio CUSTOM 或修改 MeshConfig。已有部署的其他过滤器和本地合成 fixture 不由本设计移除。
 
 ## 1. 访问边界
 
@@ -35,7 +35,7 @@
 
 认证、限流和采集均使用 VM 中的入口 Service 身份。以 Helm release `deepseek`、命名空间 `ai` 为例，`POST /authorize` 只用 `"service": "ai/deepseek"` 标识推理池，省略 `upstream_cluster` 和 `port`。入口端口仍用于本地指标，限流与采集的协议保持不变。该身份始终指向推理池本身，模型发现服务 `deepseek-models`、内部路由 `models`、模型端口和 EPP 选中的实例都不参与认证。池配置缺失或非法时停用认证并记录错误。
 
-[独立 Envoy Chart](../../helm/standalone-envoy/README.md) 默认关闭认证，启用后按认证、限流、采集、可选 EPP 的顺序执行。仅同时启用认证和排队时，网关会清除并重新生成下述调度头。其他业务头与正文保持原样。
+[独立 Envoy Chart](../../helm/standalone-envoy/README.md) 默认关闭认证。启用后如未指定外部地址，默认调用回环地址 127.0.0.1:8082。测试模拟器只匹配 key-high、key-middle、key-low 的摘要，分别返回 high、middle、low，生产部署应替换镜像。启用后按认证、限流、采集、可选 EPP 的顺序执行。仅同时启用认证和排队时，网关会清除并重新生成下述调度头。其他业务头与正文保持原样。
 
 ### Istio 设计
 

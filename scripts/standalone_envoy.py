@@ -63,6 +63,16 @@ def extension(name, root, filename, config, identity):
             yaml_block({'version_info': '1', 'resources': [resource]}))
 
 
+def auth_port(args):
+    if args.auth_port is None:
+        return 8080 if args.auth_host else 8082
+    if not 1 <= args.auth_port <= 65535:
+        raise ValueError('认证服务端口必须为 1..65535')
+    if not args.auth_host and args.auth_port in (8080, 8081, 9090, 9091, 9901, 19002):
+        raise ValueError('认证服务端口与 Pod 内已有端口冲突')
+    return args.auth_port
+
+
 def envoy_files(args, name, observer):
     limiter = {key: observer[key] for key in ('accepted_request_hosts', 'api_key_header', 'user_id_header')}
     limiter.update(
@@ -89,18 +99,17 @@ def envoy_files(args, name, observer):
                                                'path_config_source': {'path': '/eds/models.yaml'}}}},
         cluster(observer['observer_cluster'], '127.0.0.1', 9090, http2_protocol_options={}),
         cluster(COUNTER, '127.0.0.1', 8081)]
-    if getattr(args, 'auth_host', None):
-        if not 1 <= args.auth_port <= 65535:
-            raise ValueError('认证服务端口必须为 1..65535')
+    if args.auth_host or args.enable_auth:
+        host, port = args.auth_host or '127.0.0.1', auth_port(args)
         auth = {key: observer[key] for key in ('api_key_header', 'user_id_header')}
         auth.update(enabled=True, auth_service_cluster='auth-service', timeout_ms=100,
-                    authority=f'{args.auth_host}:{args.auth_port}')
+                    authority=f'{host}:{port}')
         item, files['auth-wasm.yaml'] = extension(
             'auth-wasm', 'auth-root', 'auth-plugin.wasm',
             {'@type': TYPE + 'google.protobuf.Struct', 'value': auth}, identity)
         filters.insert(0, item)
-        clusters.append(cluster('auth-service', args.auth_host, args.auth_port,
-                                type='STRICT_DNS', dns_lookup_family='V4_ONLY'))
+        options = dict(type='STRICT_DNS', dns_lookup_family='V4_ONLY') if args.auth_host else {}
+        clusters.append(cluster('auth-service', host, port, **options))
     route = {'name': 'inference', 'match': {'prefix': '/'},
              'route': {'cluster': MODELS, 'timeout': '0s'}}
     hcm = {'@type': TYPE + 'envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
@@ -158,6 +167,10 @@ def resources(args, images, workload, config, labels):
                        {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
                            'name': 'rate-limiter-redis-secret', 'key': 'redis-password', 'optional': True}}}]}
     pod['containers'] = [envoy, obs, counter]
+    if args.enable_auth and not args.auth_host:
+        pod['containers'].append({'name': 'auth-service', 'image': images['auth-simulator'],
+                                  'imagePullPolicy': 'IfNotPresent',
+                                  'env': [{'name': 'PORT', 'value': str(auth_port(args))}]})
     files = envoy_files(args, name, config)
     discovery, *access = standalone_discovery.configure(args, name, labels, pod, images['gateway'])
     items = [discovery, obj('ConfigMap', data=files), entry, headless, workload, *access]

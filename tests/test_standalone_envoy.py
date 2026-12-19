@@ -80,6 +80,23 @@ class StandaloneTests(unittest.TestCase):
             self.assertEqual(value['api_key_header'], ['x-sfe-api-key', 'Authorization'])
         self.assertNotIn('ext_proc', json.dumps(static))
 
+    def test_local_auth(self):
+        args = package.parser().parse_args(['--enable-auth'])
+        name, labels = gateway.pool_settings(args)
+        images = dict(package.RUNTIME_IMAGES, observer='obs', **{'counter-service': 'counter', 'auth-simulator': 'sim'})
+        workload = package.applications(args, images)[0]
+        _, cm, _, _, sts, *_ = gateway.resources(args, images, workload, package.gateway_configuration(args), labels)
+        sidecar, = [c for c in sts['spec']['template']['spec']['containers'] if c['name'] == 'auth-service']
+        self.assertEqual(sidecar['image'], 'sim')
+        self.assertEqual(sidecar['env'], [{'name': 'PORT', 'value': '8082'}])
+        auth = decode_yaml(cm['data']['auth-wasm.yaml'])['resources'][0]['typed_config']['config']
+        self.assertEqual(auth['configuration']['value']['authority'], '127.0.0.1:8082')
+        clusters = decode_yaml(cm['data']['envoy.yaml'])['static_resources']['clusters']
+        self.assertIn(gateway.cluster('auth-service', '127.0.0.1', 8082), clusters)
+        args.auth_port = 8080
+        with self.assertRaises(ValueError):
+            gateway.auth_port(args)
+
     def test_external_auth(self):
         args = package.parser().parse_args([
             '--mode', 'envoy', '--namespace', 'metering', '--pool-name', 'qwen',
@@ -97,7 +114,7 @@ class StandaloneTests(unittest.TestCase):
 
     def test_options(self):
         parser = package.parser()
-        self.assertEqual(parser.parse_args([]).mode, 'istio')
+        self.assertEqual(parser.parse_args([]).mode, 'envoy')
         for invalid in (['--model-label', 'x=a', '--model-label', 'x=b'],
                         ['--model-port', '65536'], ['--replicas', '0'],
                         ['--pool-name', 'x' * 30], ['--gateway-label', 'a=b']):
@@ -116,12 +133,14 @@ class StandaloneTests(unittest.TestCase):
                       patch.object(package, 'resolve_image_tag', return_value='test'),
                       patch.object(package, 'render_gateway_filter') as istio,
                       patch.object(package, 'render_rate_limiter'),
+                      patch.object(package, 'package_charts', return_value={}),
                       patch.object(package, 'prepare_images', return_value={}),
                       patch.object(package, 'run', side_effect=save)):
                     package.package(args)
                 istio.assert_not_called()
                 manifest = json.loads((args.output / 'manifest.json').read_text())
                 self.assertEqual(manifest['archived_images']['gateway'], 'llm-token-stats-envoy:test')
+                self.assertEqual(manifest['archived_images']['auth-simulator'], 'llm-token-stats-auth-simulator:test')
                 external = set() if '--include-dependency-images' in options else {'doris', 'kafka', 'redis'}
                 self.assertEqual(set(manifest['external_images']), external)
                 self.assertEqual('epp' in manifest['archived_images'], '--enable-epp' in options)
@@ -198,6 +217,6 @@ class StandaloneTests(unittest.TestCase):
 
     def test_epp_requires_envoy(self):
         with tempfile.TemporaryDirectory() as directory:
-            args = package.parser().parse_args(['--enable-epp', '--output', directory])
+            args = package.parser().parse_args(['--mode', 'istio', '--enable-epp', '--output', directory])
             with patch.object(package, 'checksum', return_value='sha'), self.assertRaises(ValueError):
                 package.package(args)

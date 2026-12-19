@@ -26,7 +26,7 @@ resources:
           value:
             enabled: true
             auth_service_cluster: auth-service
-            authority: {{ printf "%s:%d" .Values.auth.host (int .Values.auth.port) | quote }}
+            authority: {{ printf "%s:%s" (default "127.0.0.1" .Values.auth.host) (include "pool.authPort" .) | quote }}
             timeout_ms: {{ .Values.auth.timeout_ms }}
             log_level: {{ .Values.auth.log_level }}
             api_key_header:

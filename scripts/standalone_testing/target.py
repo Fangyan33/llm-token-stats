@@ -140,9 +140,14 @@ class Target(Cluster):
             if self.auth:
                 with report.case('Auth.AllowDeny'):
                     client.request(probes.a)
+                    client.request(probes.a, 401, auth_code='missing_api_key', key='')
                     if not os.getenv('SMOKE_INVALID_KEY'):
                         raise Skip('缺少 SMOKE_INVALID_KEY')
-                    client.request(probes.a, 401, key=os.environ['SMOKE_INVALID_KEY'])
+                    auth = self.values['auth']
+                    simulator = (not auth['host'] and
+                                 auth['image']['repository'].split('/')[-1] == 'llm-token-stats-auth-simulator')
+                    status, code = (403, 'service_not_allowed') if simulator else (401, 'invalid_api_key')
+                    client.request(probes.a, status, auth_code=code, key=os.environ['SMOKE_INVALID_KEY'])
             else:
                 report.add('Auth', 'N/A')
         probes.quotas(opts.private, opts.shared)

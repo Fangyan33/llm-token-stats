@@ -14,8 +14,10 @@ import (
 
 var tiers = func() map[string]string {
 	m := make(map[string]string)
-	for _, tier := range []string{"high", "middle", "low"} {
-		m[fmt.Sprintf("%x", sha256.Sum256([]byte("key-"+tier)))] = tier
+	for key, tier := range map[string]string{
+		"key-high": "high", "key-high-b": "high", "key-middle": "middle", "key-low": "low",
+	} {
+		m[fmt.Sprintf("%x", sha256.Sum256([]byte(key)))] = tier
 	}
 	return m
 }()

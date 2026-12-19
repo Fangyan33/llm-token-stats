@@ -38,6 +38,20 @@ static_resources:
                           end
 {{- end }}
 {{- end }}
+{{- if and $pick .Values.observer.inject_stream_usage_enabled }}
+                  - name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+                          function envoy_on_request(h)
+                            -- Only trust the original framing, never a client-supplied hint header.
+                            local size = tonumber(h:headers():get("content-length") or "")
+                            if size and size > 0 and size <= 524288 then
+                              h:streamInfo():dynamicMetadata():set("llm.epp", "bounded", true)
+                            end
+                          end
+{{- end }}
 {{- range $plugin := $plugins }}
                   -
                     name: {{ $plugin }}
@@ -80,13 +94,23 @@ static_resources:
                             end
                             for _, key in ipairs(remove) do headers:remove(key) end
                             local path = (headers:get(":path") or ""):match("^[^?]+")
-                            local size = tonumber(headers:get("content-length"))
-                            if headers:get(":method") ~= "POST" or not size or size <= 0 or size > 8388608
+                            local size = tonumber(headers:get("content-length") or "")
+                            {{ if .Values.observer.inject_stream_usage_enabled }}
+                            if not size then
+                              local original = h:streamInfo():dynamicMetadata():get("llm.epp")
+                              if not original or not original.bounded then return end
+                            end
+                            {{ else }}
+                            if not size then return end
+                            {{ end }}
+                            if headers:get(":method") ~= "POST" or (size and (size <= 0 or size > 8388608))
                                or headers:get("content-encoding") or
                                (path ~= "/v1/chat/completions" and path ~= "/v1/completions" and
                                 path ~= "/v1/embeddings" and path ~= "/v1/responses") then return end
                             local body = h:body()
-                            if not body or body:length() ~= size then return end
+                            if not body or (size and body:length() ~= size) then return end
+                            size = body:length()
+                            if size <= 0 or size > 8388608 then return end
                             local result = h:httpCall("epp-pick", {
                               [":method"]="POST", [":path"]=path, [":authority"]="scheduler",
                               {{ if $q.enabled }}

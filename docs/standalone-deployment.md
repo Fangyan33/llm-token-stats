@@ -29,7 +29,7 @@ helm upgrade --install llm-token-stats-pool-default helm/standalone-envoy-*.tgz 
 
 `helm show values helm/standalone-envoy-*.tgz` 可查看已写入的镜像版本。Envoy、Discovery、Observer、Counter Service 和模拟器直接使用本次构建的镜像。EPP 保留独立版本，需要时用 `--enable-epp` 将其归档。原生清单的认证和路由开关不改写 Chart 默认开关。
 
-模拟器仅供测试。使用 `x-sfe-api-key` 或 `Authorization: Bearer <测试 Key>`，`key-high`、`key-middle`、`key-low` 分别返回 high、middle、low。缺少 Key 返回 401，未知 Key 返回 403。生产环境请替换 `auth.image` 或指定外部 `auth.host`。以下步骤适用于原生清单。
+模拟器仅供测试。使用 `x-sfe-api-key` 或 `Authorization: Bearer <测试 Key>`，`key-high` 和 `key-high-b` 均返回 high，`key-middle` 和 `key-low` 分别返回 middle 和 low。缺少 Key 返回 401，未知 Key 返回 403。生产环境请替换 `auth.image` 或指定外部 `auth.host`。以下步骤适用于原生清单。
 
 
 ## 首次部署

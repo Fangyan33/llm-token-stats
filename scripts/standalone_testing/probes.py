@@ -1,5 +1,6 @@
 import signal
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 
 from .cluster import check, wait
@@ -94,21 +95,32 @@ class Probes:
                 wait(lambda: self.count(self.shared) == 0, 10)
 
     def overlap(self, borrow):
+        def occupied():
+            return self.count(self.shared) == 1 and (not borrow or self.count(self.private) == 1)
+
+        def released():
+            return self.count(self.shared) == 0 and (not borrow or self.count(self.private) == 0)
+
         for _ in range(3):
+            wait(released, 10)
             with ExitStack() as stack:
                 if borrow:
-                    stack.enter_context(self.client.stream(self.b, seconds=8))
-                    check(self.count(self.private) == 1, '独立槽未占用')
-                stack.enter_context(self.client.stream(self.a))
-                if self.count(self.shared) != 1:
+                    # Start both streams before waiting for either model's first token.
+                    peer = stack.enter_context(ExitStack())
+                    with ThreadPoolExecutor(1) as worker:
+                        ready = worker.submit(peer.enter_context, self.client.stream(self.b, seconds=8))
+                        stack.enter_context(self.client.stream(self.a))
+                        ready.result()
+                else:
+                    stack.enter_context(self.client.stream(self.a))
+                if not occupied():
                     continue
                 self.client.request(self.b, 429, 'Concurrent request limit exceeded')
-                check(self.count(self.shared) == 1, '请求未重叠或占用异常')
-                break
+                if occupied():
+                    break
         else:
-            raise RuntimeError('三次 SSE 均未观察到共享槽占用')
-        wait(lambda: self.count(self.shared) == 0 and
-             (not borrow or self.count(self.private) == 0), 10)
+            raise RuntimeError('三次 SSE 均未能维持所需并发槽的同时占用')
+        wait(released, 10)
         self.client.request(self.b)
 
     def concurrency(self, book, private, shared, peer):

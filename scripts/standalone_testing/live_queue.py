@@ -30,7 +30,22 @@ def render(target, values):
     return resources
 
 
-def temporary_resources(target, name, threshold):
+def simulator_metrics(config):
+    # The inference simulator can have KV simulation disabled. Use live active
+    # request gauges as the temporary detector's utilization input.
+    engines = []
+    for name, running, waiting in (
+            ('vllm-mock', 'vllm:num_requests_running', 'vllm:num_requests_waiting'),
+            ('sglang-mock', 'sglang:num_running_reqs', 'sglang:num_queue_reqs')):
+        engines.append(dict(name=name, runningRequestsSpec=running, queuedRequestsSpec=waiting,
+                            kvUsageSpec=running))
+    params = dict(engineLabelKey='app', defaultEngine='vllm-mock', engineConfigs=engines)
+    marker = '  - type: core-metrics-extractor'
+    check(config.count(marker) == 1, '无法配置模拟器运行请求数指标')
+    return config.replace(marker, marker + '\n    parameters: ' + json.dumps(params))
+
+
+def temporary_resources(target, name, threshold, simulator=False):
     values = copy.deepcopy(target.values)
     values['istio']['enabled'] = False
     original = target.resource('cm', target.app)
@@ -51,6 +66,23 @@ def temporary_resources(target, name, threshold):
         old + '.' + target.ns + '.svc.', name + '-epp.' + target.ns + '.svc.')
     check(name + '-epp.' + target.ns + '.svc.' in gateway['data']['envoy.yaml'], 'EPP 地址未切换')
     config, service, deployment = [objects[kind, old] for kind in ('ConfigMap', 'Service', 'Deployment')]
+    if simulator:
+        config['data']['plugins.yaml'] = simulator_metrics(config['data']['plugins.yaml'])
+        if not target.options.model:
+            # The mock engines serve different names. Only the EPP copy needs
+            # a common model for admission. Leave both upstream defaults intact.
+            call = 'body:getBytes(0, size)'
+            yaml = gateway['data']['envoy.yaml']
+            check(yaml.count(call) == 1, '无法定位临时 EPP 请求副本')
+            # Header map handles expire when h:body() yields. Keep only the boolean.
+            marker = 'local body = h:body()'
+            check(yaml.count(marker) == 1, '无法定位临时 EPP 请求读取位置')
+            yaml = yaml.replace(marker, 'local probe = headers:get(":authority") == "smoke.test.local"; ' + marker)
+            probe_copy = """(probe and
+                              body:getBytes(0, size):gsub('^{"messages":', '{"model":"smoke","messages":', 1)
+                              or body:getBytes(0, size))"""
+            gateway['data']['envoy.yaml'] = yaml.replace(call, probe_copy)
+            target.report.meta['queue_picker_model'] = 'smoke'
     for obj in (config, service, deployment):
         obj['metadata']['name'] = name + '-epp'
     spec = deployment['spec']
@@ -93,6 +125,19 @@ def saturation(text):
     return None
 
 
+def low_priority_outcomes(text):
+    # Snapshot all terminal outcomes so a different request cannot mask a dispatch.
+    total = expired = 0
+    for line in text.splitlines():
+        if not line.startswith('llm_d_epp_flow_control_requests_total{') or 'priority="-10"' not in line:
+            continue
+        count = float(line.split('}')[1].strip())
+        total += count
+        if 'outcome="EvictedTTL"' in line:
+            expired += count
+    return total, expired
+
+
 def identities(auth, run):
     if auth:
         keys = {k: os.getenv('SMOKE_QUEUE_KEY_' + k) for k in 'LMAB'}
@@ -103,10 +148,14 @@ def identities(auth, run):
 
 
 class QueueTest:
-    def __init__(self, target, client, keys, pod):
+    def __init__(self, target, client, keys, pod, simulator=False):
+        self.simulator = simulator
         self.target, self.client, self.keys, self.pod = target, client, keys, pod
         self.metrics = target.forward(pod, 9090)
         self.port = target.forward(target.pods[0], 8080)
+        # Keep cancelled SSE and simultaneous responses on separate kubectl tunnels.
+        self.pending_ports = [target.forward(target.pods[0], 8080) for _ in range(5)]
+        self.load_port = target.forward(target.pods[0], 8080)
         self.report = target.report
 
     def level(self):
@@ -158,17 +207,18 @@ class QueueTest:
             time.sleep(.05)
         self.report.meta.setdefault('queue_outcomes', []).append(outcome)
 
-    def send(self, code):
+    def send(self, code, port=None):
+        port = port or self.port
         tier = {'L': 'low', 'M': 'middle', 'A': 'high', 'B': 'high'}[code]
         if self.target.auth:
-            return self.client.request(self.port, key=self.keys[code])
-        return self.client.request(self.port, headers={'x-inference-tier': tier,
+            return self.client.request(port, key=self.keys[code])
+        return self.client.request(port, headers={'x-inference-tier': tier,
             'x-llm-d-inference-fairness-id': digest(self.keys[code])})
 
     @contextmanager
     def busy(self):
         # Close the load stream before waiting for queued probes to complete.
-        response = self.client.send(self.port, stream=True, stream_tokens=1024,
+        response = self.client.send(self.load_port, stream=True, stream_tokens=1024, ignore_eos=self.simulator,
                                     prompt='List the integers from 1 to 500, one per line.')
         with response:
             check(response.status == 200, f'负载 SSE HTTP {response.status}')
@@ -190,8 +240,8 @@ class QueueTest:
             pending, enqueued = [], []
             with self.busy():
                 seen = {e['requestID'] for e in self.events('Item enqueued.')}
-                for code in 'LMAAB':
-                    pending.append(workers.submit(self.send, code))
+                for code, port in zip('LMAAB', self.pending_ports):
+                    pending.append(workers.submit(self.send, code, port))
                     deadline = time.monotonic() + 3
                     while True:
                         event = next((e for e in self.events('Item enqueued.')
@@ -217,15 +267,17 @@ class QueueTest:
               '测试身份未进入预期等级')
 
     def timeout(self):
+        # High-volume EPP trace logs can rotate during the ten-second wait.
+        # Verify the exact per-priority counter delta across this isolated probe.
         with self.busy():
-            before = len(self.records)
+            before = low_priority_outcomes(get(self.metrics, '/metrics').decode())
             start = time.monotonic()
             self.send('L')
             elapsed = time.monotonic() - start
-            self.expect_outcome(before, 'EvictedTTL')
-            arrivals = [e for e in self.records[before:] if e['body'] == 'Item enqueued.'
-                        and e['flowKey'].split(':')[0] == digest(self.keys['L'])]
-            check(len(arrivals) == 1 and 10 <= elapsed < 17 and self.level() >= 1, '排队超时回退未确认')
+            after = low_priority_outcomes(get(self.metrics, '/metrics').decode())
+            check(after == (before[0] + 1, before[1] + 1), '低优先级请求未唯一触发 EvictedTTL')
+            check(10 <= elapsed < 17 and self.level() >= 1, '排队超时回退未确认')
+            self.report.meta.setdefault('queue_outcomes', []).append('EvictedTTL')
             self.report.meta['queue_timeout_seconds'] = round(elapsed, 3)
 
 
@@ -240,7 +292,9 @@ def existing_queue(target, client):
     keys = identities(target.auth, report.out.name)
     threshold = float(os.getenv('SMOKE_QUEUE_KV_THRESHOLD', '0.0001'))
     check(0 < threshold <= 1, 'SMOKE_QUEUE_KV_THRESHOLD 应在 (0,1] 范围内')
-    resources = temporary_resources(target, name, threshold)
+    simulator = os.getenv('SMOKE_QUEUE_SIMULATOR', 'false') == 'true'
+    report.meta['queue_load_metric'] = 'running_requests' if simulator else 'kv_cache_or_waiting'
+    resources = temporary_resources(target, name, threshold, simulator)
     state = dict(target=target.identity, uid=sts['metadata']['uid'])
     write_state(path, state)
     try:
@@ -249,7 +303,7 @@ def existing_queue(target, client):
         switch(target, state, target.app, name)
         pod = target.k('get', 'pods', '-l', 'app.kubernetes.io/instance=' + name,
                        '-o', 'jsonpath={.items[0].metadata.name}')
-        test = QueueTest(target, client, keys, pod)
+        test = QueueTest(target, client, keys, pod, simulator)
         client.request(test.port)
         with test.observe():
             test.idle()

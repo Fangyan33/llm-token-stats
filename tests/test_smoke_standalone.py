@@ -15,9 +15,11 @@ from standalone_testing.quota import Journal, digest
 from standalone_testing.client import Client
 from standalone_testing.probes import Probes, verify_events
 from standalone_testing.report import Report
-from standalone_testing.routing import verify_order, attributed_hit, counters
+from standalone_testing.routing import (attributed_hit, counters, existing_route, load_value,
+                                        preferred, verify_order)
 from standalone_testing.report import Skip
-from standalone_testing.live_queue import identities, restore_queue, saturation
+from standalone_testing.live_queue import (identities, low_priority_outcomes, restore_queue,
+                                           saturation, simulator_metrics)
 from standalone_testing.fault import broken_config, switch, volume
 
 
@@ -63,6 +65,44 @@ class SmokeTests(unittest.TestCase):
             os.environ['ENABLE_QUOTA_TEST'] = 'true'
             self.assertTrue(smoke.options().private)
             self.assertFalse(smoke.options().shared)
+
+    def test_simulator_metrics(self):
+        config = simulator_metrics('  - type: core-metrics-extractor')
+        settings = json.loads(config.split('parameters: ')[1])
+        self.assertEqual({e['name']: e['kvUsageSpec'] for e in settings['engineConfigs']},
+                         {'vllm-mock': 'vllm:num_requests_running', 'sglang-mock': 'sglang:num_running_reqs'})
+        with self.assertRaises(RuntimeError):
+            simulator_metrics('')
+
+    def test_borrow_requires_both_slots(self):
+        client = MagicMock(key='test')
+        probes = Probes(client, {1: 'a', 2: 'b'}, self.api, self.target, None, set(), None, 0)
+        # Released, shared only, released, both occupied before and after denial, released.
+        probes.count = MagicMock(side_effect=[0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0])
+        probes.overlap(True)
+        self.assertEqual(client.stream.call_count, 4)
+        self.assertEqual(client.request.call_count, 2)
+        client.request.assert_any_call(2, 429, 'Concurrent request limit exceeded')
+
+    def test_auth_code_must_match_status(self):
+        client = Client('', 'test', 'user')
+        with patch.object(client, 'send') as send:
+            resp = send.return_value.__enter__.return_value
+            resp.status = 403
+            resp.read.return_value = b'{"error":{"code":"service_not_allowed"}}'
+            client.request(1, 403, auth_code='service_not_allowed')
+            with self.assertRaises(RuntimeError):
+                client.request(1, 403, auth_code='invalid_api_key')
+
+    def test_queue_timeout_outcomes(self):
+        metric = 'llm_d_epp_flow_control_requests_total'
+        sample = '\n'.join([
+            metric + '{inference_pool="p",outcome="EvictedTTL",priority="-10"} 2',
+            metric + '{outcome="Dispatched",priority="-10"} 3',
+            metric + '{outcome="EvictedTTL",priority="100"} 4',
+            metric + '{outcome="EvictedTTL",priority="-100"} 5'])
+        self.assertEqual(low_priority_outcomes(''), (0, 0))
+        self.assertEqual(low_priority_outcomes(sample), (5, 2))
 
     def test_queue_effective_saturation(self):
         metric = 'llm_d_epp_flow_control_pool_saturation'
@@ -170,6 +210,64 @@ class SmokeTests(unittest.TestCase):
         for data in [rows * 2, rows[:1], [rows[0], rows[1][:5] + [4]]]:
             with self.assertRaises(RuntimeError):
                 verify(data)
+
+    def test_engine_gauges(self):
+        self.assertEqual(load_value('vllm:num_requests_running 3', 'running_requests'), 3)
+        self.assertEqual(load_value('sglang:num_running_reqs{priority="high"} 1\n'
+                                    'sglang:num_running_reqs{priority="",model_name="m"} 2',
+                                    'running_requests'), 2)
+        self.assertEqual(load_value('sglang:token_usage{model_name="m"} 0.4', 'kv_cache'), .4)
+        self.assertEqual(load_value('vllm:kv_cache_usage_perc 0.1', 'kv_cache'), .1)
+        for sample in ('', 'vllm:num_requests_running NaN', 'sglang:num_running_reqs -1',
+                       'vllm:num_requests_running 0\nsglang:num_running_reqs 2'):
+            with self.subTest(sample=sample), self.assertRaises(Skip):
+                load_value(sample, 'running_requests')
+        self.assertEqual(preferred({'a': [1, .1], 'b': [0, .6]}), set())
+        self.assertEqual(preferred({'a': [1], 'b': [0], 'c': [0]}), {'b', 'c'})
+
+    def test_running_requests_without_model_header(self):
+        for scenario, error in [('idle_hit', None), ('busy_hit', RuntimeError),
+                                ('early_end', Skip), ('background', Skip), ('no_picker', RuntimeError)]:
+            with self.subTest(scenario=scenario), patch('standalone_testing.routing.time.sleep'), \
+                    patch('standalone_testing.routing.model_hosts') as hosts, \
+                    patch('standalone_testing.target.get') as get:
+                target = MagicMock(strategy='running_requests', pods=['gateway'])
+                target.report.meta = {}
+                target.k.return_value = json.dumps(dict(items=[
+                    dict(status=dict(podIP=ip), metadata=dict(name=name))
+                    for ip, name in [('10.0.0.1', 'vllm'), ('10.0.0.2', 'sglang')]]))
+                target.forward.side_effect = lambda pod, port: pod
+                client = MagicMock()
+                client.request.return_value.model = None
+
+                def snapshot(_):
+                    started = int(client.stream.called)
+                    n = client.request.call_count
+                    busy_hits = n if scenario == 'busy_hit' else 0
+                    extra = n if scenario == 'background' else 0
+                    active = 0 if scenario == 'early_end' else started
+                    return [dict(address=dict(socket_address=dict(address=ip, port_value=8000)),
+                                 stats=[dict(name='rq_total', value=total), dict(name='rq_active', value=rq)])
+                            for ip, total, rq in [('10.0.0.1', started + busy_hits, active),
+                                                  ('10.0.0.2', n - busy_hits + extra, 0)]]
+
+                def read(pod, path):
+                    if path.startswith('/stats'):
+                        n = 0 if scenario == 'no_picker' else client.request.call_count
+                        return f'cluster.epp-pick.upstream_rq_204: {n}'.encode()
+                    if pod == 'vllm':
+                        return f'vllm:num_requests_running {int(client.stream.called)}'.encode()
+                    return b'sglang:num_running_reqs 0'
+
+                hosts.side_effect = snapshot
+                get.side_effect = read
+                if error:
+                    with self.assertRaises(error):
+                        existing_route(client, 8080, target)
+                else:
+                    existing_route(client, 8080, target)
+                    self.assertEqual(target.report.meta['routing']['hits'], ['sglang'] * 4)
+                client.stream.return_value.__exit__.assert_called_once()
 
     def test_native_hit_without_response_header(self):
         host = dict(address=dict(socket_address=dict(address='127.0.0.1', port_value=8000)),

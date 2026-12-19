@@ -129,7 +129,7 @@ class Full(Sandbox):
         self.install(self.app, auth=True)
         port = self.connect()[0]
         self.client.request(port)
-        self.client.request(port, 401, user='deny')
+        self.client.request(port, 401, auth_code='invalid_api_key', user='deny')
         self.client.request(port, user='slow')
 
     def recovered(self, port):

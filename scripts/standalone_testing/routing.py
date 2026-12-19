@@ -1,7 +1,11 @@
 import json
+import math
+import os
+import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 from .cluster import check, wait
 from .quota import digest
@@ -74,72 +78,147 @@ def native_route(client, port, admin, strategy, report):
     check(hits[busy] < 12 / len(before), '繁忙实例仍获得过多请求')
 
 
+METRICS = {
+    'running_requests': ('vllm:num_requests_running', 'sglang:num_running_reqs'),
+    'kv_cache': ('vllm:kv_cache_usage_perc', 'sglang:token_usage'),
+}
+
+
+def load_value(text, metric):
+    samples = []
+    for line in text.splitlines():
+        name = line.partition('{')[0].partition(' ')[0]
+        if name not in METRICS[metric]:
+            continue
+        # SGLang may export an aggregate and separate per-priority gauges.
+        if name == 'sglang:num_running_reqs' and re.search(r'[{,]priority="[^"]+"', line):
+            continue
+        fields = line.rsplit('}', 1)[-1].split() if '{' in line else line.split()[1:]
+        try:
+            value = float(fields[0])
+        except (ValueError, IndexError):
+            raise Skip(f'{metric} 指标格式异常') from None
+        if not math.isfinite(value) or value < 0:
+            raise Skip(f'{metric} 指标值异常')
+        samples.append(value)
+    if len(samples) != 1:
+        raise Skip(f'{metric} 指标缺失或有多组样本')
+    return samples[0]
+
+
+def preferred(values):
+    # A weighted preference is conclusive only if all scores agree.
+    return {name for name, scores in values.items()
+            if all(all(x <= y for x, y in zip(scores, other)) for other in values.values())}
+
+
 def existing_route(client, port, target):
-    """Use Envoy endpoint counters for native routing and model identity for EPP."""
+    """Attribute each upstream request on the same Envoy replica that handled it."""
     from .target import get
     admin = target.forward(target.pods[0], 9901)
-    members = [h['address']['socket_address'] for h in model_hosts(admin)]
-    if not 2 <= len(members) <= 8:
+    initial = counters(model_hosts(admin))
+    if not 2 <= len(initial) <= 8:
         raise Skip('需要 2 至 8 个可区分的模型成员')
     strategy = target.strategy
     if strategy in ('least_request', 'round_robin'):
         return native_route(client, port, admin, strategy, target.report)
-    if not client.request(port).model:
-        raise Skip('模型未返回 x-model 实例标识')
     pods = {p['status'].get('podIP'): p['metadata'] for p in
             json.loads(target.k('get', 'pod', '-o', 'json'))['items']}
-    if any(m['address'] not in pods for m in members):
+    if any(ip not in pods for ip, _ in initial):
         raise Skip('有外部成员，无法核对实例身份')
-    servers = {pods[m['address']]['name']: m['port_value'] for m in members}
-    if len(servers) != len(members):
+    members = {addr: pods[addr[0]]['name'] for addr in initial}
+    if len(set(members.values())) != len(members):
         raise Skip('同一实例有多个端口')
-    if strategy == 'context_length':
+    evidence = dict(source='envoy.rq_total', hits=[])
+    target.report.meta['routing'] = evidence
+    previous = initial
+    busy = None
+
+    def snapshot():
+        current = counters(model_hosts(admin))
+        if current.keys() != initial.keys():
+            raise Skip('采样期间成员变化')
+        if busy and current[busy][1] != 1:
+            raise Skip('负载 SSE 提前结束，无法确认选址')
+        if any(active for addr, (_, active) in current.items() if addr != busy):
+            raise Skip('存在其他活跃请求，无法隔离选址样本')
+        return current
+
+    def picked():
+        raw = get(admin, '/stats?filter=cluster.epp-pick.upstream_rq_204').decode()
+        return sum(int(line.split()[-1]) for line in raw.splitlines()
+                   if line.startswith('cluster.epp-pick.upstream_rq_204:'))
+
+    def probe(**kwargs):
+        nonlocal previous
+        if snapshot() != previous:
+            raise Skip('采样间隙存在其他请求')
+        count = picked()
+        client.request(port, **kwargs)
+        after = snapshot()
+        name = members[attributed_hit(previous, after)]
+        previous = after
+        evidence['hits'].append(name)
+        delta = picked() - count
+        if delta > 1 or delta < 0:
+            raise Skip('调度计数变化不唯一')
+        check(delta == 1, '未观察到选址接口返回 204，请检查 MODEL 和 EPP')
+        return name
+
+    if strategy in ('context_length', 'weighted'):
         key = target.routing['context_length']['label']
-        bands = {pod['name']: pod.get('labels', {}).get(key) for pod in pods.values()
-                 if pod['name'] in servers}
-        if not all(bands.values()) or len(set(bands.values())) < 2:
-            raise Skip('缺少可区分的上下文范围')
-        for prompt in ('hi', LONG):
-            name = client.request(port, prompt=prompt).model
-            if name not in bands:
-                raise Skip('x-model 无法对应实际 Pod')
-            lo, hi = map(int, bands[name].split('-'))
-            check(lo <= (1024 if prompt == LONG else 8) <= hi, '上下文分组异常')
-        return
-
-    # Only assert a weighted result when a single member dominates all active scores.
-    names = {'running_requests': 'vllm:num_requests_running', 'kv_cache': 'vllm:kv_cache_usage_perc'}
-    metrics_used = [names[strategy]] if strategy in names else [names['running_requests']]
-    if strategy == 'weighted':
-        label = target.routing['context_length']['label']
-        if len({p.get('labels', {}).get(label) for p in pods.values() if p['name'] in servers}) > 1:
+        bands = {name: pods[ip].get('labels', {}).get(key) for (ip, _), name in members.items()}
+        if strategy == 'context_length':
+            if not all(bands.values()) or len(set(bands.values())) < 2:
+                raise Skip('缺少可区分的上下文范围')
+            for prompt in ('hi', LONG):
+                name = probe(prompt=prompt)
+                lo, hi = map(int, bands[name].split('-'))
+                check(lo <= (1024 if prompt == LONG else 8) <= hi, '上下文分组异常')
+            return
+        if len(set(bands.values())) > 1:
             raise Skip('各实例上下文得分不可直接比较')
-        if 'kv_cache' in target.routing['weights']:
-            metrics_used.append(names['kv_cache'])
-    forwards = {name: target.forward(name, p) for name, p in servers.items()}
 
-    def best():
-        values = {}
+    metrics_used = [strategy] if strategy != 'weighted' else [
+        m for m in METRICS if target.routing['weights'].get(m, 0) > 0]
+    forwards = {name: target.forward(name, addr[1]) for addr, name in members.items()}
+
+    def loads():
+        result = {}
         for name, forwarded in forwards.items():
             sample = get(forwarded, '/metrics').decode()
-            for metric in metrics_used:
-                lines = [line for line in sample.splitlines() if line.split('{')[0].split(' ')[0] == metric]
-                if len(lines) != 1:
-                    raise Skip('指标缺失或有多组样本')
-                values[name, metric] = float(lines[0].split('}')[-1].split()[0]
-                                             if '}' in lines[0] else lines[0].split()[1])
-        winners = [n for n in servers if all(values[n, m] < values[other, m]
-                   for other in servers if other != n for m in metrics_used)]
-        if len(winners) != 1:
-            raise Skip('没有各项指标均占优的唯一实例')
-        return winners[0]
+            result[name] = [load_value(sample, metric) for metric in metrics_used]
+        return result
 
-    winner = best()
-    time.sleep(2)
-    hits = [client.request(port).model for _ in range(4)]
-    if best() != winner:
-        raise Skip('采样期间负载排名变化')
-    check(set(hits) == {winner}, '命中实例与稳定指标排名不符')
+    with ExitStack() as stack:
+        baseline = loads()
+        winners = preferred(baseline)
+        if strategy == 'running_requests' and len(winners) > 1:
+            if any(v[0] for v in baseline.values()) or snapshot() != initial:
+                raise Skip('已有负载，无法隔离 SSE 选址样本')
+            simulator = os.getenv('SMOKE_ROUTING_SIMULATOR') == 'true'
+            stream_port = target.forward(target.pods[0], 8080)
+            stack.enter_context(client.stream(stream_port, stream_tokens=1024, ignore_eos=simulator,
+                                              close_after_first=True))
+            previous = counters(model_hosts(admin))
+            busy = attributed_hit(initial, previous)
+            evidence['busy'] = members[busy]
+            winners = set(members.values()) - {members[busy]}
+        elif len(winners) != 1:
+            raise Skip('没有各项指标均占优的唯一实例')
+        evidence['expected'] = sorted(winners)
+        evidence['metrics'] = metrics_used
+        for _ in range(4):
+            # Let EPP scrape the completion of the previous sample before scheduling.
+            time.sleep(2)
+            values = loads()
+            evidence['loads'] = values
+            if preferred(values) != winners:
+                raise Skip('采样期间负载排名变化或 SSE 未形成负载差异')
+            name = probe()
+            if preferred(loads()) != winners:
+                raise Skip('采样期间负载排名变化')
+            check(name in winners, '命中实例与稳定指标排名不符')
 
 
 def metrics(pool, suffix, running=0, waiting=0, kv=.1):

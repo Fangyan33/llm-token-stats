@@ -66,7 +66,7 @@ make smoke-test-standalone GROUPS=basic,forward BASE_URL=https://deepseek.ai.exa
 
 默认 `MODE=existing`。需要读取 Helm release 记录、StatefulSet、Service、Pod、ConfigMap、EPP Deployment 及转发 Pod 端口的权限。默认分别直连各 Envoy Pod，使用 DNS 格式的 Host，真实推理会消耗用量并留下采集记录。可选 `BASE_URL` 追加一次外部入口检查，地址填写可信入口的根 URL，脚本会附加 `/v1/chat/completions` 并发送测试凭据。模型需支持 OpenAI Chat Completions 和 SSE，流式请求要求返回 usage 以校验用量。
 
-通过已安全注入的环境变量提供专用 `SMOKE_API_KEY`、`SMOKE_USER_ID` 和可选的无效认证 Key `SMOKE_INVALID_KEY`。验证采集还需 Go 1.25 和只读 `SMOKE_DORIS_DSN`，使用从执行机可达、带库名的 MySQL DSN。脚本按独立的 x-sfe-request-id 查询 events_raw，校验同一 observation 的开始和结果事件、网关身份和模型上报的输入输出 Token。Doris 直写及 Kafka 经 Consumer 写入均检查最终可见结果。等待上限为配置的刷新间隔加 90 秒。
+通过已安全注入的环境变量提供专用 `SMOKE_API_KEY`、`SMOKE_USER_ID` 和可选的无效认证 Key `SMOKE_INVALID_KEY`。缺少 Key 时检查 401 和 `missing_api_key`。未知 Key 在内置模拟器上检查 403 和 `service_not_allowed`，外部认证服务检查 401 和 `invalid_api_key`。验证采集还需 Go 1.25 和只读 `SMOKE_DORIS_DSN`，使用从执行机可达、带库名的 MySQL DSN。脚本按独立的 x-sfe-request-id 查询 events_raw，校验同一 observation 的开始和结果事件、网关身份和模型上报的输入输出 Token。Doris 直写及 Kafka 经 Consumer 写入均检查最终可见结果。等待上限为配置的刷新间隔加 90 秒。
 
 ### 如何执行完整限流测试？
 
@@ -124,10 +124,11 @@ make smoke-test-standalone CONTEXT=kind-kind NAMESPACE=default RELEASE=llm-pool 
   GROUPS=queue ENABLE_QUEUE_TEST=true STRICT=true
 ```
 
-- 按正常推理要求通过环境变量提供 `SMOKE_API_KEY`、`SMOKE_USER_ID` 和可选的 `MODEL`。已开启认证时，另需四个不同的测试 Key，通过 `SMOKE_QUEUE_KEY_L`、`SMOKE_QUEUE_KEY_M`、`SMOKE_QUEUE_KEY_A`、`SMOKE_QUEUE_KEY_B` 注入，认证服务应依次返回 low、middle、high、high。未开启认证时，脚本通过调度头模拟四个身份。确保已有配额允许并发测试，排队开关不会修改限流规则。
+- 按正常推理要求通过环境变量提供 `SMOKE_API_KEY`、`SMOKE_USER_ID` 和可选的 `MODEL`。已开启认证时，另需四个不同的测试 Key，通过 `SMOKE_QUEUE_KEY_L`、`SMOKE_QUEUE_KEY_M`、`SMOKE_QUEUE_KEY_A`、`SMOKE_QUEUE_KEY_B` 注入，认证服务应依次返回 low、middle、high、high。内置模拟器可依次使用 `key-low`、`key-middle`、`key-high`、`key-high-b`。未开启认证时，脚本通过调度头模拟四个身份。确保已有配额允许并发测试，排队开关不会修改限流规则。
 - 需要创建和删除临时 ConfigMap、Service、Deployment，修改并观察 StatefulSet，读取 EPP 日志和转发 Pod 端口的权限。仅支持无分区的 RollingUpdate。原网关配置必须与仓库 Chart 使用该 Release Values 渲染的结果一致。
 - 脚本新建临时 EPP，读取原成员列表和模型指标。切换网关配置后，直连第一个 Envoy Pod，分两轮各发一个流式请求（每个最多 1024 个输出 Token）。只调低临时 EPP 判定饱和的阈值，不修改模型指标。等待队列深度阈值为 1，KV Cache 阈值默认为 0.0001。若空闲时已有缓存，可设置 `SMOKE_QUEUE_KV_THRESHOLD`，取值大于 0 且不超过 1，使空闲时有效饱和度低于 1、负载期间达到或超过 1。
-- `Queue.PriorityFairnessAndOverflow` 依次让 L、M、A、A、B 填满五个位置，验证额外请求触发 `RejectedCapacity` 且仍能获得模型响应。关闭负载流后，按 EPP 请求 ID 检查高等级优先、同等级跨身份轮询和同身份先进先出。`Queue.Timeout` 验证低优先级请求等待 10 秒后触发 `EvictedTTL` 并正常转发。两项均需模型支持持续 SSE 和及时释放资源。指标缺失、恒为零、生成过快或无法维持饱和时会失败，不会自动增加并发。
+- 仅在使用 llm-d-inference-sim 且 Pod 标签为 `app=vllm-mock` 或 `app=sglang-mock` 的测试池中，可显式设置 `SMOKE_QUEUE_SIMULATOR=true`。临时 EPP 将运行请求数作为利用率输入，负载请求带 `ignore_eos=true`，以便未模拟 KV 的后端也能持续触发饱和。若未指定 `MODEL`，临时网关只给冒烟请求的 EPP 副本补入合成模型名，两个后端仍使用各自的默认模型。报告用 `queue_load_metric=running_requests` 标明此模式。这能验证排队行为，不能验证正式 KV 阈值或模型名路由。
+- `Queue.PriorityFairnessAndOverflow` 依次让 L、M、A、A、B 填满五个位置，验证额外请求触发 `RejectedCapacity` 且仍能获得模型响应。关闭负载流后，按 EPP 请求 ID 检查高等级优先、同等级跨身份轮询和同身份先进先出。`Queue.Timeout` 通过临时 EPP 的低优先级请求总数及 `EvictedTTL` 计数增量确认唯一一次超时，并检查请求等待至少 10 秒后正常转发。两项均需模型支持持续 SSE 和及时释放资源。指标缺失、恒为零、生成过快或无法维持饱和时会失败，不会自动增加并发。
 - `Cleanup.queue` 切回原配置并删除临时资源，随后复验转发。原 Helm Values、原 EPP 和模型成员不变。强制中断或清理失败时，保留 `dist/smoke/<RUN_ID>/queue.json`，使用上文恢复命令并指定原 RUN_ID。
 
 ### 已有池的故障注入
@@ -167,7 +168,18 @@ make smoke-test-standalone MODE=full CONTEXT=my-cluster NAMESPACE=ai RELEASE=dee
 | discovery | 成员可用性。隔离池额外覆盖热更新、HTTP/TCP 健康检查和 SSE 排空 |
 | fault | 已有池显式开启后验证 Wasm、Observer 和 Counter Service 故障。隔离池额外覆盖 Redis、Doris 和 EPP |
 
-已有池的路由检查需要 2 至 8 个可区分的模型成员。least_request 和 round_robin 通过 Envoy 管理端口读取每个上游地址的 rq_total 和 rq_active，逐次核对命中。后台流量干扰、成员变化或 SSE 过早结束导致无法判断时报告 SKIP。其他策略使用模型返回的自定义 HTTP 响应头 x-model 标识 Pod，要求每个 Pod 对应一个端口。它与请求或响应正文中的模型名不同。验证运行请求数或 KV 指标时，还需要转发这些 Pod 的推理端口并读取 /metrics。只有各评分项指向同一实例、采样前后排名稳定时才判断加权选址。
+#### 已有池如何验证实际选址？
+
+已有池需要 2 至 8 个可区分的成员。脚本向同一个 Envoy 副本发送请求，并从该副本管理端口的 `/clusters?format=json` 读取 `models` 的上游地址及计数。只有一个地址的 `rq_total` 增加 1 时才能归属该次请求。所有已有池策略均无需模型返回 `x-model`。EPP 策略还会检查每次探测时 `cluster.epp-pick.upstream_rq_204` 恰好增加 1，并通过 Pod IP 映射实际命中的实例，每个成员需要对应同命名空间中的一个 Pod 和一个推理端口。
+
+```sh
+make smoke-test-standalone GROUPS=routing STRICT=true MODEL=demo-pool
+```
+
+- EPP 的聊天请求需要指定池内所有实例都接受的 `MODEL`。混合后端请在 Pod 模板上设置 `llm-d.ai/engine-type=vllm` 或 `llm-d.ai/engine-type=sglang`，并确保发现规则使用的标签也在模板上。使用 llm-d-inference-sim 时，可在两个后端分别追加 `--served-model-name vllm-mock demo-pool` 和 `--served-model-name sglang-mock demo-pool`，保留原名并提供共同别名。
+- 验证负载时，脚本通过 Pod 端口转发读取 `/metrics`。运行请求数取 `vllm:num_requests_running` 或 `sglang:num_running_reqs`，KV 使用率取 `vllm:kv_cache_usage_perc` 或 `sglang:token_usage`。SGLang 有分优先级的运行数时只读取汇总值。
+- `running_requests` 全部空闲时，脚本会通过网关启动一条最多生成 1024 个 Token 的 SSE，用 `rq_active` 确认持续占用。每次探测前等待 2 秒供 EPP 刷新，依次发送 4 个普通请求，要求全部命中空闲成员。测试结束即关闭负载流。仅在支持 `ignore_eos` 的模拟器上设置 `SMOKE_ROUTING_SIMULATOR=true` 以延长负载流。
+- 加权策略要求上下文范围可比较，且各项有效指标共同指向唯一最优成员。成员变化、流提前结束、指标缺失、负载排名变化或背景流量导致无法归属时报告 SKIP。已确认命中繁忙成员或未观察到选址接口成功响应时报告 FAIL。报告中的 `routing` 记录命中顺序、预期成员以及负载采样结果。
 
 已有池默认不制造饱和，未配置排队时显示 N/A，已配置时显示 SKIP。显式设置 `ENABLE_QUEUE_TEST=true` 后两种池均会临时启用测试配置。用 `MODE=full GROUPS=queue` 在隔离池通过模拟指标制造饱和，验证队列行为。
 

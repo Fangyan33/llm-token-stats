@@ -107,7 +107,7 @@ auth:
   timeout_ms: 100
 ```
 
-**默认镜像仅供测试。** 使用 `x-sfe-api-key` 或 Bearer 传入 `key-high`、`key-middle`、`key-low` 分别获得 high、middle、low。缺少 Key 返回 401，其他 Key 返回 403。模拟器不区分用户和推理池。
+**默认镜像仅供测试。** 使用 `x-sfe-api-key` 或 Bearer 传入 `key-high` 或 `key-high-b` 获得 high，`key-middle` 和 `key-low` 分别获得 middle 和 low。缺少 Key 返回 401，其他 Key 返回 403。模拟器不区分用户和推理池。
 
 生产环境应设置 `auth.image.repository` 和 `auth.image.tag`，替换为实现同一协议的服务。容器应在回环地址监听环境变量 `PORT` 指定的端口。设置 `auth.host` 后改用外部服务，不创建认证容器，默认端口为 8080。两种方式均可用 `auth.port` 覆盖端口。升级时检查旧 values 是否保留了 8080，该端口已由 Envoy 监听。仅在可信网络使用 HTTP。
 

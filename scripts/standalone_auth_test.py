@@ -87,6 +87,7 @@ class StandaloneAuth(unittest.TestCase):
             self.addCleanup(server.shutdown)
             servers[role] = server
         self.auth = servers["auth-service"]
+        self.picker = servers["epp-pick"]
         auth_settings = f"auth.host=127.0.0.1,auth.port={self.auth.server_port}"
         if simulator:
             port = free_port()
@@ -208,6 +209,7 @@ class StandaloneAuth(unittest.TestCase):
             (0, original + padding + b" ", original + padding + b" "),
         ):
             with self.subTest(delay=delay, size=len(body)):
+                self.events.clear()
                 conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
                 self.addCleanup(conn.close)
                 conn.putrequest("POST", PATH, skip_host=True)
@@ -222,11 +224,38 @@ class StandaloneAuth(unittest.TestCase):
                 self.assertEqual(res.status, 200)
                 self.assertTrue(res.read() == expected, "unexpected upstream body")
                 conn.close()
+                picks = [e[3] for e in self.events if e[0] == "epp-pick"]
+                self.assertTrue(picks == [expected], "EPP did not receive the forwarded body exactly once")
+
+        # An originally chunked request must not trigger unbounded picker buffering.
+        self.events.clear()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        self.addCleanup(conn.close)
+        conn.request("POST", PATH, iter([original]), {"Host": "deepseek.ai.test", "Content-Type": "application/json"},
+                     encode_chunked=True)
+        with conn.getresponse() as res:
+            self.assertEqual(res.status, 200)
+            self.assertTrue(res.read() == rewritten, "unexpected chunked upstream body")
+        self.assertFalse(any(e[0] == "epp-pick" for e in self.events))
+
+    def test_injection_picker_unavailable(self):
+        self.start(inject=True)
+        self.auth.answer = (200, b'{"allowed":true,"reason":"authorized"}', 0)
+        self.picker.shutdown()
+        self.picker.server_close()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        self.addCleanup(conn.close)
+        conn.request("POST", PATH, b'{"stream":true}',
+                     {"Host": "deepseek.ai.test", "Content-Type": "application/json"})
+        with conn.getresponse() as res:
+            self.assertEqual(res.status, 200)
+            self.assertTrue(json.loads(res.read())["stream_options"]["include_usage"])
+        self.assertEqual(sum(e[0] == "models" for e in self.events), 1)
 
     def test_auth_simulator(self):
         self.start(simulator=True)
         for key, expected, tier in [(None, 401, None), ("unknown", 403, None),
-                                    ("key-high", 200, "high"), ("key-middle", 200, "middle"),
+                                    ("key-high", 200, "high"), ("key-high-b", 200, "high"), ("key-middle", 200, "middle"),
                                     ("key-low", 200, "low"), (None, 200, "middle")]:
             if not key and expected == 200:
                 self.simulator.terminate()

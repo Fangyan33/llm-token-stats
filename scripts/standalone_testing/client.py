@@ -19,7 +19,7 @@ class Client:
         self.model, self.key, self.user, self.fixture = model, key, user, fixture
 
     def send(self, target, stream=False, key=None, user=None, prompt='hi', headers=None,
-             path='/v1/chat/completions', seconds=4, stream_tokens=256):
+             path='/v1/chat/completions', seconds=4, stream_tokens=256, ignore_eos=False):
         url = urlsplit(target if isinstance(target, str) else f'http://127.0.0.1:{target}')
         check(url.scheme in ('http', 'https') and url.hostname and not url.username
               and not url.query and not url.fragment, '入口 URL 无效')
@@ -34,6 +34,8 @@ class Client:
         if self.model:
             data['model'] = self.model
         if stream:
+            if ignore_eos:
+                data['ignore_eos'] = True
             data['stream_options'] = {'include_usage': True}
             if self.fixture:
                 fields['x-stream'] = str(seconds)
@@ -52,13 +54,13 @@ class Client:
         finally:
             conn.close()
 
-    def request(self, target, status=200, reason=None, **kwargs):
+    def request(self, target, status=200, reason=None, auth_code=None, **kwargs):
         with self.send(target, **kwargs) as resp:
             check(resp.status == status, f'预期 HTTP {status}，实际 {resp.status}')
             raw = resp.read(8388609)
             check(len(raw) <= 8388608, '响应超过 8 MiB')
-            if status == 401:
-                check(json.loads(raw)['error']['code'] == 'invalid_api_key', '认证拒绝来源错误')
+            if auth_code:
+                check(json.loads(raw)['error']['code'] == auth_code, '认证拒绝来源错误')
             if reason:
                 check(raw == reason.encode(), '拒绝来源与预期不符')
             resp.data = {}
@@ -68,7 +70,7 @@ class Client:
             return resp
 
     @contextmanager
-    def stream(self, target, **kwargs):
+    def stream(self, target, *, close_after_first=False, **kwargs):
         with self.send(target, stream=True, **kwargs) as resp:
             check(resp.status == 200, f'SSE HTTP {resp.status}')
             resp.data = {}
@@ -89,4 +91,6 @@ class Client:
                 if not started:
                     started = True
                     yield resp
+                    if close_after_first:
+                        return
             raise RuntimeError('SSE 缺少结束标记')

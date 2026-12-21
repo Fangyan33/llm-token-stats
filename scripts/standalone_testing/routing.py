@@ -15,10 +15,10 @@ LABEL = 'llm-d.ai/context-length-range'
 LONG = 'word ' * 1024
 
 
-def model_hosts(admin):
+def model_hosts(admin, name):
     from .target import get
     data = json.loads(get(admin, '/clusters?format=json'))
-    cluster = next(c for c in data['cluster_statuses'] if c['name'] == 'models')
+    cluster = next(c for c in data['cluster_statuses'] if c['name'] == name)
     return cluster.get('host_statuses', [])
 
 
@@ -45,9 +45,11 @@ def attributed_hit(before, after):
     return changes[0]
 
 
-def native_route(client, port, admin, strategy, report):
+def native_route(client, port, admin, target):
+    strategy, report = target.strategy, target.report
+
     def snapshot():
-        return counters(model_hosts(admin))
+        return counters(model_hosts(admin, target.model_cluster))
 
     before = snapshot()
     if any(active for _, active in before.values()):
@@ -80,6 +82,7 @@ def native_route(client, port, admin, strategy, report):
 
 METRICS = {
     'running_requests': ('vllm:num_requests_running', 'sglang:num_running_reqs'),
+    'waiting_requests': ('vllm:num_requests_waiting', 'sglang:num_queue_reqs'),
     'kv_cache': ('vllm:kv_cache_usage_perc', 'sglang:token_usage'),
 }
 
@@ -91,7 +94,7 @@ def load_value(text, metric):
         if name not in METRICS[metric]:
             continue
         # SGLang may export an aggregate and separate per-priority gauges.
-        if name == 'sglang:num_running_reqs' and re.search(r'[{,]priority="[^"]+"', line):
+        if name in ('sglang:num_running_reqs', 'sglang:num_queue_reqs') and re.search(r'[{,]priority="[^"]+"', line):
             continue
         fields = line.rsplit('}', 1)[-1].split() if '{' in line else line.split()[1:]
         try:
@@ -116,12 +119,12 @@ def existing_route(client, port, target):
     """Attribute each upstream request on the same Envoy replica that handled it."""
     from .target import get
     admin = target.forward(target.pods[0], 9901)
-    initial = counters(model_hosts(admin))
+    initial = counters(model_hosts(admin, target.model_cluster))
     if not 2 <= len(initial) <= 8:
         raise Skip('需要 2 至 8 个可区分的模型成员')
     strategy = target.strategy
     if strategy in ('least_request', 'round_robin'):
-        return native_route(client, port, admin, strategy, target.report)
+        return native_route(client, port, admin, target)
     pods = {p['status'].get('podIP'): p['metadata'] for p in
             json.loads(target.k('get', 'pod', '-o', 'json'))['items']}
     if any(ip not in pods for ip, _ in initial):
@@ -135,7 +138,7 @@ def existing_route(client, port, target):
     busy = None
 
     def snapshot():
-        current = counters(model_hosts(admin))
+        current = counters(model_hosts(admin, target.model_cluster))
         if current.keys() != initial.keys():
             raise Skip('采样期间成员变化')
         if busy and current[busy][1] != 1:
@@ -200,7 +203,7 @@ def existing_route(client, port, target):
             stream_port = target.forward(target.pods[0], 8080)
             stack.enter_context(client.stream(stream_port, stream_tokens=1024, ignore_eos=simulator,
                                               close_after_first=True))
-            previous = counters(model_hosts(admin))
+            previous = counters(model_hosts(admin, target.model_cluster))
             busy = attributed_hit(initial, previous)
             evidence['busy'] = members[busy]
             winners = set(members.values()) - {members[busy]}
@@ -227,11 +230,24 @@ def metrics(pool, suffix, running=0, waiting=0, kv=.1):
            "echo '" + values + "' >/tmp/new && mv /tmp/new /tmp/metrics.json")
 
 
+def pool_identities(pool):
+    raw = pool.k('get', 'pods', '-l', 'app.kubernetes.io/instance=' + pool.app, '-o', 'json')
+    pods = [pod for pod in json.loads(raw)['items'] if 'deletionTimestamp' not in pod['metadata']]
+    result = {}
+    for component in ('envoy', 'epp'):
+        result[component] = {
+            pod['metadata']['uid']: {c['name']: c['restartCount'] for c in pod['status']['containerStatuses']}
+            for pod in pods if pod['metadata']['labels']['app.kubernetes.io/component'] == component}
+        check(result[component], '缺少 ' + component + ' Pod')
+    return result
+
+
 def routes(pool):
     a, c = pool.model + '-a', pool.model + '-c'
     pool.add_model('c', {'fixture-pool': 'a'})
     pool.k('wait', '--for=condition=Ready', 'pod/' + c, '--timeout=60s')
-    for strategy in ('least_request', 'round_robin', 'running_requests', 'kv_cache',
+    baseline = None
+    for strategy in ('least_request', 'round_robin', 'running_requests', 'waiting_requests', 'kv_cache',
                      'context_length', 'weighted'):
         with pool.report.case('Routing.' + strategy):
             weights = None
@@ -242,7 +258,15 @@ def routes(pool):
                 for name in (a, c):
                     pool.k('label', 'pod', name, LABEL + '=0-8192', '--overwrite')
                 weights = dict(context_length=1, running_requests=1, kv_cache=100)
-            pool.install(pool.app, strategy, weights=weights)
+            if strategy == 'running_requests':
+                with pool.client.stream(pool.forward(pool.app + '-0', 8080), seconds=10):
+                    pool.install(pool.app, strategy)
+            else:
+                pool.install(pool.app, strategy, weights=weights)
+            current = pool_identities(pool)
+            if baseline is None:
+                baseline = current
+            check(current == baseline, '策略切换替换了 Pod 或重启了容器')
             ports = pool.connect()
             p = ports[0]
 
@@ -265,11 +289,19 @@ def routes(pool):
                 for low, high in [('a', 'c'), ('c', 'a')]:
                     metrics(pool, low, running=20 if weights else 0)
                     metrics(pool, high, running=20 if strategy == 'running_requests' else 0,
-                            kv=.1 if strategy == 'running_requests' else .9)
+                            waiting=20 if strategy == 'waiting_requests' else 0,
+                            kv=.9 if weights or strategy == 'kv_cache' else .1)
                     wait(lambda: wins(pool.model + '-' + low), 40)
                 metrics(pool, 'a')
                 metrics(pool, 'c')
                 wait(lambda: {pool.hit(p) for _ in range(8)} == {a, c}, 40)
+                if weights:
+                    metrics(pool, 'a', waiting=20, kv=.1)
+                    metrics(pool, 'c', waiting=0, kv=.9)
+                    wait(lambda: wins(a), 40)
+                    pool.install(pool.app, 'weighted', weights=dict(weights, kv_cache=1, waiting_requests=100))
+                    wait(lambda: wins(c), 40)
+                    check(pool_identities(pool) == baseline, '调整权重发生重启')
     pool.k('label', 'pod', c, 'fixture-pool-')
     pool.k('label', 'pod', a, LABEL + '-')
     metrics(pool, 'a')
@@ -286,7 +318,12 @@ def verify_order(enqueued, dispatched, keys=None):
 
 
 def queue_cases(pool):
+    pool.install(pool.app, auth=True)
+    before = pool_identities(pool)
     pool.install(pool.app, queue=True, auth=True)
+    enabled = pool_identities(pool)
+    check(before['envoy'] == enabled['envoy'] and before['epp'].keys() != enabled['epp'].keys(),
+          '开启排队应只替换 EPP')
     dep = 'deployment/' + pool.app + '-epp'
     pool.k('patch', dep, '--type=json', '-p', json.dumps([
         dict(op='add', path='/spec/template/spec/containers/0/args/-', value='--v=5')]))
@@ -340,3 +377,9 @@ def queue_cases(pool):
         check(10 <= time.monotonic() - start <= 19, '排队超时回退异常')
     finally:
         release()
+    before = pool_identities(pool)
+    pool.install(pool.app, auth=True)
+    after = pool_identities(pool)
+    check(before['envoy'] == after['envoy'] and before['epp'].keys() != after['epp'].keys(),
+          '关闭排队应只替换 EPP')
+    send('normal', 'middle')

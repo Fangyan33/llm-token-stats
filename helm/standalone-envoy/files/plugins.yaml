@@ -67,18 +67,13 @@ plugins:
           class: {{ $name | quote }}
         {{- end }}
   {{- end }}
-  {{- if $context }}
   - type: context-length-aware
     parameters:
       label: {{ $r.context_length.label | quote }}
       enableFiltering: true
-  {{- end }}
-  {{- if $running }}
   - type: running-requests-size-scorer
-  {{- end }}
-  {{- if $kv }}
+  - type: queue-scorer
   - type: kv-cache-utilization-scorer
-  {{- end }}
   - type: metrics-data-source
     parameters:
       scheme: http
@@ -95,6 +90,10 @@ schedulingProfiles:
       {{- if $running }}
       - pluginRef: running-requests-size-scorer
         weight: {{ ternary $r.weights.running_requests 1 $mix }}
+      {{- end }}
+      {{- if or (eq $r.strategy "waiting_requests") (and $mix (hasKey $r.weights "waiting_requests")) }}
+      - pluginRef: queue-scorer
+        weight: {{ ternary $r.weights.waiting_requests 1 $mix }}
       {{- end }}
       {{- if $kv }}
       - pluginRef: kv-cache-utilization-scorer

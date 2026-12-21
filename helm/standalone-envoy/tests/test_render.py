@@ -63,19 +63,23 @@ class ChartTests(unittest.TestCase):
         render("istio.hosts=a.example.com", invalid=True)
 
     def test_strategies(self):
-        for mode in ("least_request", "round_robin", "context_length", "running_requests", "kv_cache", "weighted"):
+        templates = {}
+        scores = {
+            "context_length": "context-length-aware", "running_requests": "running-requests-size-scorer",
+            "waiting_requests": "queue-scorer", "kv_cache": "kv-cache-utilization-scorer",
+        }
+        for mode in ("least_request", "round_robin", *scores, "weighted"):
             for queue in (True, False):
                 with self.subTest(mode=mode, queue=queue):
                     docs = render("routing.strategy=" + mode,
                                   "routing.priority_queue.enabled=" + str(queue).lower())
-                    epp = queue or mode not in ("round_robin", "least_request")
+                    smart = mode in scores or mode == "weighted"
                     resources = {(d["kind"], d["metadata"]["name"]): d for d in docs}
                     expected = {("ConfigMap", "deepseek-upstreams"), ("Service", "deepseek-headless"),
                                 ("Service", "deepseek"), ("ConfigMap", "deepseek"), ("StatefulSet", "deepseek")}
                     expected.add(("ConfigMap", "deepseek-observer"))
                     expected.update((kind, "deepseek") for kind in ("Gateway", "VirtualService"))
-                    if epp:
-                        expected.update((k, "deepseek-epp") for k in ("Service", "Deployment", "ConfigMap"))
+                    expected.update((k, "deepseek-epp") for k in ("Service", "Deployment", "ConfigMap"))
                     self.assertEqual(len(docs), len(expected))
                     self.assertEqual(set(resources), expected)
                     self.assertTrue(all(d["metadata"]["namespace"] == "ai" for d in docs))
@@ -89,42 +93,63 @@ class ChartTests(unittest.TestCase):
                                          {"upstream_service": "ai/deepseek", "upstream_port": 8080})
                     config = yaml.safe_load(data["envoy.yaml"])["static_resources"]
                     clusters = {c["name"]: c for c in config["clusters"]}
-                    self.assertEqual(clusters["models"]["lb_policy"],
-                                     "LEAST_REQUEST" if mode == "least_request" else "ROUND_ROBIN")
+                    self.assertEqual(clusters["models"]["lb_policy"], "LEAST_REQUEST")
+                    self.assertEqual(clusters["models-rr"]["lb_policy"], "ROUND_ROBIN")
+                    for name in ("models", "models-rr"):
+                        self.assertEqual(clusters[name]["eds_cluster_config"]["service_name"], "models")
+                    route = yaml.safe_load(data["routes.yaml"])["resources"][0]["virtual_hosts"][0]["routes"][0]
+                    self.assertEqual(route["route"]["cluster"], "models" if mode == "least_request" else "models-rr")
+                    policy = route["metadata"]["filter_metadata"]["envoy.filters.http.lua"]
+                    self.assertEqual(policy, dict(schedule=smart or queue, queue=queue, override=smart,
+                                                  timeout_ms=12000 if queue else 2000))
+                    for kind, name, key in [("StatefulSet", "deepseek", "gateway"),
+                                            ("Deployment", "deepseek-epp", queue)]:
+                        template = resources[kind, name]["spec"]["template"]
+                        self.assertEqual(template, templates.setdefault(key, template))
+                    self.assertIn("--watch-config-file", template["spec"]["containers"][0]["args"])
                     for name, port in (("observer", 9090), ("counter-service", 8081)):
                         endpoint = clusters[name]["load_assignment"]["endpoints"][0]["lb_endpoints"][0]
                         self.assertEqual(endpoint["endpoint"]["address"]["socket_address"],
                                          {"address": "127.0.0.1", "port_value": port})
-                    self.assertEqual("epp" in clusters, epp)
-                    if epp:
-                        raw = resources["ConfigMap", "deepseek-epp"]["data"]["plugins.yaml"]
-                        cfg = yaml.safe_load(raw)
-                        plugins = {p["type"] for p in cfg["plugins"]}
-                        self.assertEqual("running-requests-size-scorer" in plugins,
-                                         mode in ("weighted", "running_requests"))
-                        self.assertEqual("context-length-aware" in plugins,
-                                         mode in ("weighted", "context_length"))
-                        kv = "kv-cache-utilization-scorer"
-                        self.assertEqual(kv in plugins, mode == "kv_cache")
-                        profile = cfg["schedulingProfiles"][0]["plugins"]
-                        if mode == "kv_cache":
-                            self.assertEqual(profile, [{"pluginRef": kv, "weight": 1},
-                                                       {"pluginRef": "max-score-picker"}])
-                        else:
-                            self.assertNotIn(kv, [entry["pluginRef"] for entry in profile])
-                        self.assertEqual("flowControl" in cfg, queue)
-                        self.assertEqual("qos-contract" in plugins, queue)
-                        if queue:
-                            bands = cfg["flowControl"]["priorityBands"]
-                            self.assertEqual([b["priority"] for b in bands], [100, 0, -10])
-                            qos = next(p["parameters"] for p in cfg["plugins"] if p["type"] == "qos-contract")
-                            self.assertEqual(qos["defaultTeam"]["class"], "middle")
-                            self.assertEqual([c["name"] for c in qos["classes"]], ["high", "middle", "low"])
+                    self.assertIn("epp", clusters)
+                    cfg = yaml.safe_load(resources["ConfigMap", "deepseek-epp"]["data"]["plugins.yaml"])
+                    plugins = {p["type"] for p in cfg["plugins"]}
+                    self.assertTrue(set(scores.values()) <= plugins)
+                    expected = [{"pluginRef": scores[mode], "weight": 1}] if mode in scores else []
+                    if mode == "weighted":
+                        expected = [{"pluginRef": scores["context_length"], "weight": 8},
+                                    {"pluginRef": scores["running_requests"], "weight": 4}]
+                    expected.append({"pluginRef": "max-score-picker"})
+                    self.assertEqual(cfg["schedulingProfiles"], [dict(name="default", plugins=expected)])
+                    self.assertEqual("flowControl" in cfg, queue)
+                    self.assertEqual("qos-contract" in plugins, queue)
+                    if queue:
+                        bands = cfg["flowControl"]["priorityBands"]
+                        self.assertEqual([b["priority"] for b in bands], [100, 0, -10])
+                        qos = next(p["parameters"] for p in cfg["plugins"] if p["type"] == "qos-contract")
+                        self.assertEqual(qos["defaultTeam"]["class"], "middle")
+                        self.assertEqual([c["name"] for c in qos["classes"]], ["high", "middle", "low"])
+        self.assertNotEqual(templates[True], templates[False])
 
-    def test_weighted_kv_cache(self):
+    def test_update_boundaries(self):
+        def templates(*args):
+            docs = render("auth.enabled=true", "routing.strategy=weighted",
+                          "routing.priority_queue.enabled=true", *args)
+            return {doc["kind"]: doc["spec"]["template"] for doc in docs
+                    if doc["kind"] in ("StatefulSet", "Deployment")}
+
+        original = templates()
+        self.assertEqual(original, templates("routing.weights.waiting_requests=5"))
+        for setting in ("routing.priority_queue.max_wait_seconds=30", "routing.context_length.label=other"):
+            updated = templates(setting)
+            self.assertEqual(original["StatefulSet"], updated["StatefulSet"])
+            self.assertNotEqual(original["Deployment"], updated["Deployment"])
+        self.assertNotEqual(original["StatefulSet"], templates("auth.timeout_ms=200")["StatefulSet"])
+
+    def test_weighted_optional_metrics(self):
         for queue in (True, False):
             with self.subTest(queue=queue):
-                docs = render("routing.strategy=weighted", "routing.weights.kv_cache=7",
+                docs = render("routing.strategy=weighted", "routing.weights.kv_cache=7", "routing.weights.waiting_requests=6",
                               "routing.priority_queue.enabled=" + str(queue).lower())
                 data = next(d["data"] for d in docs if d["kind"] == "ConfigMap"
                             and d["metadata"]["name"] == "deepseek-epp")
@@ -133,6 +158,7 @@ class ChartTests(unittest.TestCase):
                 self.assertEqual(cfg["schedulingProfiles"][0]["plugins"], [
                     {"pluginRef": "context-length-aware", "weight": 8},
                     {"pluginRef": "running-requests-size-scorer", "weight": 4},
+                    {"pluginRef": "queue-scorer", "weight": 6},
                     {"pluginRef": "kv-cache-utilization-scorer", "weight": 7},
                     {"pluginRef": "max-score-picker"},
                 ])
@@ -166,7 +192,7 @@ class ChartTests(unittest.TestCase):
             cfg = yaml.safe_load(data["envoy.yaml"])["static_resources"]
             filters = cfg["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]["http_filters"]
             names = [f["name"] for f in filters]
-            self.assertEqual(names[int(queue):int(queue)+3],
+            self.assertEqual(names[1:4],
                              ["auth-wasm", "rate-limiter-wasm", "gateway-observer"])
             wasm = yaml.safe_load(data["auth-wasm.yaml"])["resources"][0]["typed_config"]["config"]
             self.assertTrue(wasm["fail_open"] and wasm["vm_config"]["nack_on_code_cache_miss"])
@@ -174,14 +200,14 @@ class ChartTests(unittest.TestCase):
                              {"upstream_service": "ai/deepseek", "upstream_port": 8150})
             auth = wasm["configuration"]["value"]
             self.assertEqual(auth["authority"], "auth.ai.svc.cluster.local:8080")
-            self.assertEqual(auth["priority_queue_enabled"], queue)
+            self.assertTrue(auth["priority_queue_enabled"])
             if queue:
                 self.assertIn('remove("x-inference-tier")', str(filters[0]))
                 self.assertIn('remove("x-llm-d-inference-fairness-id")', str(filters[0]))
 
     def test_default_pool(self):
         docs = render()
-        self.assertEqual(len(docs), 8)
+        self.assertEqual(len(docs), 11)
         sts, = [d["spec"] for d in docs if d["kind"] == "StatefulSet"]
         self.assertEqual(sts["serviceName"], "deepseek-headless")
         self.assertIn("checksum/observer", sts["template"]["metadata"]["annotations"])
@@ -292,7 +318,7 @@ class ChartTests(unittest.TestCase):
         for bad in ("redis.host=old", "observer.config_map=old", "observer.doris_secret=old",
                     "upstream.probe=http", "upstream.port=8000", "upstream.selector.app=vllm",
                     "routing.strategy=unknown", "routing.weights.context_length=0",
-                    "routing.weights.kv_cache=0", "routing.weights.kv_cache=-1",
+                    "routing.weights.waiting_requests=0", "routing.weights.kv_cache=0", "routing.weights.kv_cache=-1",
                     "routing.weights.kv_cache=1.5", "routing.weights.kv_cache=101",
                     "routing.priority_queue.priorities.high=0",
                     "routing.priority_queue.priorities.other=10",

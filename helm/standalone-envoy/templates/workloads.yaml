@@ -2,7 +2,6 @@
 {{- $pool := .Release.Name }}
 {{- range $component := list "envoy" "epp" }}
 {{- $epp := eq $component "epp" }}
-{{- if or (not $epp) (include "pool.epp" $) }}
 {{- $name := ternary (printf "%s-epp" $pool) $pool $epp }}
 {{- $settings := ternary $v.epp $v $epp }}
 {{- $labels := dict "app.kubernetes.io/instance" $pool "app.kubernetes.io/component" $component }}
@@ -52,7 +51,10 @@ spec:
   replicas: {{ ternary 1 $v.replica_count $epp }}
   {{- if $epp }}
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   {{- else }}
   serviceName: {{ $pool }}-headless
   podManagementPolicy: Parallel
@@ -66,8 +68,12 @@ spec:
         {{- toYaml $labels | nindent 8 }}
       annotations:
         sidecar.istio.io/inject: "false"
-        checksum/config: {{ include (printf "%s/%s.yaml" $.Template.BasePath (ternary "epp-config" "config" $epp)) $ | sha256sum | quote }}
-        {{- if not $epp }}
+        {{- if $epp }}
+        {{- $plugins := tpl ($.Files.Get "files/plugins.yaml") $ | fromYaml }}
+        checksum/config: {{ omit $plugins "schedulingProfiles" | toJson | sha256sum | quote }}
+        {{- else }}
+        {{- $config := include (printf "%s/config.yaml" $.Template.BasePath) $ | fromYaml }}
+        checksum/config: {{ omit $config.data "routes.yaml" | toJson | sha256sum | quote }}
         checksum/observer: {{ include (printf "%s/observer-config.yaml" $.Template.BasePath) $ | sha256sum | quote }}
         {{- end }}
     spec:
@@ -105,6 +111,7 @@ spec:
           {{- if $epp }}
           args:
             - --config-file=/config/plugins.yaml
+            - --watch-config-file
             - --grpc-port=9002
             - --grpc-health-port=9003
             - --secure-serving=false
@@ -214,5 +221,4 @@ spec:
         - name: config
           configMap:
             name: {{ $name | quote }}
-{{- end }}
 {{- end }}

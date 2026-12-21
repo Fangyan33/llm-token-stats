@@ -13,10 +13,6 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "pool.epp" -}}
-{{- if or .Values.routing.priority_queue.enabled (has .Values.routing.strategy (list "running_requests" "kv_cache" "context_length" "weighted")) -}}true{{- end -}}
-{{- end -}}
-
 {{- define "pool.authPort" -}}
 {{- $port := int (default (ternary 8080 8082 (ne .Values.auth.host "")) .Values.auth.port) -}}
 {{- if and (not .Values.auth.host) (has $port (list 8080 8081 9090 9091 9901 19002)) -}}

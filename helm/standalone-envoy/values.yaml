@@ -123,12 +123,13 @@ epp:
   resources: {}
 
 routing:
-  # least_request（与独立发行包一致） / round_robin / running_requests / kv_cache / context_length / weighted
+  # least_request（与独立发行包一致） / round_robin / running_requests / waiting_requests / kv_cache / context_length / weighted
   strategy: least_request
   context_length:
     label: llm-d.ai/context-length-range
   weights:
     running_requests: 4
+    # waiting_requests: 6  # 仅 weighted 使用，省略时不参与评分
     context_length: 8
     # kv_cache: 2  # 仅 weighted 使用，省略时不参与评分
   priority_queue:

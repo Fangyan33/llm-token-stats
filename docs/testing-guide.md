@@ -163,7 +163,7 @@ make smoke-test-standalone MODE=full CONTEXT=my-cluster NAMESPACE=ai RELEASE=dee
 | auth | 认证放行和拒绝，隔离池额外检查超时放行 |
 | concurrency | 共享和独立并发、借用、跨副本拒绝和恢复 |
 | token | 实际扣费、额度拒绝和恢复，隔离池额外检查身份、跨池隔离和双限流 |
-| routing | 已有池按可用证据验证当前策略。隔离池逐一切换 least_request、round_robin、running_requests、kv_cache、context_length 和 weighted |
+| routing | 已有池按可用证据验证当前策略。隔离池逐一切换 least_request、round_robin、running_requests、waiting_requests、kv_cache、context_length 和 weighted，用 SSE 跨越策略切换，交换指标及调整权重验证命中变化，核对网关和 EPP 的 Pod UID 与容器重启次数保持不变 |
 | queue | 已有池显式开启或隔离池默认运行，以 EPP 出队记录验证优先级、公平轮询、FIFO，检查队满及超时回退 |
 | discovery | 成员可用性。隔离池额外覆盖热更新、HTTP/TCP 健康检查和 SSE 排空 |
 | fault | 已有池显式开启后验证 Wasm、Observer 和 Counter Service 故障。隔离池额外覆盖 Redis、Doris 和 EPP |
@@ -177,11 +177,11 @@ make smoke-test-standalone GROUPS=routing STRICT=true MODEL=demo-pool
 ```
 
 - EPP 的聊天请求需要指定池内所有实例都接受的 `MODEL`。混合后端请在 Pod 模板上设置 `llm-d.ai/engine-type=vllm` 或 `llm-d.ai/engine-type=sglang`，并确保发现规则使用的标签也在模板上。使用 llm-d-inference-sim 时，可在两个后端分别追加 `--served-model-name vllm-mock demo-pool` 和 `--served-model-name sglang-mock demo-pool`，保留原名并提供共同别名。
-- 验证负载时，脚本通过 Pod 端口转发读取 `/metrics`。运行请求数取 `vllm:num_requests_running` 或 `sglang:num_running_reqs`，KV 使用率取 `vllm:kv_cache_usage_perc` 或 `sglang:token_usage`。SGLang 有分优先级的运行数时只读取汇总值。
+- 验证负载时，脚本通过 Pod 端口转发读取 `/metrics`。运行请求数取 `vllm:num_requests_running` 或 `sglang:num_running_reqs`，等待请求数取 `vllm:num_requests_waiting` 或 `sglang:num_queue_reqs`，KV 使用率取 `vllm:kv_cache_usage_perc` 或 `sglang:token_usage`。SGLang 按优先级拆分运行数或等待数时只读取汇总值。
 - `running_requests` 全部空闲时，脚本会通过网关启动一条最多生成 1024 个 Token 的 SSE，用 `rq_active` 确认持续占用。每次探测前等待 2 秒供 EPP 刷新，依次发送 4 个普通请求，要求全部命中空闲成员。测试结束即关闭负载流。仅在支持 `ignore_eos` 的模拟器上设置 `SMOKE_ROUTING_SIMULATOR=true` 以延长负载流。
 - 加权策略要求上下文范围可比较，且各项有效指标共同指向唯一最优成员。成员变化、流提前结束、指标缺失、负载排名变化或背景流量导致无法归属时报告 SKIP。已确认命中繁忙成员或未观察到选址接口成功响应时报告 FAIL。报告中的 `routing` 记录命中顺序、预期成员以及负载采样结果。
 
-已有池默认不制造饱和，未配置排队时显示 N/A，已配置时显示 SKIP。显式设置 `ENABLE_QUEUE_TEST=true` 后两种池均会临时启用测试配置。用 `MODE=full GROUPS=queue` 在隔离池通过模拟指标制造饱和，验证队列行为。
+已有池默认不制造饱和，未配置排队时显示 N/A，已配置时显示 SKIP。显式设置 `ENABLE_QUEUE_TEST=true` 后两种池均会临时启用测试配置。用 `MODE=full GROUPS=queue` 在隔离池通过模拟指标制造饱和，验证队列行为，同时确认开关排队时仅替换 EPP。
 
 控制台及 `dist/smoke/<RUN_ID>/report.md`、`report.json` 区分 PASS、FAIL、SKIP、N/A。失败及清理错误返回非零退出码。已有池可设置 `STRICT=true` 将 SKIP 视为失败，full 始终严格检查。
 
@@ -191,7 +191,7 @@ make smoke-test-standalone GROUPS=routing STRICT=true MODEL=demo-pool
 
 可先执行 `python3 -m unittest discover -s tests -p test_standalone_envoy.py` 检查池配置、打包选项、镜像归档和 EPP 约束。
 
-验证 Helm 拆分时，准备下述独立发行包与本次源码构建的 Observer 镜像，在仓库根目录执行 `python3 -u scripts/k8s_standalone.py --package dist/package --helm-observer llm-token-stats-observer:<实际版本>`。脚本使用 kind-kind，在临时命名空间安装一个公共 release 和两个推理池，不启用 EPP。检查转发、跨副本扣费、并发与摘除、Token 限流、Doris 入库、单池 Observer 滚动、Redis 停机后及 Redis 与 Doris 同时停机时的转发、卸载单池后的共享资源和另一池。预期 7 个 PASS，结束后删除临时命名空间，诊断保留在 dist/e2e 下。
+验证 Helm 拆分时，准备下述独立发行包与本次源码构建的 Observer 镜像，在仓库根目录执行 `python3 -u scripts/k8s_standalone.py --package dist/package --helm-observer llm-token-stats-observer:<实际版本>`。脚本使用 kind-kind，在临时命名空间安装一个公共 release 和两个推理池，EPP 常驻，默认原生策略不调用 EPP。检查转发、跨副本扣费、并发与摘除、Token 限流、Doris 入库、单池 Observer 滚动、Redis 停机后及 Redis 与 Doris 同时停机时的转发、卸载单池后的共享资源和另一池。预期 7 个 PASS，结束后删除临时命名空间，诊断保留在 dist/e2e 下。
 
 1. 从模板生成包时执行 `DEPLOY_MODE=envoy make package`，默认目录为 `dist/package`。自定义目录时打包和测试使用相同的 `PACKAGE_DIR`。
 2. 对照[独立部署手册](standalone-deployment.md)检查该目录的 `manifest.json`、`00_nstruction/`、`01_application/` 和受影响的可选清单。核对镜像、端口、选择器、配置挂载和池名。脚本读取包内镜像列表和 Redis 清单，重新渲染两个池并缩短 Observer 刷新间隔。若改动只在成品 YAML 中生效，需在隔离环境按部署手册应用该文件，检查工作负载就绪和相应业务行为。

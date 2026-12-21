@@ -54,8 +54,15 @@ class Full(Sandbox):
             values['routing']['weights'] = weights
         self.helm('upgrade', '--install', name, 'helm/standalone-envoy', '--reset-values', values=values)
         self.roll('sts/' + name)
-        if queue or strategy not in ('least_request', 'round_robin'):
-            self.roll('deployment/' + name + '-epp')
+        self.roll('deployment/' + name + '-epp')
+        # A Helm upgrade can finish before kubelet projects either ConfigMap.
+        self.k('annotate', 'pod', '-l', 'app.kubernetes.io/instance=' + name,
+               'smoke-refresh=' + uuid.uuid4().hex, '--overwrite')
+        version = f'{strategy}-{str(queue).lower()}-{12 if queue else 0}'
+        for index in range(values['replica_count']):
+            admin = self.forward(f'{name}-{index}', 9901)
+            # config_dump can retain the old version when only the EPP profile changed.
+            wait(lambda: f'"{version}"' in get(admin, '/stats?filter=rds.pool.version_text').decode(), 150)
 
     def roll(self, obj):
         self.k('rollout', 'status', obj, '--timeout=180s')

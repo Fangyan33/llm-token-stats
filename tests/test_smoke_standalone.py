@@ -212,6 +212,9 @@ class SmokeTests(unittest.TestCase):
                 verify(data)
 
     def test_engine_gauges(self):
+        self.assertEqual(load_value('sglang:num_queue_reqs{priority="low"} 1\n'
+                                    'sglang:num_queue_reqs{priority=""} 3', 'waiting_requests'), 3)
+        self.assertEqual(load_value('vllm:num_requests_waiting 5', 'waiting_requests'), 5)
         self.assertEqual(load_value('vllm:num_requests_running 3', 'running_requests'), 3)
         self.assertEqual(load_value('sglang:num_running_reqs{priority="high"} 1\n'
                                     'sglang:num_running_reqs{priority="",model_name="m"} 2',
@@ -240,7 +243,7 @@ class SmokeTests(unittest.TestCase):
                 client = MagicMock()
                 client.request.return_value.model = None
 
-                def snapshot(_):
+                def snapshot(_, cluster):
                     started = int(client.stream.called)
                     n = client.request.call_count
                     busy_hits = n if scenario == 'busy_hit' else 0

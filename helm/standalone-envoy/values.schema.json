@@ -403,6 +403,7 @@
             "least_request",
             "round_robin",
             "running_requests",
+            "waiting_requests",
             "kv_cache",
             "context_length",
             "weighted"
@@ -429,6 +430,9 @@
           ],
           "properties": {
             "kv_cache": {
+              "$ref": "#/definitions/weight"
+            },
+            "waiting_requests": {
               "$ref": "#/definitions/weight"
             },
             "running_requests": {

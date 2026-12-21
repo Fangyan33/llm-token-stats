@@ -76,14 +76,18 @@ class Target(Cluster):
         self.strategy = self.routing['strategy']
         self.queue = self.routing['priority_queue']['enabled']
         self.auth = self.values['auth']['enabled']
-        if self.queue or self.strategy not in ('least_request', 'round_robin'):
+        cm = self.resource('cm', self.app)['data']
+        dynamic = 'routes.yaml' in cm
+        self.model_cluster = 'models-rr' if dynamic and self.strategy != 'least_request' else 'models'
+        if dynamic or self.queue or self.strategy not in ('least_request', 'round_robin'):
             deploy = self.resource('deployment', self.app + '-epp')
             check(deploy['status'].get('readyReplicas') == 1, 'EPP 未就绪')
             self.images['epp'] = next(c['image'] for c in deploy['spec']['template']['spec']['containers']
                                       if c['name'] == 'epp')
         self.observer = json.loads(self.resource('cm', self.app + '-observer')['data']['observer.json'])['observer']
-        cm = self.resource('cm', self.app)['data']
         check(('auth-wasm.yaml' in cm) == self.auth, '认证配置与 Release 不一致')
+        if dynamic:
+            check('cluster: ' + self.model_cluster + '\n' in cm['routes.yaml'], '路由目标与 Release 不一致')
         expected_lb = 'LEAST_REQUEST' if self.strategy == 'least_request' else 'ROUND_ROBIN'
         check('lb_policy: ' + expected_lb in cm['envoy.yaml'], 'Envoy 原生策略与 Release 不一致')
         check(self.observer['output_mode'] == self.values['observer']['config']['output_mode'],
@@ -131,7 +135,7 @@ class Target(Cluster):
                 for pod in self.pods:
                     get(self.forward(pod, 9091), '/livez')
                     data = json.loads(get(self.forward(pod, 9901), '/clusters?format=json'))
-                    hosts = next(c for c in data['cluster_statuses'] if c['name'] == 'models')
+                    hosts = next(c for c in data['cluster_statuses'] if c['name'] == self.model_cluster)
                     check(hosts.get('host_statuses'), '未发现模型成员')
                     report.meta.setdefault('members', {})[pod] = len(hosts['host_statuses'])
                 api.request('GET', 'conn-quota', probes.shared)

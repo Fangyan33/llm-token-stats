@@ -34,4 +34,4 @@ resources:
               - Authorization
             user_id_header:
               - x-sfe-user-id
-            priority_queue_enabled: {{ .Values.routing.priority_queue.enabled }}
+            priority_queue_enabled: true

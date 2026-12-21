@@ -5,7 +5,7 @@
   routing:
     strategy: round_robin
 
-  使用 Envoy 原生 ROUND_ROBIN，通过 Headless Service 发现就绪模型实例。关闭排队时无需部署 EPP。
+  使用 Envoy 原生 ROUND_ROBIN，使用 EDS 发现模型实例。每池常驻一个 EPP，原生策略在关闭排队时跳过调用。
 
   ### 2. 真实运行请求数感知
 
@@ -74,7 +74,14 @@
 
   EPP 从模型推理端口的 /metrics 读取 vllm:kv_cache_usage_perc，使用 kv-cache-utilization-scorer 按 1 减去利用率评分。利用率越低，得分越高，同分轮询。该策略可独立启用，排队阈值 kv_cache_threshold 不参与选址评分。
 
-  ### 6. 混合加权策略
+  ### 6. 等待请求数感知
+
+  routing:
+    strategy: waiting_requests
+
+  queue-scorer 根据模型 vllm:num_requests_waiting 优先选择等待队列较短的实例。可与网关优先级排队分别开启。
+
+  ### 7. 混合加权策略
 
   routing:
     strategy: weighted
@@ -93,12 +100,14 @@
            + 上下文匹配得分 × 8
            + KV Cache 得分 × 2
 
-  kv_cache 权重可选，取值为 1 到 100 的整数，省略时只使用原有两项评分。
+  waiting_requests 和 kv_cache 权重可选，取值为 1 到 100 的整数，省略时只使用原有两项评分。
 
   使用 EPP 原生评分机制，选择综合得分最高的实例，同分轮询。权重只表示相对重要程度，无需合计为 100。
 
    策略                实例选择依据              支持优先级排队
   ━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━
+   least_request       本地活跃请求数            是
+   waiting_requests    模型等待请求数            是
    round_robin         轮询                      是
   ──────────────────  ────────────────────────  ────────────────
    running_requests    实际运行请求数            是
@@ -117,7 +126,7 @@
   • Observer 使用外部 gRPC 服务，Counter Service 使用外部 HTTP 服务。依赖不可用时继续业务转发，保留正常限流策略拒绝。
   • 沿用现有 Envoy 内部选址子请求机制，业务请求及 SSE 响应始终由 Envoy 直接与模型通信。
   • 保留现有 8 MiB 调度正文上限和支持的四个推理接口。超大、压缩、无法确定长度及不适合调度的请求直接走池内负载均衡。
-  • 启用排队时，根据最大等待时间同步调整 Lua、gRPC 和 ext_proc 超时，避免现有 2 秒选址超时提前结束排队。
-  • EPP 返回错误、目标无效或超时时回退至池内 RR，确保业务请求最多下发一次。优先级仅对正常排队的请求生效。
+  • 启用排队时，Lua 调度超时为最大等待时间加 2 秒，gRPC 和 ext_proc 上限覆盖最大允许配置。
+  • EPP 返回错误、目标无效或超时时回退至池内原生策略，确保业务请求最多下发一次。优先级仅对正常排队的请求生效。
   • 使用 values.schema.json 和模板校验非法策略、端口、权重、队列阈值、等级冲突和可能选中网关自身的标签。
-  • 配置变更通过 checksum 触发对应 Deployment 滚动更新。
+  • 策略与权重分别通过文件 RDS 和 EPP --watch-config-file 热更新。优先级队列开关仅滚动 EPP，过渡期两个实例不共享排队状态。

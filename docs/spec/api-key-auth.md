@@ -24,7 +24,7 @@
 ```
 
 - 认证、采集、限流可单独部署或任意组合。认证拒绝在网关结束，不触发用量采集、Token 检查、并发租约或模型调用。认证通过、豁免或故障放行后，后续插件按各自规则运行，仍可能拒绝请求。
-- 认证覆盖所选网关上的全部 HTTP 方法和路径，不受采集、限流的 Host 白名单约束。认证插件不读写正文，仅在独立 Envoy 启用优先级排队时写入调度头，原始凭证可能到达模型服务。经过其他入口或直连模型的请求不在其保护范围内。
+- 认证覆盖所选网关上的全部 HTTP 方法和路径，不受采集、限流的 Host 白名单约束。认证插件不读写正文，在独立 Envoy Chart 中预先写入调度头，排队开启时供 EPP 使用，原始凭证可能到达模型服务。经过其他入口或直连模型的请求不在其保护范围内。
 - Key 的创建、轮换、吊销、有效期由外部系统负责。网关根据持有的密钥摘要和授权关系判定访问权，不查询独立 Key 表。外部吊销后必须同步撤销授权。采集的[归属查询](identity-lookup.md)不参与准入。
 - 信任调用方声明的 User ID。持有 Key 的人可以声明其他用户身份，白名单无法证明本人身份。
 - **认证链路故障放行。** 无法确认权限时可能允许未授权访问。只有明确、合法且未超时的拒绝结果能阻断请求。
@@ -35,7 +35,7 @@
 
 认证、限流和采集均使用 VM 中的入口 Service 身份。以 Helm release `deepseek`、命名空间 `ai` 为例，`POST /authorize` 只用 `"service": "ai/deepseek"` 标识推理池，省略 `upstream_cluster` 和 `port`。入口端口仍用于本地指标，限流与采集的协议保持不变。该身份始终指向推理池本身，模型发现服务 `deepseek-models`、内部路由 `models`、模型端口和 EPP 选中的实例都不参与认证。池配置缺失或非法时停用认证并记录错误。
 
-[独立 Envoy Chart](../../helm/standalone-envoy/README.md) 默认关闭认证。启用后如未指定外部地址，默认调用回环地址 127.0.0.1:8082。测试模拟器按摘要匹配四个合成身份，key-high 和 key-high-b 对应 high，key-middle 对应 middle，key-low 对应 low，生产部署应替换镜像。启用后按认证、限流、采集、可选 EPP 的顺序执行。仅同时启用认证和排队时，网关会清除并重新生成下述调度头。其他业务头与正文保持原样。
+[独立 Envoy Chart](../../helm/standalone-envoy/README.md) 默认关闭认证。启用后如未指定外部地址，默认调用回环地址 127.0.0.1:8082。测试模拟器按摘要匹配四个合成身份，key-high 和 key-high-b 对应 high，key-middle 对应 middle，key-low 对应 low，生产部署应替换镜像。启用后按认证、限流、采集、可选 EPP 的顺序执行。启用认证时，网关会清除并重新生成下述调度头。其他业务头与正文保持原样。
 
 ### Istio 设计
 
@@ -126,14 +126,14 @@ Wasm 异步发送 HTTP JSON，请求期间只暂停当前业务流。示例摘�
 {"allowed":true,"reason":"authorized","inference_tier":"high"}
 ```
 
-启用认证和 `routing.priority_queue.enabled` 后，入口 Lua 在认证 Wasm 之前无条件移除客户端提供的两个调度头。只有合法 Key 且收到 HTTP 200、`allowed=true`、`reason=authorized` 时，Wasm 才注入以下请求头。
+在独立 Envoy Chart 中启用认证后，入口 Lua 在认证 Wasm 之前无条件移除客户端提供的两个调度头。只有合法 Key 且收到 HTTP 200、`allowed=true`、`reason=authorized` 时，Wasm 才注入以下请求头。
 
 | 请求头 | 值 |
 | --- | --- |
 | x-inference-tier | 精确匹配当前池 priorities 的等级名，缺省或未知时使用 middle |
 | x-llm-d-inference-fairness-id | 当前选中 API Key 的 SHA-256 小写十六进制摘要 |
 
-服务关闭、豁免、插件加载失败、超时或响应异常时，调度请求使用 `middle` 和 `anonymous`。调度 Lua 仅将这两个头带到 picker，发给模型前清除。外部服务不能指定任意头或覆盖公平排队身份。
+服务关闭、豁免、插件加载失败、超时或响应异常时，调度请求使用 `middle` 和 `anonymous`。调度 Lua 始终在发给模型前清除这两个头，仅当 `routing.priority_queue.enabled` 开启时才将它们带到 picker。外部服务不能指定任意头或覆盖公平排队身份。
 
 ## 4. 管理 API（外部服务设计）
 

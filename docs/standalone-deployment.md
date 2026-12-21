@@ -2,7 +2,7 @@
 
 本文介绍离线 YAML 清单。使用 Helm 时，在每个命名空间安装一次[公共 Chart](../helm/standalone-common/README.md)，再按池安装[推理池 Chart](../helm/standalone-envoy/README.md)。Helm 管理的各池共享 Discovery 身份和连接信息，每个池独立生成 Observer 配置。
 
-适用于 Kubernetes 1.22.17。每个池有一个入口 Service、一个成员 ConfigMap、一个 StatefulSet。每个副本在同一 Pod 内运行 Envoy、Observer、Counter Service 和 Discovery。Envoy 1.40.2 镜像内置认证、限流、采集三个 Wasm，分别通过本地文件 ECDS 加载，未加载时用 Lua 透传。默认关闭 EPP，启用后也无需 Istio 或推理 CRD，离线清单不提供 TLS 或优先级排队。仅向可信网络开放入口。
+适用于 Kubernetes 1.22.17。每个池有一个入口 Service、一个成员 ConfigMap、一个 StatefulSet。每个副本在同一 Pod 内运行 Envoy、Observer、Counter Service 和 Discovery。Envoy 1.40.2 镜像内置认证、限流、采集三个 Wasm，分别通过本地文件 ECDS 加载，未加载时用 Lua 透传。原生清单默认关闭 EPP，启用后也无需 Istio 或推理 CRD，离线清单不提供 TLS 或优先级排队。仅向可信网络开放入口。
 
 ## 制作与导入
 
@@ -27,7 +27,7 @@ helm upgrade --install llm-token-stats-pool-default helm/standalone-envoy-*.tgz 
   --set istio.enabled=false --set auth.enabled=true
 ```
 
-`helm show values helm/standalone-envoy-*.tgz` 可查看已写入的镜像版本。Envoy、Discovery、Observer、Counter Service 和模拟器直接使用本次构建的镜像。EPP 保留独立版本，需要时用 `--enable-epp` 将其归档。原生清单的认证和路由开关不改写 Chart 默认开关。
+`helm show values helm/standalone-envoy-*.tgz` 可查看已写入的镜像版本。Envoy、Discovery、Observer、Counter Service 和模拟器直接使用本次构建的镜像。Helm 推理池从 0.8.0 起常驻单副本 EPP，离线部署请使用 `--enable-epp` 归档 EPP 镜像或单独导入。策略热更新和队列开关见[推理池 Chart](../helm/standalone-envoy/README.md#选址策略)。原生清单的认证和路由开关不改写 Chart 默认开关。
 
 模拟器仅供测试。使用 `x-sfe-api-key` 或 `Authorization: Bearer <测试 Key>`，`key-high` 和 `key-high-b` 均返回 high，`key-middle` 和 `key-low` 分别返回 middle 和 low。缺少 Key 返回 401，未知 Key 返回 403。生产环境请替换 `auth.image` 或指定外部 `auth.host`。以下步骤适用于原生清单。
 

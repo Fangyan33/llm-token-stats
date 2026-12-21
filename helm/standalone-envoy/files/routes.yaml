@@ -1,0 +1,26 @@
+{{- $r := .Values.routing -}}
+{{- $q := $r.priority_queue -}}
+{{- $override := not (has $r.strategy (list "least_request" "round_robin")) -}}
+{{- $wait := ternary (int $q.max_wait_seconds) 0 $q.enabled -}}
+version_info: {{ printf "%s-%t-%d" $r.strategy $q.enabled $wait | quote }}
+resources:
+  - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+    name: pool
+    virtual_hosts:
+      - name: inference
+        domains:
+          - "*"
+        routes:
+          - name: inference
+            match:
+              prefix: /
+            metadata:
+              filter_metadata:
+                envoy.filters.http.lua:
+                  schedule: {{ or $q.enabled $override }}
+                  queue: {{ $q.enabled }}
+                  override: {{ $override }}
+                  timeout_ms: {{ mul 1000 (add $wait 2) }}
+            route:
+              cluster: {{ ternary "models" "models-rr" (eq $r.strategy "least_request") }}
+              timeout: "0s"

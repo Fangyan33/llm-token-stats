@@ -1,13 +1,13 @@
 # 独立 Envoy 推理池
 
-每个 release 部署独立发行包 `01_application/40-applications.yaml` 中的整套推理池。入口 Service、ConfigMap 和 StatefulSet 使用 release 名，网关 Headless Service 带 `-headless` 后缀，成员 ConfigMap 带 `-upstreams` 后缀。每个 Pod 运行 Envoy、Observer、Counter Service 和 Discovery，默认两个副本。智能选址或优先级排队额外部署带 `-epp` 后缀的单活 EPP。所有对象均在 release 命名空间内。
+每个 release 部署独立发行包 `01_application/40-applications.yaml` 中的整套推理池。入口 Service、ConfigMap 和 StatefulSet 使用 release 名，网关 Headless Service 带 `-headless` 后缀，成员 ConfigMap 带 `-upstreams` 后缀。每个 Pod 运行 Envoy、Observer、Counter Service 和 Discovery，默认两个副本。每个池常驻一个带 `-epp` 后缀的 EPP 副本。所有对象均在 release 命名空间内。
 
 ## 安装
 
 使用 Helm 3。先按[公共 Chart 手册](../standalone-common/README.md)在目标命名空间安装一次共享资源，再为每个推理池安装本 Chart。Helm 部署无需应用发行包的 01_application 清单。
 
 - 将发行包中的镜像导入节点。包内 Chart 已写入本次构建的项目镜像版本，若使用私有仓库，可覆盖各组件的 repository。Envoy 镜像需内置 /usr/local/bin/discovery 和三个 Wasm。
-- 启用 EPP 前准备 EPP 镜像。升级时移除旧的 epp.service_account_name 配置。
+- 安装前准备 EPP v1.1.0 镜像，离线打包时使用 `--enable-epp` 将其归档。升级时移除旧的 epp.service_account_name 配置。
 
 默认创建与 release 同名、同命名空间的 Istio Gateway 和 VirtualService。需要集群已安装 Istio CRD，入口网关标签为 `istio: ingressgateway`。无需 Istio 入口时，安装或升级加 `--set istio.enabled=false`，仍可通过池 Service 访问。
 
@@ -89,7 +89,7 @@ upstream:
           interval: 10s
 ```
 
-日常拉入拉出执行 `kubectl -n ai edit configmap deepseek-upstreams`，修改 upstreams.yaml。Envoy 和可选 EPP 分别通过本地文件更新，无需滚动。将变更同步到 Helm values，避免后续升级覆盖。去重、空池和故障规则见[成员管理](../../docs/standalone-deployment.md#成员管理与验证)。
+日常拉入拉出执行 `kubectl -n ai edit configmap deepseek-upstreams`，修改 upstreams.yaml。Envoy 和 EPP 分别通过本地文件更新，无需滚动。将变更同步到 Helm values，避免后续升级覆盖。去重、空池和故障规则见[成员管理](../../docs/standalone-deployment.md#成员管理与验证)。
 
 ### 本地存储和升级
 
@@ -113,22 +113,35 @@ auth:
 
 加载失败、超时或服务异常时放行，部署后用已知拒绝样例核对。仅使用源码 Chart 时请自行指定包含认证 Wasm 的网关镜像和匹配的认证镜像。
 
-同时开启排队时，网关清除客户端传入的两个调度头。授权通过可返回 `{"allowed":true,"reason":"authorized","inference_tier":"high"}`，Wasm 写入 `x-inference-tier` 和 SHA-256 摘要形式的 `x-llm-d-inference-fairness-id`。未知或缺失等级使用 middle，豁免及故障使用 middle 和 anonymous。调度头不会转发到模型。
+启用认证后，网关始终清除客户端传入的两个调度头，仅在开启排队时将可信调度头传给 EPP。授权通过可返回 `{"allowed":true,"reason":"authorized","inference_tier":"high"}`，Wasm 写入 `x-inference-tier` 和 SHA-256 摘要形式的 `x-llm-d-inference-fairness-id`。未知或缺失等级使用 middle，豁免及故障使用 middle 和 anonymous。调度头不会转发到模型。
 
 从仓库根目录执行 `make test-standalone-auth`，需安装 Helm 3 和 PyYAML。该测试用 Docker 启动独立 Envoy，以回环 HTTP mock 验证认证、限流、picker 和模型请求，不验证 EPP 内部出队顺序。
 
 ## 选址策略
 
+从旧版升级到 0.8.0 首次需要滚动更新网关，已有 EPP 也需要更新。之后只改策略或评分权重时，Envoy 和 EPP 都保留原 Pod。使用同一版 Chart 和原有部署参数，例如切换到[等待请求数选址](examples/waiting_requests.yaml)：
+
+```bash
+helm upgrade deepseek helm/standalone-envoy -n ai --reuse-values --set routing.strategy=waiting_requests
+```
+
+Envoy 通过文件 RDS 加载 `routes.yaml`，两个原生负载均衡集群共享同一份模型 EDS。关闭排队且使用原生策略时跳过调度正文读取和 EPP 调用。常驻 EPP 仍采集模型指标，预加载上下文、运行请求数、等待请求数、KV Cache 插件和最高分选择器，通过 `--watch-config-file` 重载固定名称的 `default` 调度配置。
+
+Kubernetes 异步投递两份 ConfigMap，升级成功到所有副本生效之间可能短暂使用旧策略。核对各 Envoy 的管理端口 9901 上 `/stats?filter=rds.pool.version_text` 和 EPP 日志中的 `config reload completed` 结果，再用实际请求验证选址。仅改权重时 RDS 版本不变。EPP 拒绝不支持的热更新时继续使用上一次有效配置。
+
+开关优先级队列、调整已启用的队列参数或修改上下文标签名时，仅滚动更新 EPP。更新期间最多短暂并存两个 EPP，排队状态不共享、不迁移，旧实例退出时未完成的调度可能回退到原生选址。已开始转发的 SSE 由原网关和模型继续处理。
+
 | routing.strategy | 行为 |
 |---|---|
 | least_request | 默认与发行包一致，按 Envoy 本地活跃请求数选择实例。开启排队后仍由 Envoy 选址 |
-| round_robin | 由 Envoy 轮询。开启排队后由 EPP 对同分候选轮询 |
+| round_robin | 由 Envoy 轮询。开启排队后仍由 Envoy 轮询 |
 | running_requests | 从模型推理端口的 HTTP /metrics 读取 vllm:num_requests_running，运行请求较少的实例得分高 |
+| waiting_requests | 以 `queue-scorer` 对模型的 `vllm:num_requests_waiting` 评分，优先选择等待请求较少的实例，可独立于优先级排队使用 |
 | kv_cache | 从模型推理端口的 HTTP /metrics 读取 `vllm:kv_cache_usage_perc`，优先选择 KV Cache 利用率低的实例 |
 | context_length | 根据估算输入 Token 数和模型 Pod 上的 llm-d.ai/context-length-range 标签过滤并评分 |
-| weighted | 上下文范围过滤后按上下文匹配分、运行请求数得分和可选的 KV Cache 得分加权求和，最高分胜出，同分轮询 |
+| weighted | 上下文范围过滤后按上下文匹配分、运行请求数得分和可选的等待请求数及 KV Cache 得分加权求和，最高分胜出，同分轮询 |
 
-单独按 KV Cache 利用率选址时，使用 [kv_cache.yaml](examples/kv_cache.yaml)。Chart 自动启用 EPP，无需开启排队。
+单独按 KV Cache 利用率选址时，使用 [kv_cache.yaml](examples/kv_cache.yaml)。无需开启排队。
 
 ```yaml
 routing:
@@ -137,7 +150,7 @@ routing:
 
 模型上报 0 到 1 的利用率，EPP 按 `1 − 利用率` 评分。例如 20% 得 0.8 分，80% 得 0.2 分，优先选择前者。最高分相同的实例轮询。`routing.priority_queue.kv_cache_threshold` 只参与排队判断，不会按阈值剔除实例。指标缺失时沿用 EPP 原生处理，短时间内可能仍选中原实例，不能依赖缺失指标触发轮询。
 
-上下文标签示例为 `0-8192` 和 `8193-131072`，两端都包含。无范围标签的实例仍可入选。估算值可能与模型 tokenizer 不同。权重是 1 到 100 的整数，无需合计为 100。省略 `routing.weights.kv_cache` 时，weighted 仍只使用上下文和运行请求数两项评分。以下示例同时启用三项评分和优先级排队。
+上下文标签示例为 `0-8192` 和 `8193-131072`，两端都包含。无范围标签的实例仍可入选。估算值可能与模型 tokenizer 不同。权重是 1 到 100 的整数，无需合计为 100。同时省略 `routing.weights.waiting_requests` 和 `routing.weights.kv_cache` 时，weighted 仍只使用上下文和运行请求数两项评分。以下示例同时启用四项评分和优先级排队。
 
 ```yaml
 routing:
@@ -145,6 +158,7 @@ routing:
   weights:
     context_length: 8
     running_requests: 4
+    waiting_requests: 6
     kv_cache: 2
   priority_queue:
     enabled: true
@@ -160,7 +174,7 @@ routing:
 
 开启排队会为 llm-d-router v1.1.0 启用实验插件 qos-contract。EPP 对每个实例取等待数与阈值之比、KV 缓存使用率与阈值之比中的较大值，再按池内实例求平均。默认使用 vllm:num_requests_waiting 和 vllm:kv_cache_usage_perc，阈值分别为 5 和 0.8。指标缺失或过期可能导致等待。默认排队上限为 500 个请求、1 GiB 和 10 秒，内存用量还包括 Envoy 正文副本等开销。队列满、超时或调度失败时回退池内原生策略，回退请求可能先于排队请求到达模型。
 
-选址仅覆盖带 Content-Length、非空、未压缩、最多 8 MiB 的 POST 请求，路径为 /v1/chat/completions、/v1/completions、/v1/embeddings、/v1/responses。其余请求使用池内原生策略（least_request 使用最少请求，其余使用轮询）。仅在可信网络使用，EPP 收到正文副本，不接收 API Key 请求头。启用 EPP 时模型侧不接收调度控制头。EPP 不转发业务，实际请求只下发一次。池内实例须能互相兜底，硬性隔离请分池。空池由 Envoy 返回 503。
+选址仅覆盖带 Content-Length、非空、未压缩、最多 8 MiB 的 POST 请求，路径为 /v1/chat/completions、/v1/completions、/v1/embeddings、/v1/responses。其余请求使用池内原生策略（least_request 使用最少请求，其余使用轮询）。仅在可信网络使用，EPP 收到正文副本，不接收 API Key 请求头。模型侧不接收调度控制头。EPP 不转发业务，实际请求只下发一次。池内实例须能互相兜底，硬性隔离请分池。空池由 Envoy 返回 503。
 
 采集与限流通过独立 ECDS 加载，加载失败使用 Lua 透传。Envoy 在 Pod 内通过 127.0.0.1:9090 连接 Observer，通过 127.0.0.1:8081 连接 Counter Service。依赖故障放行，正常策略拒绝保留 429。就绪探针只检查监听端口，部署后还应检查 Wasm 加载日志、实际采集事件、限流和模型命中情况。
 

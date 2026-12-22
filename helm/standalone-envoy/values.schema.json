@@ -522,6 +522,20 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9.-]*$"
         },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1, "not": {"const": "PORT"}},
+              "value": {"type": "string"},
+              "valueFrom": {"type": "object", "minProperties": 1}
+            },
+            "not": {"required": ["value", "valueFrom"]}
+          }
+        },
         "image": {"$ref": "#/definitions/image"},
         "resources": {"type": "object"},
         "port": {

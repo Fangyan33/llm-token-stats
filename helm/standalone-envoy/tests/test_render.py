@@ -173,6 +173,37 @@ class ChartTests(unittest.TestCase):
                 ])
                 self.assertEqual("flowControl" in cfg, queue)
 
+    def test_auth_env(self):
+        settings = (
+            "auth.env[0].name=AUTH_MODE,auth.env[0].value=test",
+            "auth.env[1].name=AUTH_TOKEN,auth.env[1].valueFrom.secretKeyRef.name=auth-secret,"
+            "auth.env[1].valueFrom.secretKeyRef.key=token",
+            "auth.env[2].name=AUTH_URL,auth.env[2].valueFrom.configMapKeyRef.name=auth-config,"
+            "auth.env[2].valueFrom.configMapKeyRef.key=url",
+        )
+        custom = [
+            {"name": "AUTH_MODE", "value": "test"},
+            {"name": "AUTH_TOKEN", "valueFrom": {"secretKeyRef": {"name": "auth-secret", "key": "token"}}},
+            {"name": "AUTH_URL", "valueFrom": {"configMapKeyRef": {"name": "auth-config", "key": "url"}}},
+        ]
+        docs = render("auth.enabled=true", "auth.port=8123", *settings)
+        pod = next(d["spec"]["template"]["spec"] for d in docs if d["kind"] == "StatefulSet")
+        sidecar, = [c for c in pod["containers"] if c["name"] == "auth-service"]
+        self.assertEqual(sidecar["env"], [{"name": "PORT", "value": "8123"}, *custom])
+        for container in pod["containers"]:
+            if container["name"] != "auth-service":
+                self.assertTrue({e["name"] for e in custom}.isdisjoint(e["name"] for e in container.get("env", [])))
+        for mode in ("auth.enabled=false", "auth.enabled=true,auth.host=auth.example.com"):
+            self.assertEqual(render(mode, *settings), render(mode))
+
+    def test_invalid_auth_env(self):
+        for setting in ("auth.env[0].name=PORT,auth.env[0].value=other",
+                        "auth.env[0].value=missing-name",
+                        "auth.env[0].name=AUTH_MODE,auth.env[0].value=true",
+                        "auth.env[0].name=AUTH_MODE,auth.env[0].value=test,auth.env[0].valueFrom.fieldRef.fieldPath=metadata.name"):
+            with self.subTest(setting=setting):
+                render("auth.enabled=true", setting, invalid=True)
+
     def test_auth(self):
         render("auth.enabled=true", "auth.port=8080", invalid=True)
         for opts, port, image in [

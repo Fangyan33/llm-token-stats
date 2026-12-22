@@ -117,7 +117,17 @@ auth:
   host: ""
   port: null
   timeout_ms: 100
+  env:
+    - name: LOG_LEVEL
+      value: "info"
+    - name: AUTH_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: llm-token-stats-auth
+          key: token
 ```
+
+`auth.env` 默认为 `[]`，仅在启用认证且 `auth.host` 为空时注入 `auth-service` 容器。按 Kubernetes `env` 列表填写，普通值使用字符串，凭据用 `valueFrom.secretKeyRef` 引用同命名空间中已有的 Secret。也可用 `valueFrom.configMapKeyRef` 引用 ConfigMap。上例中的变量供自定义镜像使用，使用模拟器时可省略整个 `env` 列表。Chart 自动设置 `PORT`，请通过 `auth.port` 调整端口，禁止在 `auth.env` 中重复指定。
 
 **默认镜像仅供测试。** 使用 `x-sfe-api-key` 或 Bearer 传入 `key-high` 或 `key-high-b` 获得 high，`key-middle` 和 `key-low` 分别获得 middle 和 low。缺少 Key 返回 401，其他 Key 返回 403。模拟器不区分用户和推理池。
 

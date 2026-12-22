@@ -8,6 +8,9 @@
   env:
     - name: PORT
       value: {{ include "pool.authPort" . | quote }}
+    {{- with .Values.auth.env }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}
 {{- range $name := list "observer" "counter-service" }}
 {{- $cfg := ternary $.Values.observer $.Values.counter_service (eq $name "observer") }}

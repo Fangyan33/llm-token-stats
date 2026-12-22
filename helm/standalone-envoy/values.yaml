@@ -18,6 +18,8 @@ auth:
   host: ""
   # 本地默认 8082，外部默认 8080
   port: null
+  # 仅注入认证 sidecar，按 Kubernetes env 列表填写。PORT 由 auth.port 控制。
+  env: []
   image:
     repository: llm-token-stats-auth-simulator
     tag: "1ca672dacbfe"

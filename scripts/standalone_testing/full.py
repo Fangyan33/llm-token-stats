@@ -41,7 +41,7 @@ class Full(Sandbox):
 
     def install(self, name, strategy='least_request', queue=False, auth=False, weights=None):
         suffix = name[-1]
-        values = dict(image=self.images['envoy'], service=dict(port=self.port), replica_count=2,
+        values = dict(image=self.images['envoy'], service_id=name, provider_id='test', provider_name='test', replica_count=2,
                       istio=dict(enabled=False), counter_service=dict(image=self.images['counter-service']),
                       observer=dict(image=self.images['observer'], config=dict(
                           output_mode='doris', doris_batch=dict(flush_interval_ms=1000))),

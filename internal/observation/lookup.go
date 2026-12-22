@@ -5,14 +5,18 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"sync"
 	"time"
 
 	pb "github.com/Fangyan33/llm-token-stats/gen/observation/v1"
+	"github.com/Fangyan33/llm-token-stats/internal/config"
 	"github.com/Fangyan33/llm-token-stats/internal/events"
+	"github.com/Fangyan33/llm-token-stats/internal/health"
 	"github.com/Fangyan33/llm-token-stats/internal/identitylookup"
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
 	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
+	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
 )
 
 type lookupState struct {
@@ -90,16 +94,27 @@ func (s *Server) resolveQueries(ctx context.Context, st *pb.Start, finished func
 		}
 		return e
 	}
+	if s.Cfg.ServiceLookup.URI == "" {
+		s.localService(&e, st)
+	}
+	if s.Cfg.CustomerLookup.URI == "" && e.ApiKeyID != nil {
+		e.CustomerMappingStatus = "lookup_not_implemented"
+		if identitylookup.ValidID(st.AuthCustomerId) && identitylookup.ValidName(st.AuthCustomerName) {
+			e.CustomerID, e.CustomerName = events.Ptr(st.AuthCustomerId), events.Ptr(st.AuthCustomerName)
+			e.IdentityStatus, e.CustomerMappingStatus = "known", "auth"
+			e.CustomerMappingVersion = events.Ptr(events.Tuple([]any{"auth", e.ClusterName, e.DeploymentEnvironment, *e.ApiKeyID, st.AuthCustomerId}))
+		}
+	}
 	state := s.lookups
 	var service *lookupTicket[identitylookup.ServiceLookupRequest, identitylookup.ServiceIdentity]
 	var customer *lookupTicket[[32]byte, identitylookup.CustomerIdentity]
 	state.mu.Lock()
 	now := state.now()
-	if e.RequestHost != nil {
+	if s.Cfg.ServiceLookup.URI != "" && e.RequestHost != nil {
 		request := identitylookup.ServiceLookupRequest{RequestHost: *e.RequestHost, ClusterName: e.ClusterName, DeploymentEnvironment: e.DeploymentEnvironment}
 		service = state.services.probe(request, now)
 	}
-	if e.ApiKeyID != nil {
+	if s.Cfg.CustomerLookup.URI != "" && e.ApiKeyID != nil {
 		customer = state.customers.probe(state.customerKey(token), now)
 	}
 	newService, newCustomer := service.needsWorker(), customer.needsWorker()
@@ -262,4 +277,60 @@ func validService(v identitylookup.ServiceIdentity) bool {
 
 func validCustomer(v identitylookup.CustomerIdentity) bool {
 	return identitylookup.ValidID(v.CustomerID) && identitylookup.ValidName(v.CustomerName)
+}
+
+func (s *Server) localService(e *events.Event, st *pb.Start) {
+	if e.RequestHost != nil {
+		e.MappingStatus = "lookup_not_implemented"
+	}
+	domain := s.QuotaClusterDomain
+	pool := st.PoolServiceId != "" || st.PoolProviderId != "" || st.PoolProviderName != ""
+	if domain == "" || pool {
+		domain = "cluster.local"
+	}
+	name, _, ok := upstreamservice.ParseUpstreamCluster(st.GetUpstreamCluster(), domain)
+	if !ok {
+		return
+	}
+	if pool {
+		if !identitylookup.ValidID(st.PoolServiceId) || !identitylookup.ValidID(st.PoolProviderId) || !identitylookup.ValidName(st.PoolProviderName) {
+			return
+		}
+		e.ServiceID, e.ProviderID, e.ProviderName = events.Ptr(st.PoolServiceId), events.Ptr(st.PoolProviderId), events.Ptr(st.PoolProviderName)
+	}
+	e.ServiceName, e.MappingStatus = events.Ptr(name), "local"
+	e.MappingVersion = events.Ptr(events.Tuple([]any{"local", e.ClusterName, e.DeploymentEnvironment, name, e.ServiceID, e.ProviderID}))
+}
+
+// TokenServiceLookup builds a process-local copy of the Observer service
+// resolver. Counter Service never sends it a key or starts a customer query.
+func TokenServiceLookup(cfg config.Observer) (func(context.Context, string) string, error) {
+	if cfg.ServiceLookup.URI == "" {
+		return nil, nil
+	}
+	if cfg.LookupTimeoutMS == 0 {
+		cfg.LookupTimeoutMS = 200
+	}
+	if cfg.LookupTimeoutMS < 1 || cfg.LookupTimeoutMS > 2000 || cfg.LookupConcurrency < 0 || cfg.LookupConcurrency > 256 || cfg.ClusterName == "" || !config.Environment(cfg.DeploymentEnvironment) {
+		return nil, errors.New("invalid service lookup configuration")
+	}
+	resolver, err := identitylookup.NewService(cfg.ServiceLookup)
+	if err != nil {
+		return nil, err
+	}
+	cfg.CustomerLookup = config.Lookup{}
+	srv := &Server{Cfg: cfg, ServiceResolver: resolver, Health: &health.State{}}
+	srv.initLookups()
+	if srv.lookupInitErr != nil {
+		return nil, srv.lookupInitErr
+	}
+	return func(ctx context.Context, host string) string {
+		ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.LookupTimeoutMS)*time.Millisecond)
+		defer cancel()
+		snapshot := srv.resolve(ctx, &pb.Start{RequestAuthority: host})
+		if snapshot.ServiceName == nil {
+			return ""
+		}
+		return *snapshot.ServiceName
+	}, nil
 }

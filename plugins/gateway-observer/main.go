@@ -3,6 +3,7 @@ package main
 import (
 	"container/heap"
 	"encoding/binary"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -27,11 +28,12 @@ func main() { proxywasm.SetVMContext(&vm{}) }
 type vm struct {
 	types.DefaultVMContext
 	poolCluster string
+	pool        upstreamservice.Pool
 }
 
 // A standalone VM uses its fixed entry Service regardless of the route cluster.
 func (v *vm) OnVMStart(size int) types.OnVMStartStatus {
-	v.poolCluster = upstreamservice.PoolCluster(size, proxywasm.GetVMConfiguration)
+	v.pool, v.poolCluster = upstreamservice.ReadPool(size, proxywasm.GetVMConfiguration)
 	return types.OnVMStartStatusOK
 }
 
@@ -978,7 +980,7 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 			user = requestmeta.UserID(headers, h.cfg.UserIDHeader)
 		}
 	}
-	var upstream string
+	var hasRequestTime bool
 	started := now.UnixMilli()
 	var routeCluster string
 	if h.root != nil && h.root.vm != nil {
@@ -988,12 +990,23 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 		routeCluster = property("cluster_name")
 	}
 	requestTime, _ := proxywasm.GetProperty([]string{"request", "time"})
-	if len(requestTime) == 8 && len(routeCluster) > 0 && len(routeCluster) <= 1024 && utf8.ValidString(routeCluster) {
+	if len(requestTime) == 8 {
 		if ms := int64(binary.LittleEndian.Uint64(requestTime)) / int64(time.Millisecond); ms > 0 {
-			started, upstream = ms, routeCluster
+			started, hasRequestTime = ms, true
 		}
 	}
 	b := w.UInt(nil, 1, uint64(started))
+	if len(routeCluster) > 0 && len(routeCluster) <= 1024 && utf8.ValidString(routeCluster) {
+		b = w.String(b, 24, routeCluster)
+	}
+	if h.root != nil && h.root.vm != nil {
+		pool := h.root.vm.pool
+		if pool.ServiceID != "" && pool.ProviderID != "" && pool.ProviderName != "" {
+			b = w.String(b, 25, pool.ServiceID)
+			b = w.String(b, 26, pool.ProviderID)
+			b = w.String(b, 27, pool.ProviderName)
+		}
+	}
 	b = w.String(b, 2, h.instanceID)
 	b = w.String(b, 3, h.cfg.ConfigVersion)
 	b = w.String(b, 4, routeinfo.Name(route))
@@ -1006,11 +1019,17 @@ func (h *httpContext) startPayload(now time.Time, eos bool, authority, route, ad
 	})
 	if len(apiKey) > 0 {
 		b = w.Bytes(b, 17, apiKey)
-		if upstream != "" && user != "" {
+		if raw, err := proxywasm.GetProperty([]string{"llm_token_stats_auth"}); err == nil && len(raw) > 0 && len(raw) <= 4096 {
+			var auth [3]string
+			if json.Unmarshal(raw, &auth) == nil && auth[0] == credentials.HashAPIKey(apiKey) && len(auth[1]) <= 128 && len(auth[2]) <= 512 {
+				b = w.String(b, 28, auth[1])
+				b = w.String(b, 29, auth[2])
+			}
+		}
+		if hasRequestTime && user != "" {
 			quota = w.String(nil, 1, credentials.HashAPIKey(apiKey))
 			quota = w.String(quota, 2, user)
 			b = w.Bytes(b, 23, quota)
-			b = w.String(b, 24, upstream)
 		}
 	}
 	clear(apiKey)

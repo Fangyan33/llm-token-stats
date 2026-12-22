@@ -1,3 +1,7 @@
+{{- range $key, $limit := dict "service_id" 128 "provider_id" 128 "provider_name" 512 }}
+{{- $value := index $.Values $key }}
+{{- if or (empty (trim $value)) (gt (len $value) $limit) }}{{ fail (printf "%s 必须非空且不超过 %d 字节" $key $limit) }}{{ end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

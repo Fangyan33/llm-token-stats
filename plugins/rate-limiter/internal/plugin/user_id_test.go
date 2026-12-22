@@ -48,6 +48,7 @@ func TestTokenQuotaConfiguredUserID(t *testing.T) {
 			require.Len(t, calls, 1)
 			var check q.CheckRequest
 			require.NoError(t, json.Unmarshal(calls[0].Body, &check))
+			require.Equal(t, "api.example.com", check.RequestHost)
 			require.Equal(t, tc.want, check.UserID)
 			require.Equal(t, headers, host.GetCurrentRequestHeaders(id))
 			decision := `{"decision":"allow"}`

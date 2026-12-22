@@ -22,7 +22,7 @@ func TestResponseTimingEvents(t *testing.T) {
 	for _, mode := range []string{"sse", "hour", "missing_usage", "missing_first_time", "regressing_time", "json", "missing_end", "unsupported"} {
 		t.Run(mode, func(t *testing.T) {
 			k := &sink{}
-			srv := &Server{Cfg: config.Observer{ProducerID: "test", ClusterName: "test-cluster", DeploymentEnvironment: "dev", MaxActive: 4, ParserBudget: 64 << 20, AcceptedConfigs: []string{"v1"}, AcceptedAdapters: []string{"chat_completions_v1"}}, Sink: k, Health: &health.State{}, CustomerResolver: customerFake{}, ServiceResolver: serviceFunc(func(ctx context.Context, r identitylookup.ServiceLookupRequest) (identitylookup.ServiceIdentity, error) {
+			srv := &Server{Cfg: config.Observer{ServiceLookup: config.Lookup{URI: "http://service.test"}, CustomerLookup: config.Lookup{URI: "http://customer.test"}, ProducerID: "test", ClusterName: "test-cluster", DeploymentEnvironment: "dev", MaxActive: 4, ParserBudget: 64 << 20, AcceptedConfigs: []string{"v1"}, AcceptedAdapters: []string{"chat_completions_v1"}}, Sink: k, Health: &health.State{}, CustomerResolver: customerFake{}, ServiceResolver: serviceFunc(func(ctx context.Context, r identitylookup.ServiceLookupRequest) (identitylookup.ServiceIdentity, error) {
 				time.Sleep(40 * time.Millisecond)
 				return serviceFake{}.Resolve(ctx, r)
 			})}

@@ -20,7 +20,7 @@ import (
 )
 
 func lookupServer(k *sink) *Server {
-	s := &Server{Cfg: config.Observer{ProducerID: "test", ClusterName: "cluster", DeploymentEnvironment: "dev", MaxActive: 4, ParserBudget: 64 << 20, LookupTimeoutMS: 150, LookupConcurrency: 1, AcceptedConfigs: []string{"v1"}, AcceptedAdapters: []string{"chat_completions_v1"}}, Sink: k, Health: &health.State{}, ServiceResolver: serviceFake{}, CustomerResolver: customerFake{}}
+	s := &Server{Cfg: config.Observer{ServiceLookup: config.Lookup{URI: "http://service.test"}, CustomerLookup: config.Lookup{URI: "http://customer.test"}, ProducerID: "test", ClusterName: "cluster", DeploymentEnvironment: "dev", MaxActive: 4, ParserBudget: 64 << 20, LookupTimeoutMS: 150, LookupConcurrency: 1, AcceptedConfigs: []string{"v1"}, AcceptedAdapters: []string{"chat_completions_v1"}}, Sink: k, Health: &health.State{}, ServiceResolver: serviceFake{}, CustomerResolver: customerFake{}}
 	disableLookupCache(s)
 	return s
 }

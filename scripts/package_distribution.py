@@ -527,6 +527,7 @@ def package_charts(output, images):
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
             flags = []
             if name == 'standalone-envoy':
+                flags = ['--set', 'service_id=svc,provider_id=provider,provider_name=platform']
                 set_chart_images(chart / 'values.yaml', images)
             else:
                 flags = ['--set', 'doris.dsn=synthetic']
@@ -631,6 +632,9 @@ def parser():
     p.add_argument('--auth-host', help='启用外部认证，指定 DNS 名或 IPv4')
     p.add_argument('--auth-port', type=int, help='认证端口，本地默认 8082，外部默认 8080')
     p.add_argument('--enable-epp', action='store_true', help='独立 Envoy 每池部署一个 llm-d-router EPP')
+    p.add_argument('--service-id', default='')
+    p.add_argument('--provider-id', default='')
+    p.add_argument('--provider-name', default='')
     p.add_argument('--pool-name', type=dns_name)
     p.add_argument('--model-namespace', type=dns_name)
     p.add_argument('--model-label', type=label, action='append', metavar='KEY=VALUE')

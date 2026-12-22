@@ -86,6 +86,11 @@ def checks(h):
                 rendered = Path(path) / 'deploy/istio' / f'rate-limiter-{suffix}.yaml'
                 for obj in decode_resources(h.kubectl('create', '--dry-run=client', '-f', str(rendered), '-o', 'json')):
                     resources[obj['kind'], obj['metadata']['name']] = obj
+            # The isolated kind network is IPv4-only. Ignore synthetic AAAA
+            # answers returned by upstream DNS for the Service search suffixes.
+            for patch in resources['EnvoyFilter', LIMITER]['spec']['configPatches']:
+                if patch['applyTo'] == 'CLUSTER' and patch['patch']['value']['name'] == COUNTER:
+                    patch['patch']['value']['dns_lookup_family'] = 'V4_ONLY'
             return resources
 
     def host_scope(resource, hosts):

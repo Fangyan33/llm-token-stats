@@ -83,7 +83,7 @@ func Decode(b, key []byte, now time.Time) (*Event, error) {
 	if !config.Environment(e.DeploymentEnvironment) || !mappingValid(&e) {
 		return nil, errors.New("event_mapping")
 	}
-	known := e.ApiKeyID != nil && e.CustomerID != nil && e.CustomerMappingStatus == "mapped"
+	known := e.ApiKeyID != nil && e.CustomerID != nil && (e.CustomerMappingStatus == "mapped" || e.CustomerMappingStatus == "auth")
 	if (e.IdentityStatus == "known") != known || !known && !Has(e.AnomalyCodes, "identity_invalid") {
 		return nil, errors.New("event_identity")
 	}
@@ -257,17 +257,26 @@ func mappingValid(e *Event) bool {
 	if e.RequestHost != nil && (*e.RequestHost == "" || requesthost.Normalize(*e.RequestHost) != *e.RequestHost) {
 		return false
 	}
-	if e.MappingStatus == "mapped" {
+	if e.MappingStatus == "local" {
+		if e.MappingVersion == nil || e.ServiceName == nil || upstreamservice.ValidateService(*e.ServiceName, 1) != nil {
+			return false
+		}
+		if e.ServiceID != nil || e.ProviderID != nil || e.ProviderName != nil {
+			if e.ServiceID == nil || e.ProviderID == nil || e.ProviderName == nil || !identitylookup.ValidID(*e.ServiceID) || !identitylookup.ValidID(*e.ProviderID) {
+				return false
+			}
+		}
+	} else if e.MappingStatus == "mapped" {
 		if e.RequestHost == nil || e.ServiceID == nil || e.ProviderID == nil || e.MappingVersion == nil || e.ServiceName == nil || e.ProviderName == nil {
 			return false
 		}
 	} else if e.ServiceID != nil || e.ProviderID != nil || e.MappingVersion != nil || e.ServiceName != nil || e.ProviderName != nil {
 		return false
 	}
-	if e.MappingStatus == "invalid_host" && e.RequestHost != nil || e.MappingStatus != "invalid_host" && e.RequestHost == nil {
+	if e.MappingStatus == "invalid_host" && e.RequestHost != nil || e.MappingStatus != "invalid_host" && e.MappingStatus != "local" && e.RequestHost == nil {
 		return false
 	}
-	if e.CustomerMappingStatus == "mapped" {
+	if e.CustomerMappingStatus == "mapped" || e.CustomerMappingStatus == "auth" {
 		if e.ApiKeyID == nil || e.CustomerID == nil || e.CustomerMappingVersion == nil || e.CustomerName == nil {
 			return false
 		}
@@ -306,7 +315,7 @@ func validQuota(e *Event) bool {
 		e.Usage.OutputTokens.Value == nil || e.Usage.InputTokens.Source != "reported" ||
 		e.Usage.OutputTokens.Source != "reported" || c.Input != *e.Usage.InputTokens.Value ||
 		c.Output != *e.Usage.OutputTokens.Value || c.Input < 0 || c.Output < 0 || c.Input > math.MaxInt64-c.Output ||
-		!credentials.ValidAPIKeyHash(c.APIKeyHash) || upstreamservice.ValidateService(c.Service, 1) != nil ||
+		!credentials.ValidAPIKeyHash(c.APIKeyHash) || !upstreamservice.ValidQuotaService(c.Service) ||
 		!requestmeta.Value(c.UserID, 512) {
 		return false
 	}

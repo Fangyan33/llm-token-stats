@@ -14,13 +14,13 @@ import (
 )
 
 func (h *httpContext) continueConcurrent(cluster string) types.Action {
-	if !h.root.asyncDistributed || !h.root.renewalReady {
+	if cluster == "" || !h.root.asyncDistributed || !h.root.renewalReady {
 		return types.ActionContinue
 	}
 	return h.dispatchAcquire(cluster, h.distributedAPIKey)
 }
 
-func (h *httpContext) dispatchToken(upstream, apiKey string) bool {
+func (h *httpContext) dispatchToken(upstream, apiKey, host string) bool {
 	start, err := proxywasm.GetProperty([]string{"request", "time"})
 	if err != nil || len(start) != 8 {
 		return false
@@ -38,7 +38,7 @@ func (h *httpContext) dispatchToken(upstream, apiKey string) bool {
 		user = requestmeta.UserID(headers, h.root.cfg.UserIDHeader)
 	}
 	cfg := h.root.cfg.TokenQuota
-	body, err := json.Marshal(q.CheckRequest{APIKeyHash: credentials.HashAPIKey([]byte(apiKey)), UserID: user, UpstreamCluster: upstream, StartedMS: ms})
+	body, err := json.Marshal(q.CheckRequest{RequestHost: host, APIKeyHash: credentials.HashAPIKey([]byte(apiKey)), UserID: user, UpstreamCluster: upstream, StartedMS: ms})
 	if err != nil {
 		return false
 	}

@@ -10,7 +10,7 @@ import (
 
 func TestPoolCluster(t *testing.T) {
 	const valid = "outbound|8080||llm-token-stats-pool-a.test.svc.cluster.local"
-	identity, err := structpb.NewStruct(map[string]any{"upstream_service": "test/llm-token-stats-pool-a", "upstream_port": 8080})
+	identity, err := structpb.NewStruct(map[string]any{"service_name": "test/llm-token-stats-pool-a", "service_port": 8080})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -18,7 +18,7 @@ func TestPoolCluster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, size := range []int{0, -1, 1025} {
+	for _, size := range []int{0, -1, 4097} {
 		if PoolCluster(size, nil) != "" {
 			t.Fatal("invalid size")
 		}
@@ -30,11 +30,11 @@ func TestPoolCluster(t *testing.T) {
 	}{
 		{string(wire), nil, valid},
 		{string(wire[:len(wire)-1]), nil, ""},
-		{`{"upstream_service":"test/llm-token-stats-pool-a","upstream_port":8080}`, nil, valid},
-		{`{"upstream_service":"test/model","upstream_port":65536}`, nil, ""},
-		{`{"upstream_service":"model","upstream_port":8080}`, nil, ""},
-		{`{"upstream_service":"test/model"}`, nil, ""},
-		{`{"upstream_port":8080}`, nil, ""},
+		{`{"service_name":"test/llm-token-stats-pool-a","service_port":8080}`, nil, valid},
+		{`{"service_name":"test/model","service_port":65536}`, nil, ""},
+		{`{"service_name":"model","service_port":8080}`, nil, ""},
+		{`{"service_name":"test/model"}`, nil, ""},
+		{`{"service_port":8080}`, nil, ""},
 		{`{`, nil, ""},
 		{valid, nil, valid}, {valid, errors.New("unavailable"), ""}, {"not-a-cluster", nil, ""},
 	} {

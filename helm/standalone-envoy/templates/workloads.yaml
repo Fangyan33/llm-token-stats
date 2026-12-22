@@ -22,7 +22,7 @@ spec:
       port: 9003
     {{- else }}
     - name: http
-      port: {{ $v.service.port }}
+      port: 8080
       targetPort: 8080
     {{- end }}
 {{- if not $epp }}
@@ -38,7 +38,7 @@ spec:
     {{- toYaml $labels | nindent 4 }}
   ports:
     - name: http
-      port: {{ $v.service.port }}
+      port: 8080
       targetPort: 8080
 {{- end }}
 ---

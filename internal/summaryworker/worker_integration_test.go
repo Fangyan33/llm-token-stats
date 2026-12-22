@@ -237,7 +237,11 @@ func TestDorisNestedSummaries(t *testing.T) {
 		event.UsageEligible = false
 		event.AnomalyCodes = events.Add(event.AnomalyCodes, "missing_end")
 	})
-	insert("usage-zero", yesterday, false)
+	insert("usage-zero", yesterday, false, func(event *events.Event) {
+		event.ServiceName = events.Ptr("更名服务")
+		event.CustomerName = events.Ptr("更名客户")
+		event.ProviderName = events.Ptr("更名供应商")
+	})
 	insert("usage-unknown", yesterday, true, func(event *events.Event) {
 		event.ServiceID = nil
 		event.ServiceName = nil
@@ -315,7 +319,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Fixed names survive both aggregation levels without splitting a stable ID group.
+	// Name changes split a stable ID group at both aggregation levels.
 	// Unknown customers retain known service/provider names; all-unknown names stay NULL.
 	for _, period := range []struct{ view, column, date string }{
 		{"usage_daily_mv", "request_date", yesterday.Format("2006-01-02")},
@@ -326,7 +330,8 @@ func TestDorisNestedSummaries(t *testing.T) {
 			names     [3]sql.NullString
 			requests  int
 		}{
-			{"customer_id IS NOT NULL AND usage_source='reported'", [3]sql.NullString{{String: "模型服务 A", Valid: true}, {String: "客户 A", Valid: true}, {String: "供应商 A", Valid: true}}, 2},
+			{"customer_id IS NOT NULL AND service_name='更名服务' AND usage_source='reported'", [3]sql.NullString{{String: "更名服务", Valid: true}, {String: "更名客户", Valid: true}, {String: "更名供应商", Valid: true}}, 1},
+			{"customer_id IS NOT NULL AND service_name='模型服务 A' AND usage_source='reported'", [3]sql.NullString{{String: "模型服务 A", Valid: true}, {String: "客户 A", Valid: true}, {String: "供应商 A", Valid: true}}, 1},
 			{"customer_id IS NULL AND usage_source='reported'", [3]sql.NullString{{String: "模型服务 A", Valid: true}, {}, {String: "供应商 A", Valid: true}}, 1},
 		} {
 			var names [3]sql.NullString

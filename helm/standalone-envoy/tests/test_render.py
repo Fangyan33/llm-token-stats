@@ -13,6 +13,8 @@ CHART = Path(__file__).resolve().parents[1]
 
 def render(*settings, invalid=False, chart=CHART, release="deepseek"):
     args = ["helm", "template", release, str(chart), "-n", "ai"]
+    if chart.name != "standalone-common":
+        args.extend(["--set", "service_id=svc,provider_id=provider,provider_name=platform"])
     for setting in settings:
         args.extend(["--set", setting])
     result = subprocess.run(args, capture_output=True, text=True)
@@ -26,6 +28,13 @@ def render(*settings, invalid=False, chart=CHART, release="deepseek"):
 
 
 class ChartTests(unittest.TestCase):
+    def test_required_identity(self):
+        for key in ("service_id", "provider_id", "provider_name"):
+            for value in ("", "null", "   "):
+                render(f"{key}={value}", invalid=True)
+        render("provider_name=" + "测"*171, invalid=True)
+        render("service.port=8150", invalid=True)
+
     def test_stream_usage(self):
         key = "inject_stream_usage_enabled"
         for value in (None, "false", "true"):
@@ -90,7 +99,7 @@ class ChartTests(unittest.TestCase):
                         wasm = yaml.safe_load(data[key])["resources"][0]["typed_config"]["config"]
                         self.assertTrue(wasm["fail_open"])
                         self.assertEqual(wasm["vm_config"]["configuration"]["value"],
-                                         {"upstream_service": "ai/deepseek", "upstream_port": 8080})
+                                         {"service_id": "svc", "provider_id": "provider", "provider_name": "platform", "service_name": "ai/deepseek", "service_port": 8080})
                     config = yaml.safe_load(data["envoy.yaml"])["static_resources"]
                     clusters = {c["name"]: c for c in config["clusters"]}
                     self.assertEqual(clusters["models"]["lb_policy"], "LEAST_REQUEST")
@@ -181,7 +190,7 @@ class ChartTests(unittest.TestCase):
             endpoint = auth["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
             self.assertEqual(endpoint["address"]["socket_address"], {"address": "127.0.0.1", "port_value": port})
             self.assertIn(f'authority: "127.0.0.1:{port}"', data["auth-wasm.yaml"])
-        args = ("auth.enabled=true", "auth.host=auth.ai.svc.cluster.local", "service.port=8150")
+        args = ("auth.enabled=true", "auth.host=auth.ai.svc.cluster.local")
         render(*args, "auth.timeout_ms=0", invalid=True)
         for queue in (True, False):
             docs = render(*args, "routing.priority_queue.enabled=" + str(queue).lower())
@@ -197,7 +206,7 @@ class ChartTests(unittest.TestCase):
             wasm = yaml.safe_load(data["auth-wasm.yaml"])["resources"][0]["typed_config"]["config"]
             self.assertTrue(wasm["fail_open"] and wasm["vm_config"]["nack_on_code_cache_miss"])
             self.assertEqual(wasm["vm_config"]["configuration"]["value"],
-                             {"upstream_service": "ai/deepseek", "upstream_port": 8150})
+                             {"service_id": "svc", "provider_id": "provider", "provider_name": "platform", "service_name": "ai/deepseek", "service_port": 8080})
             auth = wasm["configuration"]["value"]
             self.assertEqual(auth["authority"], "auth.ai.svc.cluster.local:8080")
             self.assertTrue(auth["priority_queue_enabled"])
@@ -234,6 +243,16 @@ class ChartTests(unittest.TestCase):
             "name": "llm-token-stats-common-credentials", "key": "DORIS_DSN"}}}, observer["env"])
         self.assertIn({"name": "COUNTER_LISTEN_HOST", "value": "127.0.0.1"}, counter["env"])
         self.assertIn({"name": "PORT", "value": "8081"}, counter["env"])
+
+    def test_counter_lookup_secret(self):
+        docs = render("observer.config.service_lookup.uri=https://lookup.example/service",
+                      "observer.config.service_lookup.credential_env=SERVICE_TOKEN")
+        pod = next(d for d in docs if d["kind"] == "StatefulSet")["spec"]["template"]["spec"]
+        counter = next(c for c in pod["containers"] if c["name"] == "counter-service")
+        self.assertNotIn("envFrom", counter)
+        env = {v["name"]: v for v in counter["env"]}
+        self.assertEqual(env["SERVICE_TOKEN"]["valueFrom"]["secretKeyRef"]["key"], "SERVICE_TOKEN")
+        self.assertEqual(env["TOKEN_QUOTA_OBSERVER_CONFIG"]["valueFrom"]["configMapKeyRef"]["name"], "deepseek-observer")
 
     def test_custom(self):
         pod = "upstream.members.pods[0]."

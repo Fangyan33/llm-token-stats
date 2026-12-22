@@ -208,9 +208,7 @@ func (s *Server) start(ctx context.Context, id uint64, f *pb.ObservationFrame) (
 	o.eos[0] = st.RequestEndStream
 	if identity := st.GetQuotaIdentity(); s.QuotaQueue != nil && identity != nil &&
 		credentials.ValidAPIKeyHash(identity.ApiKeyHash) && validString(identity.UserId, 512) {
-		if service, _, ok := upstreamservice.ParseUpstreamCluster(st.GetUpstreamCluster(), s.QuotaClusterDomain); ok {
-			o.quotaIdentity = pendingQuota(service, identity.ApiKeyHash, identity.UserId)
-		}
+		o.quotaIdentity = pendingQuota("", identity.ApiKeyHash, identity.UserId)
 	}
 	o.startRequest(st)
 	return o, nil
@@ -228,6 +226,16 @@ func (o *observation) pollLookup() bool {
 		e.CustomerMappingStatus, e.CustomerMappingVersion, e.IdentityStatus = snapshot.CustomerMappingStatus, snapshot.CustomerMappingVersion, snapshot.IdentityStatus
 		if e.IdentityStatus != "known" {
 			e.AnomalyCodes = events.Add(e.AnomalyCodes, "identity_invalid")
+		}
+		if o.quotaIdentity != nil {
+			if e.ServiceName == nil || !upstreamservice.ValidQuotaService(*e.ServiceName) {
+				o.quotaIdentity = nil
+			} else {
+				o.quotaIdentity.Service = *e.ServiceName
+				if o.p.Done || (!o.p.SSE && o.eos[1]) {
+					o.freezeQuotaUsage()
+				}
+			}
 		}
 		copy := *e
 		o.requestEvent.freeze(&copy)
@@ -786,7 +794,9 @@ func (s *Server) emptySnapshot(st *pb.Start, reason string) events.Event {
 // have been found. Only an immutable snapshot crosses into the receive loop.
 func (s *Server) beginResolve(ctx context.Context, st *pb.Start) <-chan events.Event {
 	result := make(chan events.Event, 1)
-	input := &pb.Start{RequestAuthority: st.RequestAuthority, ApiKey: st.ApiKey}
+	input := &pb.Start{RequestAuthority: st.RequestAuthority, ApiKey: st.ApiKey, UpstreamCluster: st.UpstreamCluster,
+		PoolServiceId: st.PoolServiceId, PoolProviderId: st.PoolProviderId, PoolProviderName: st.PoolProviderName,
+		AuthCustomerId: st.AuthCustomerId, AuthCustomerName: st.AuthCustomerName}
 	st.RequestAuthority, st.ApiKey = "", nil
 	ms := s.Cfg.LookupTimeoutMS
 	if ms == 0 {

@@ -1,6 +1,6 @@
 # API Key 认证与服务授权
 
-独立 Envoy 已实现认证 Wasm 和测试模拟器。Auth Service 默认作为同 Pod 的 sidecar，支持外部服务，管理 API、Redis 和 Istio 部署仍为设计。开发步骤见[实现计划](plan/api-key-auth.md)。
+独立 Envoy 已实现认证 Wasm 和测试模拟器。Auth Service 默认作为同 Pod 的 sidecar，支持外部服务，Istio 可单独渲染认证过滤器并连接已有 Auth Service。管理 API 和 Redis 仍为设计。开发步骤见[实现计划](plan/api-key-auth.md)。
 
 本规格取代早期平台方案中的独立凭证管理与 `ext_authz` 接入设想。认证 Wasm 直接调用 Auth Service，无需配置 Istio CUSTOM 或修改 MeshConfig。已有部署的其他过滤器和本地合成 fixture 不由本设计移除。
 
@@ -37,12 +37,23 @@
 
 [独立 Envoy Chart](../../helm/standalone-envoy/README.md) 默认关闭认证。启用后如未指定外部地址，默认调用回环地址 127.0.0.1:8082。测试模拟器按摘要匹配四个合成身份，key-high 和 key-high-b 对应 high，key-middle 对应 middle，key-low 对应 low，生产部署应替换镜像。启用后按认证、限流、采集、可选 EPP 的顺序执行。启用认证时，网关会清除并重新生成下述调度头。其他业务头与正文保持原样。
 
-### Istio 设计
+### Istio 可选认证
 
-以下示例和路由 Cluster 选择规则适用于 Istio 设计。两种模式共享凭据、用户、方法与路径提取规则。
+默认不安装认证插件。需要时执行 `make wasm`，把 `dist/auth-plugin.wasm` 发布到网关可访问的 HTTP 服务。复制 [配置示例](../../configs/auth-istio.example.json)，指定认证服务的出站集群和 authority，并与采集插件保持相同的凭据头顺序。以下命令中的下载地址和集群必须指向同一份 Wasm。认证服务与 Wasm 文件服务分别部署。
+
+```bash
+python3 scripts/render_gateway_filter.py --auth --enable \
+  --config configs/auth-istio.example.json \
+  --wasm-url http://wasm.gateway.svc.cluster.local:8080/auth-plugin.wasm \
+  --wasm-cluster 'outbound|8080||wasm.gateway.svc.cluster.local' \
+  --output dist/auth-envoyfilter.yaml
+```
+
+使用与采集相同的网关命名空间和工作负载标签。认证过滤器优先级为 -10，采集为 0，并发和 Token 限流为 10。沿用采集的代理版本约束，默认启用态排除 Istio 1.13。仅在隔离测试环境中按采集测试方式使用 `--omit-proxy-match`，并检查实际过滤器顺序。去掉 `--enable` 重新渲染并应用同名资源即可关闭。
 
 ```yaml
 enabled: true
+istio: true
 auth_service_cluster: outbound|8080||llm-token-stats-auth-service.gateway.svc.cluster.local
 timeout_ms: 100
 api_key_header:
@@ -77,7 +88,7 @@ Wasm 异步发送 HTTP JSON，请求期间只暂停当前业务流。示例摘�
 
 | 字段 | 契约 |
 | --- | --- |
-| service | 必填，推理池入口 Service 的 `namespace/name`，不附带端口 |
+| service | 必填，独立模式为推理池入口、Istio 为选中路由 Service 的 `namespace/name`，不附带端口 |
 | api_key_hash | 可选。成功提取 Key 时发送 SHA-256 小写十六进制摘要。未携带 Key 或所有候选均非法时省略，仍调用认证服务，不发送空串摘要 |
 | user_id | 可选，未取得合法用户时省略 |
 | method、path | 必填，不发送 Query、业务正文或原始认证头 |
@@ -97,12 +108,14 @@ Wasm 异步发送 HTTP JSON，请求期间只暂停当前业务流。示例摘�
 格式合法但未知的 Key 与未获该服务授权的 Key 都返回 403。授权服务的正常判定均使用 HTTP 200，例如：
 
 ```json
-{"allowed":true,"reason":"authorized"}
+{"allowed":true,"reason":"authorized","customer_id":"c1","customer_name":"客户 A"}
 ```
 
 ```json
 {"allowed":false,"reason":"service_not_allowed"}
 ```
+
+授权成功可选返回 customer_id 和 customer_name，分别最多 128 和 512 个 UTF-8 字节。插件通过请求级内部属性传递已认证的客户信息和 Key 摘要，采集插件核对摘要后才使用。字段缺失或非法时不提供客户身份。开启 customer_lookup 时以客户查询结果为准。
 
 仅在期限内收到 HTTP 200、严格布尔值 `allowed=false` 和上表的拒绝原因之一或 `invalid_api_key`，才返回对应状态及 OpenAI 兼容 JSON。客户端文案由 Wasm 本地生成，不回显内部错误、白名单、服务名或凭证。
 

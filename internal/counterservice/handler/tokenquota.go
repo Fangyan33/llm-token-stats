@@ -19,10 +19,15 @@ import (
 type TokenQuotaHandler struct {
 	store  *quota.Store
 	domain string
+	lookup func(context.Context, string) string
 }
 
 func RegisterTokenQuota(mux *http.ServeMux, store *quota.Store, domain string) {
-	h := &TokenQuotaHandler{store: store, domain: domain}
+	RegisterTokenQuotaWithLookup(mux, store, domain, nil)
+}
+
+func RegisterTokenQuotaWithLookup(mux *http.ServeMux, store *quota.Store, domain string, lookup func(context.Context, string) string) {
+	h := &TokenQuotaHandler{store: store, domain: domain, lookup: lookup}
 	mux.HandleFunc("/token-quota", h.rule)
 	mux.HandleFunc("/token-quotas", h.list)
 	mux.HandleFunc("/token-quota/usage", h.usage)
@@ -73,8 +78,8 @@ func quotaBody(w http.ResponseWriter, r *http.Request, value any) bool {
 	return true
 }
 func tokenIdentity(service, hash string) error {
-	if upstreamservice.ValidateService(service, 1) != nil {
-		return errors.New("service must use namespace/name")
+	if !upstreamservice.ValidQuotaService(service) {
+		return errors.New("service must be a name or namespace/name")
 	}
 	if hash == "" || hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
 		return errors.New("api_key_hash must identify a non-empty API key")
@@ -279,8 +284,15 @@ func (h *TokenQuotaHandler) check(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := q.Decision{Decision: q.Allow}
-	service, _, ok := upstreamservice.ParseUpstreamCluster(input.UpstreamCluster, h.domain)
-	if !ok {
+	var service string
+	if h.lookup != nil {
+		if len(input.RequestHost) <= 512 {
+			service = h.lookup(r.Context(), input.RequestHost)
+		}
+	} else {
+		service, _, _ = upstreamservice.ParseUpstreamCluster(input.UpstreamCluster, h.domain)
+	}
+	if !upstreamservice.ValidQuotaService(service) {
 		quotaJSON(w, 200, result)
 		return
 	}

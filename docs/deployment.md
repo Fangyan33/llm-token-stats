@@ -366,7 +366,11 @@ kubectl apply -f "$DEPLOY_DIR/envoyfilter.disabled.yaml"
 
 功能尚未上线，协议、代码、配置和新开发库统一使用当前格式，不接纳旧格式消息，也不双写旧表。001 定义明细及诊断视图，002 定义消费协调与恢复事实，003 定义日/月物化视图及刷新状态。旧结构库无法通过 CREATE IF NOT EXISTS 直接升级，使用隔离空库和独立 topic/group 重新初始化。
 
-Bearer 仅临时用于归属查询。空 URI 占位或客户查询失败时归属未知；即使用量为 known，身份也为 invalid、usage_eligible=false。启用 HTTP/HTTPS 查询并成功解析后按冻结的客户归属和名称生成事件。使用以下命令检查实际代理配置：
+已有 008 版本库升级日月汇总时，先暂停 usage-worker，等待刷新任务全部结束。确认待回算日期仍有原始分区并备份历史汇总，再执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)。脚本会删除并重建日月物化视图、清空刷新状态。启动新版 usage-worker 后只能从保留的原始数据重新汇总。
+
+Istio 的[可选认证过滤器](spec/api-key-auth.md#istio-可选认证)默认关闭。启用服务查询前，按[身份来源](spec/identity-lookup.md#身份来源)核对 Observer 与 Counter Service 的配置和凭据，并按返回的服务名称配置 Token 规则。
+
+Bearer 仅临时用于归属查询。未配置客户查询且无认证身份，或客户查询失败时归属未知；即使用量为 known，身份也为 invalid、usage_eligible=false。启用 HTTP/HTTPS 查询并成功解析后按冻结的客户归属和名称生成事件。使用以下命令检查实际代理配置：
 
 ```sh
 istioctl proxy-config all "$GATEWAY_POD" -n istio-system -o json \

@@ -9,7 +9,7 @@ import (
 )
 
 func (o *observation) freezeQuotaUsage() {
-	if o.quotaIdentity == nil || o.quotaCharge != nil {
+	if o.quotaIdentity == nil || o.quotaIdentity.Service == "" || o.quotaCharge != nil {
 		return
 	}
 	usage := o.p.Usage

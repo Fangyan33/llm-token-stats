@@ -38,7 +38,8 @@ class Suite(Sandbox):
             return {'repository': repository, 'tag': tag}
 
         self.helm('upgrade', '--install', self.pool_prefix + suffix, 'helm/standalone-envoy',
-                  values={'image': image('gateway'), 'counter_service': {'image': image('counter-service')},
+                  values={'service_id': suffix, 'provider_id': 'test', 'provider_name': 'test',
+                          'image': image('gateway'), 'counter_service': {'image': image('counter-service')},
                           'observer': {'image': image('observer'), 'config': {
                               'deployment_environment': environment, 'doris_batch': {'flush_interval_ms': 1000}}},
                           'upstream': {'members': {'pods': [
@@ -70,6 +71,7 @@ class Suite(Sandbox):
                 self.install_pool(suffix)
                 self.add_model(suffix, {'inference-pool': suffix})
                 continue
+            args.service_id, args.provider_id, args.provider_name = suffix, "test", "test"
             args.pool_name = suffix
             _, labels = standalone_envoy.pool_settings(args)
             self.apply(standalone_envoy.resources(args, self.images, bundle.applications(args, self.images)[0],
@@ -148,6 +150,8 @@ class Suite(Sandbox):
         query = ("SELECT COUNT(DISTINCT gateway_instance_id) FROM metering.events_raw "
                  "WHERE event_type='usage_observed' AND input_tokens=2 AND output_tokens=3")
         wait(lambda: self.sql(query) == '3')
+        wait(lambda: self.sql(query + " AND mapping_status='local' AND provider_id='test' AND provider_name='test'"
+                               + f" AND service_name=CONCAT('{self.ns}/{self.pool_prefix}',service_id)") == '3')
         print('--- PASS: TestStandaloneDoris')
         if self.helm_observer:
             self.helm_cases(a, hits)

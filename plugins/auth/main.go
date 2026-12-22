@@ -47,7 +47,7 @@ func (r *root) OnPluginStart(int) (status types.OnPluginStartStatus) {
 	}()
 	raw, err := proxywasm.GetPluginConfiguration()
 	c, ok := parseConfig(raw)
-	if err != nil || !ok || r.vm.service == "" {
+	if err != nil || !ok || (!c.Istio && r.vm.service == "") {
 		proxywasm.LogError("invalid auth or pool configuration, bypassing")
 		return
 	}
@@ -94,7 +94,17 @@ func (s *stream) OnHttpRequestHeaders(int, bool) (action types.Action) {
 		s.finish("headers")
 		return
 	}
-	req, ok := buildRequest(r.vm.service, c, headers)
+	service := r.vm.service
+	if c.Istio {
+		cluster, err := proxywasm.GetProperty([]string{"cluster_name"})
+		var valid bool
+		service, _, valid = upstreamservice.ParseUpstreamCluster(string(cluster), "cluster.local")
+		if err != nil || !valid {
+			s.finish("unknown_cluster")
+			return
+		}
+	}
+	req, ok := buildRequest(service, c, headers)
 	if !ok {
 		s.finish("headers")
 		return
@@ -185,6 +195,13 @@ func (s *stream) response(_ int, size int, _ int) {
 			if err := s.inject(d.tier); err != nil {
 				s.resume("injection")
 				return
+			}
+		}
+		if d.customerID != "" && d.customerName != "" && s.hash != "" {
+			// Stream-scoped metadata never reaches HTTP headers.
+			raw, err := json.Marshal([3]string{s.hash, d.customerID, d.customerName})
+			if err == nil {
+				_ = proxywasm.SetProperty([]string{"llm_token_stats_auth"}, raw)
 			}
 		}
 		s.resume("authorized")

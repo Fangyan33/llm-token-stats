@@ -33,6 +33,18 @@ spec:
           ports:
             - containerPort: 8080
           env:
+            - name: METERING_SERVICE_LOOKUP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: llm-token-stats-observer-lookups
+                  key: METERING_SERVICE_LOOKUP_TOKEN
+                  optional: true
+            - name: TOKEN_QUOTA_OBSERVER_CONFIG
+              valueFrom:
+                configMapKeyRef:
+                  name: llm-token-stats-observer
+                  key: observer.json
+                  optional: true
             - name: PORT
               value: "8080"
             - name: KUBERNETES_CLUSTER_DOMAIN

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Fangyan33/llm-token-stats/pkg/wasmconfig"
 )
@@ -19,6 +21,14 @@ func ValidateService(service string, port int) error {
 		return fmt.Errorf("port must be an integer between 1 and 65535")
 	}
 	return nil
+}
+
+// ValidQuotaService accepts a lookup display name or the historical namespace/name.
+func ValidQuotaService(service string) bool {
+	if strings.Contains(service, "/") {
+		return ValidateService(service, 1) == nil
+	}
+	return len(service) <= 512 && strings.TrimSpace(service) != "" && utf8.ValidString(service) && strings.IndexFunc(service, unicode.IsControl) < 0
 }
 
 func validLabel(s string) bool {
@@ -74,36 +84,45 @@ func ParseUpstreamCluster(cluster, clusterDomain string) (service string, port i
 	return service, port, true
 }
 
-// PoolCluster reads the fixed Service identity from a standalone gateway VM.
-// Istio has no such VM configuration and resolves the cluster per request.
+type Pool struct {
+	Service      string `json:"service_name"`
+	Port         int    `json:"service_port"`
+	ServiceID    string `json:"service_id"`
+	ProviderID   string `json:"provider_id"`
+	ProviderName string `json:"provider_name"`
+}
+
 func PoolCluster(size int, read func() ([]byte, error)) string {
-	if size <= 0 || size > 1024 {
-		return ""
+	_, cluster := ReadPool(size, read)
+	return cluster
+}
+
+// ReadPool reads the entry service configured on a standalone Envoy VM.
+func ReadPool(size int, read func() ([]byte, error)) (Pool, string) {
+	if size <= 0 || size > 4096 {
+		return Pool{}, ""
 	}
 	b, err := read()
 	if err != nil {
-		return ""
+		return Pool{}, ""
 	}
 	// Keep the original VM StringValue readable during upgrades.
 	if strings.HasPrefix(string(b), "outbound|") {
 		if _, _, ok := ParseUpstreamCluster(string(b), "cluster.local"); ok {
-			return string(b)
+			return Pool{}, string(b)
 		}
-		return ""
+		return Pool{}, ""
 	}
 	// Envoy passes google.protobuf.Struct as binary protobuf at VM startup.
 	data, err := wasmconfig.ConfigurationJSON(b)
 	if err != nil {
-		return ""
+		return Pool{}, ""
 	}
-	var identity struct {
-		Service string `json:"upstream_service"`
-		Port    int    `json:"upstream_port"`
-	}
+	var identity Pool
 	if json.Unmarshal(data, &identity) != nil || ValidateService(identity.Service, identity.Port) != nil {
-		return ""
+		return Pool{}, ""
 	}
 	namespace, name, _ := strings.Cut(identity.Service, "/")
 	// Counter Service and observation records share the existing wire format.
-	return "outbound|" + strconv.Itoa(identity.Port) + "||" + name + "." + namespace + ".svc.cluster.local"
+	return identity, "outbound|" + strconv.Itoa(identity.Port) + "||" + name + "." + namespace + ".svc.cluster.local"
 }

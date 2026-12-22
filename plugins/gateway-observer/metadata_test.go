@@ -64,6 +64,7 @@ func TestRequestHeaderSnapshots(t *testing.T) {
 		want    string
 	}{
 		{"default", nil, [][2]string{{"user-id", "默认用户"}}, "默认用户"},
+		{"without_cluster", nil, [][2]string{{"user-id", "lookup"}}, "lookup"},
 		{"priority", []string{"X-User", "user-id"}, [][2]string{{"x-user", "first"}, {"user-id", "second"}}, "first"},
 		{"missing", []string{"x-user", "user-id"}, [][2]string{{"user-id", "fallback"}}, "fallback"},
 		{"empty", []string{"x-user", "user-id"}, [][2]string{{"x-user", ""}, {"user-id", "fallback"}}, "fallback"},
@@ -89,8 +90,10 @@ func TestRequestHeaderSnapshots(t *testing.T) {
 			if err := h.SetProperty([]string{"request", "time"}, started[:]); err != nil {
 				t.Fatal(err)
 			}
-			if err := h.SetProperty([]string{"cluster_name"}, []byte("outbound|8081||model.test.svc.cluster.local")); err != nil {
-				t.Fatal(err)
+			if tc.name != "without_cluster" {
+				if err := h.SetProperty([]string{"cluster_name"}, []byte("outbound|8081||model.test.svc.cluster.local")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			id := h.InitializeHttpContext()
 			headers := append([][2]string{{":method", "POST"}, {":path", "/v1/chat/completions"}, {":authority", "model.example.invalid"}, {"authorization", "Bearer test-key"}, {"user-agent", "sdk/1.0"}, {"x-team", "team-a"}, {"x-repeat", "one"}, {"x-repeat", "two"}}, tc.headers...)
@@ -110,6 +113,9 @@ func TestRequestHeaderSnapshots(t *testing.T) {
 				t.Fatal("invalid wire")
 			}
 			st := f.GetStart()
+			if tc.name == "without_cluster" && st.UpstreamCluster != nil {
+				t.Fatal("unexpected cluster")
+			}
 			identity := st.GetQuotaIdentity()
 			if tc.want == "" {
 				if identity != nil {

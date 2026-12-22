@@ -30,7 +30,7 @@ class DorisSQLTests(unittest.TestCase):
     def test_summary_upgrade_matches_fresh_install(self):
         root = Path(__file__).resolve().parents[1] / 'migrations/doris'
         init = (root / 'metering/003_usage_summaries.sql').read_text()
-        upgrade = (root / 'upgrades/006_usage_summaries.sql').read_text()
+        upgrade = (root / 'upgrades/009_usage_summary_names.sql').read_text()
         views = init[init.index('CREATE MATERIALIZED VIEW'):init.index('CREATE TABLE')]
         self.assertEqual(upgrade[upgrade.index('CREATE MATERIALIZED VIEW'):].strip(), views.strip())
 

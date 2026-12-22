@@ -58,6 +58,21 @@
     {{- end }}
   {{- else }}
   env:
+    {{- with $.Values.observer.config.service_lookup }}
+    {{- if and .uri .credential_env }}
+    - name: {{ .credential_env | quote }}
+      valueFrom:
+        secretKeyRef:
+          name: {{ $.Values.observer.lookups_secret | quote }}
+          key: {{ .credential_env | quote }}
+          optional: true
+    {{- end }}
+    {{- end }}
+    - name: TOKEN_QUOTA_OBSERVER_CONFIG
+      valueFrom:
+        configMapKeyRef:
+          name: {{ $.Release.Name }}-observer
+          key: observer.json
     - name: PORT
       value: "8081"
     - name: COUNTER_LISTEN_HOST

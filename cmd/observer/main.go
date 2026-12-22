@@ -125,13 +125,9 @@ func run() error {
 	server := grpc.NewServer(grpc.ForceServerCodec(observation.Codec{}), grpc.MaxRecvMsgSize(32768), grpc.MaxConcurrentStreams(128), grpc.InitialWindowSize(65535), grpc.InitialConnWindowSize(65535))
 	observer := &observation.Server{Cfg: c.Observer, Sink: p, Health: h, ServiceResolver: service, CustomerResolver: customer}
 	defer observer.CloseRequestTokens()
+	observer.QuotaClusterDomain = os.Getenv("KUBERNETES_CLUSTER_DOMAIN")
 	if ledger != nil {
-		domain := os.Getenv("KUBERNETES_CLUSTER_DOMAIN")
-		if domain == "" {
-			domain = "cluster.local"
-		}
 		queue := make(chan tokenquota.Submission, 256)
-		observer.QuotaClusterDomain = domain
 		observer.QuotaQueue = queue
 		for range 2 {
 			go quotaingest.RunRealtime(ctx, ledger, queue)

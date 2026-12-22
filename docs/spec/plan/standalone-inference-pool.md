@@ -14,7 +14,7 @@
 1. 在 `scripts/` 增加独立渲染入口，按池生成入口 Service、网关 StatefulSet、配置、凭据引用、每个 Pod 独立的 SQLite emptyDir 和成员 ConfigMap。项目资源使用 `llm-token-stats-` 前缀。独立制品单独打包，固定 Envoy 候选版本 1.40.2。此步不生成 EPP 资源、ext_proc 过滤器、EPP Cluster或相关就绪依赖。
 2. 每个网关 Pod 部署 Envoy、Observer、Counter Service 和 Discovery。用 Downward API 提供 Pod 名称和命名空间，渲染 Envoy 节点身份。为两个本机服务分别配置 HTTP 或 gRPC Cluster。各池共用 Redis 和 Doris，凭据来自 Secret。保留 Observer 本地 SQLite、直写 Doris 和可选 Kafka 输出。
 3. 复用 `plugins/rate-limiter/`、`plugins/gateway-observer/`，先限流再旁路采集，最后由 Envoy Router 转发。验证本地 Wasm、文件型 ECDS、默认透传及运行异常放行。插件加载错误不能阻塞监听器就绪。保留有界等待、续约释放、共享 gRPC 流和正文分片约束。无需等待新增认证功能。
-4. Envoy 使用 `models` 访问模型，用 `observer` 连接本地采集服务。两个 Wasm 从 VM 配置的 `upstream_service`、`upstream_port` 获取入口身份，启动时转换成既有 outbound 格式，保持配额和采集归属稳定。Istio 继续按请求读取 `cluster_name`。
+4. Envoy 使用 `models` 访问模型，用 `observer` 连接本地采集服务。两个 Wasm 从 VM 配置的 `service_name`、`service_port` 获取入口身份，启动时转换成既有 outbound 格式，保持配额和采集归属稳定。Istio 继续按请求读取 `cluster_name`。
 
 ### 文件型 EDS
 

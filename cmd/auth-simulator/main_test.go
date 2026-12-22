@@ -17,10 +17,10 @@ func TestSimulator(t *testing.T) {
 	}{
 		{"", decision{Reason: "missing_api_key"}},
 		{"unknown", decision{Reason: "service_not_allowed"}},
-		{"key-high", decision{true, "authorized", "high"}},
-		{"key-high-b", decision{true, "authorized", "high"}},
-		{"key-middle", decision{true, "authorized", "middle"}},
-		{"key-low", decision{true, "authorized", "low"}},
+		{"key-high", decision{"test-high", "Test high", true, "authorized", "high"}},
+		{"key-high-b", decision{"test-high", "Test high", true, "authorized", "high"}},
+		{"key-middle", decision{"test-middle", "Test middle", true, "authorized", "middle"}},
+		{"key-low", decision{"test-low", "Test low", true, "authorized", "low"}},
 	} {
 		req := map[string]string{"method": "POST", "path": "/", "service": "ai/pool"}
 		if tc.key != "" {

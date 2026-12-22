@@ -41,7 +41,7 @@ func usageField(user string, start int64) string {
 func decodeRule(body string) (q.Rule, error) {
 	var rule q.Rule
 	if json.Unmarshal([]byte(body), &rule) != nil || !ValidKeyHash(rule.APIKeyHash) ||
-		upstreamservice.ValidateService(rule.Service, 1) != nil || q.NormalizePeriods(rule.Periods) != nil {
+		!upstreamservice.ValidQuotaService(rule.Service) || q.NormalizePeriods(rule.Periods) != nil {
 		return rule, ErrUnavailable
 	}
 	return rule, nil
@@ -64,7 +64,7 @@ func (s *Store) Now(ctx context.Context) (int64, error) {
 }
 
 func (s *Store) Write(ctx context.Context, rule q.Rule) error {
-	if !ValidKeyHash(rule.APIKeyHash) || upstreamservice.ValidateService(rule.Service, 1) != nil {
+	if !ValidKeyHash(rule.APIKeyHash) || !upstreamservice.ValidQuotaService(rule.Service) {
 		return errors.New("invalid rule identity")
 	}
 	if err := q.NormalizePeriods(rule.Periods); err != nil {
@@ -241,7 +241,7 @@ type Submission struct {
 func (s *Store) Settle(ctx context.Context, submission Submission) (string, error) {
 	c := submission.Charge
 	if submission.ID == "" || submission.StartedMS <= 0 || c.Resolution != "pending_rule" ||
-		!ValidKeyHash(c.APIKeyHash) || upstreamservice.ValidateService(c.Service, 1) != nil ||
+		!ValidKeyHash(c.APIKeyHash) || !upstreamservice.ValidQuotaService(c.Service) ||
 		c.UserID == "" || c.Input < 0 || c.Output < 0 || c.Input > math.MaxInt64-c.Output {
 		return "", ErrUnavailable
 	}

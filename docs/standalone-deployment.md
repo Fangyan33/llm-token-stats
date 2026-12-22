@@ -24,6 +24,7 @@ make package DEPLOY_MODE=envoy PACKAGE_DIR=dist/envoy \
 ```sh
 helm upgrade --install llm-token-stats-common helm/standalone-common-*.tgz -n metering -f "$COMMON_VALUES"
 helm upgrade --install llm-token-stats-pool-default helm/standalone-envoy-*.tgz -n metering \
+  --set-string service_id=svc-001,provider_id=provider-001,provider_name=智能推理平台 \
   --set istio.enabled=false --set auth.enabled=true
 ```
 
@@ -133,9 +134,14 @@ kubectl -n metering port-forward service/llm-token-stats-pool-default 18080:8080
 Envoy 路由引用 `models`，采集插件连接 `observer`。认证、采集和限流插件的 `vm_config.configuration.value` 必须指定同一入口 Service。即使模型在其他命名空间或监听其他端口，也要使用推理池入口的命名空间和端口。
 
 ```yaml
-upstream_service: metering/llm-token-stats-pool-default
-upstream_port: 8080
+service_name: metering/llm-token-stats-pool-default
+service_port: 8080
+service_id: "svc-001"
+provider_id: "provider-001"
+provider_name: "智能推理平台"
 ```
+
+原生清单打包时可同时传入 --service-id、--provider-id、--provider-name。未设置时仅按入口服务名记录，三个附加字段为 NULL。Helm 必须通过 values 填写这三项，删除旧的 service.port。配置 service_lookup.uri 后，Token 规则使用查询返回的 service_name，服务和供应商身份均取自查询结果。
 
 升级时配套更新网关镜像和清单，旧镜像无法识别新的服务身份配置。限流规则使用入口身份 `metering/llm-token-stats-pool-default` 和端口 8080，Token 规则只使用服务名和 Key 摘要。管理端仅监听 Pod 回环地址，可由授权管理员执行 `kubectl -n metering port-forward pod/llm-token-stats-pool-default-0 18081:8081` 后访问 /conn-quotas 和 /token-quotas。默认无规则放行。两个插件依次读取 x-sfe-api-key 和 Authorization，用户头为 x-sfe-user-id。
 

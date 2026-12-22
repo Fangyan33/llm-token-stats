@@ -13,6 +13,7 @@ import (
 )
 
 type config struct {
+	Istio                bool     `json:"istio"`
 	Enabled              bool     `json:"enabled"`
 	Cluster              string   `json:"auth_service_cluster"`
 	Authority            string   `json:"authority"`
@@ -119,8 +120,9 @@ func (d denial) body(reason string) []byte {
 }
 
 type decision struct {
-	allowed      bool
-	reason, tier string
+	allowed                  bool
+	reason, tier             string
+	customerID, customerName string
 }
 
 // Read only exact field names. Duplicate keys and malformed Unicode must
@@ -141,6 +143,16 @@ func parseDecision(data []byte) (decision, bool) {
 			case "false":
 			default:
 				return decision{}, false
+			}
+		case "customer_id", "customer_name":
+			var value string
+			if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != "" {
+				if name == "customer_id" && len(value) <= 128 {
+					d.customerID = value
+				}
+				if name == "customer_name" && len(value) <= 512 {
+					d.customerName = value
+				}
 			}
 		case "reason", "inference_tier":
 			var value string

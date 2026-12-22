@@ -8,6 +8,19 @@ Observer 分别查询服务归属和客户归属。两项功能均已实现，�
 
 接口对接、缓存及响应映射如下。配置和上线见[组件运行说明](../collection-components.md#归属-api-配置与名称查询)。
 
+## 身份来源
+
+两个 URI 独立生效。URI 非空时只使用对应查询结果及有效缓存。查询失败且无可用缓存时，对应字段全部为 NULL，不切换到其他来源。
+
+| 配置 | URI 非空 | URI 为空 |
+| --- | --- | --- |
+| service_lookup | 查询完整 service_id、service_name、provider_id、provider_name，状态 mapped | 独立 Envoy 读取入口 VM 配置，Istio 从 cluster 解析 namespace/name，其余字段为 NULL。成功状态 local |
+| customer_lookup | 查询 customer_id 和 customer_name，状态 mapped | 认证成功、Key 摘要匹配且两个客户字段都有效时使用认证信息，状态 auth。无可用身份时留空 |
+
+独立 Envoy 的 service_name 由 namespace/release 生成，service_port 固定为 8080。Helm 必填 service_id、provider_id、provider_name，即使启用查询也要提供。Istio 默认不安装认证插件，可[单独启用认证](api-key-auth.md#istio-可选认证)。缺少可信来源时客户信息为空。
+
+Counter Service 从 TOKEN_QUOTA_OBSERVER_CONFIG 读取同一份 observer.json，只使用服务查询和部署参数，凭据从 Secret 获取。独立 Helm 和同命名空间部署使用同一个 ConfigMap。跨命名空间部署须在限流命名空间同步 llm-token-stats-observer ConfigMap 及 llm-token-stats-observer-lookups Secret，并同步挂载自定义 CA。原生清单默认只为 Counter 引入 METERING_SERVICE_LOOKUP_TOKEN，自定义 credential_env 时同步修改此 Secret 引用。修改配置或凭据后滚动重启两个服务。Token 检查与扣账各自查询，独立缓存，按 service_name 精确匹配。启用查询前按返回名称准备规则，原入口规则和余额不会自动迁移。
+
 ## 4.2 入口 Host 处理
 
 - 读取网关用于入口路由的 authority，不使用 X-Forwarded-Host、客户端 service/provider 声明、DNS 反查或模型名称补值。
@@ -24,7 +37,7 @@ api_key 来源已确认，由两个 Wasm 各自的 `api_key_header` 有序数组
 - api_key 最大长度初始为 4096 字节，协同校验请求头、wire、Start 帧和总内存上限。解析不修改业务原 Authorization；鉴权服务继续决定业务访问，统计归属解析不代替鉴权。
 - 检查现有 ext_authz 与 Wasm 的顺序以及头改写行为，保证 Wasm 能读取配置的实际 API key 请求头；若上游鉴权会删除它，需要调整集成以保留该受保护输入，不能悄悄改用其他来源。
 - Wasm → Observer 的原始 token 只通过验证过的网格 mTLS/TLS 临时传输，不写入 Kafka、Doris、日志、指标、追踪、错误或磁盘，不打印 Start/wire 消息全文。成功、失败及取消均及时释放引用，可控缓冲尽力清零，不承诺运行时全部副本可擦除。
-- 空 URI 时使用占位实现，不发起远端调用。客户查询未实现或失败时，有效 token 的 api_key_id 仍保留，customer_id、customer_name 和 customer_mapping_version 为 null，identity_status=invalid，保留原始 usage 和已知服务/供应商。身份未知单独记录，事件用量质量仍按采集结果判定。
+- 未配置客户查询时优先使用有效认证身份。客户未知时仍保存合法密钥的 api_key_id，原始用量及已知服务字段不受影响。
 
 ## 4.4 Observer 配置与以后接入的边界
 
@@ -32,7 +45,7 @@ api_key 来源已确认，由两个 Wasm 各自的 `api_key_header` 有序数组
 
 集群名称非空、合法 UTF-8、最多 128 字节；环境枚举仅为 `prd`、`stg`、`dev`。集群/环境缺失或非法仍按固定错误拒绝启动，接口未实现不属于配置错误。
 
-配置片段（空 URI 保持占位；启用时填写完整 HTTP/HTTPS URI 并通过环境变量提供凭据）：
+配置片段（空 URI 使用上述本地来源；启用时填写完整 HTTP/HTTPS URI 并通过环境变量提供凭据）：
 
 ```json
 {
@@ -245,7 +258,7 @@ x-remote-data 为空、凭据无效或传输错误导致认证失败时，使用
 | 429 | error.code=rate_limited | 第三方接口限流 | lookup_rate_limited |
 | 500 / 503 等 5xx | 不依赖正文 | 第三方内部错误或暂不可用 | lookup_unavailable |
 
-HTTP 适配器按以下规则分类；空 URI 占位仍直接返回 lookup_not_implemented：
+HTTP 适配器按以下规则分类；未配置 URI 且无可用本地身份时保留 lookup_not_implemented：
 
 - 仅 HTTP 200、responseCode="000000"、success=true 且 data 内的归属完整有效时为 mapped。不兼容旧扁平成功响应，不增加切换开关。
 - HTTP 200 的外层控制字段缺失或类型错误、未知或旧英文业务码、成功码搭配 success=false、失败码搭配 success=true、成功 data 缺失/null/无效、失败 data 非 null，均为 lookup_invalid_response。归属 ID/名称的既有类型、非空、UTF-8 和长度检查继续生效，不采纳部分结果。

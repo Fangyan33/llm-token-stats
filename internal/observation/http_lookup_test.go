@@ -40,7 +40,7 @@ func TestHTTPBusinessErrorsPreserveOtherIdentity(t *testing.T) {
 					json.NewEncoder(w).Encode(map[string]any{"responseCode": "000000", "responseMsg": "查询成功", "success": true, "data": data})
 				}))
 				defer directory.Close()
-				s := &Server{Cfg: config.Observer{ClusterName: "cluster-a", DeploymentEnvironment: "stg"}, Health: &health.State{}}
+				s := &Server{Cfg: config.Observer{ServiceLookup: config.Lookup{URI: "http://service.test"}, CustomerLookup: config.Lookup{URI: "http://customer.test"}, ClusterName: "cluster-a", DeploymentEnvironment: "stg"}, Health: &health.State{}}
 				var err error
 				s.ServiceResolver, err = identitylookup.NewService(config.Lookup{URI: directory.URL + "/service", CredentialEnv: "HTTP_SNAPSHOT_CREDENTIAL"})
 				if err != nil {
@@ -97,7 +97,7 @@ func TestBlockedLogsReleaseTokensAndLookupAdmission(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"responseCode": "000000", "responseMsg": "查询成功", "success": true, "data": data})
 	}))
 	defer directory.Close()
-	s := &Server{Cfg: config.Observer{ClusterName: "cluster-a", DeploymentEnvironment: "stg", LookupConcurrency: 1, LookupTimeoutMS: 500}, Health: &health.State{}}
+	s := &Server{Cfg: config.Observer{ServiceLookup: config.Lookup{URI: "http://service.test"}, CustomerLookup: config.Lookup{URI: "http://customer.test"}, ClusterName: "cluster-a", DeploymentEnvironment: "stg", LookupConcurrency: 1, LookupTimeoutMS: 500}, Health: &health.State{}}
 	disableLookupCache(s)
 	var err error
 	s.ServiceResolver, err = identitylookup.NewService(config.Lookup{URI: directory.URL + "/service", CredentialEnv: "HTTP_LOG_BACKPRESSURE_CREDENTIAL"})

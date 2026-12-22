@@ -21,6 +21,10 @@ def pool_settings(args):
     name = 'llm-token-stats-pool-' + (args.pool_name or 'default')
     if len(name) > 50 or not 1 <= args.model_port <= 65535 or args.replicas < 1:
         raise ValueError('池名最多 29 字符，端口范围 1–65535，副本数必须为正数')
+    identity = (args.service_id, args.provider_id, args.provider_name)
+    if any(identity) and any(not v.strip() or len(v.encode()) > size
+                             for v, size in zip(identity, (128, 128, 512))):
+        raise ValueError('原生清单的 --service-id、--provider-id、--provider-name 应同时设置，分别最多 128、128、512 字节')
     pairs = args.model_label or [('inference-pool', args.pool_name or 'default')]
     labels = dict(pairs)
     if len(labels) != len(pairs) or any(not value for value in labels.values()):
@@ -82,7 +86,8 @@ def envoy_files(args, name, observer):
             'acquire_path': '/acquire', 'release_path': '/release', 'renew_path': '/renew'}},
         error_response={'status_code': 429, 'message': 'Concurrent request limit exceeded'})
     # Quotas are keyed by the entry Service, independent of model membership.
-    identity = {'upstream_service': f'{args.namespace}/{name}', 'upstream_port': ENTRY_PORT}
+    identity = {'service_name': f'{args.namespace}/{name}', 'service_port': ENTRY_PORT,
+                'service_id': args.service_id, 'provider_id': args.provider_id, 'provider_name': args.provider_name}
     filters, files = [], {}
     for plugin, root, filename, config in (
             ('rate-limiter-wasm', 'rate-limiter-root', 'rate-limiter-plugin.wasm',
@@ -161,7 +166,11 @@ def resources(args, images, workload, config, labels):
              'readinessProbe': {'tcpSocket': {'port': 8080}, 'periodSeconds': 2},
              'volumeMounts': [{'name': 'gateway', 'mountPath': CONFIG, 'readOnly': True}]}
     counter = {'name': COUNTER, 'image': images[COUNTER], 'imagePullPolicy': 'IfNotPresent',
-               'env': [{'name': 'PORT', 'value': '8081'},
+               'env': [{'name': 'METERING_SERVICE_LOOKUP_TOKEN', 'valueFrom': {'secretKeyRef': {
+                           'name': 'llm-token-stats-observer-lookups', 'key': 'METERING_SERVICE_LOOKUP_TOKEN', 'optional': True}}},
+                       {'name': 'TOKEN_QUOTA_OBSERVER_CONFIG', 'valueFrom': {'configMapKeyRef': {
+                           'name': 'llm-token-stats-observer', 'key': 'observer.json'}}},
+                       {'name': 'PORT', 'value': '8081'},
                        {'name': 'COUNTER_LISTEN_HOST', 'value': '127.0.0.1'},
                        {'name': 'REDIS_ADDR', 'value': 'rate-limiter-redis:6379'},
                        {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {

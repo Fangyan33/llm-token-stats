@@ -27,7 +27,7 @@
 
 当前已删除 application_id。Wasm 按 `api_key_header` 有序候选提取临时 api_key（Authorization 剥离 Bearer 前缀，其他头取原值；缺省或空配置不提取），并发送入口 authority；Observer 使用配置的 cluster_name/deployment_environment，分别通过服务和客户查询接口取得归属。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Doris 直写或 Kafka 链路写入 Doris 独立列及 event_json。占位或失败侧的查询结果为 null，独立计算的密钥摘要仍保留，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。 [归属接口规格](spec/identity-lookup.md)定义 HTTP 对接和名称保存边界。
 
-两个接口均可通过 HTTP 或 HTTPS 发送 POST 请求，请求体使用 JSON，认证头为 x-remote-data。未配置 URI 时不发起查询，返回 lookup_not_implemented。
+两个接口均可通过 HTTP 或 HTTPS 发送 POST 请求，请求体使用 JSON，认证头为 x-remote-data。未配置 URI 时，服务取自 Wasm 配置或 Istio 路由（local），客户取自可信认证结果（auth）。无来源时保留 NULL。
 
 Observer 从配置读取部署环境（prd、stg 或 dev），在资源限额内异步查询 ID 和名称。service_name、provider_name、customer_name 在两种投递模式下都会写入 Doris 的独立列和 event_json。
 
@@ -181,7 +181,7 @@ Kafka、Doris 数据保存在命名卷中；不要用 `down -v` 清理需要保�
 
 Observer 环境仅接受 `prd`、`stg`、`dev`。分别设置 `observer.service_lookup.uri` 和 `observer.customer_lookup.uri` 为完整 HTTP/HTTPS 端点；每项通过 `credential_env` 指定提供 `x-remote-data` 值的环境变量，默认示例分别为 `METERING_SERVICE_LOOKUP_TOKEN`、`METERING_CUSTOMER_LOOKUP_TOKEN`。
 
-URI 为空时不要求凭据并继续占位；非空但凭据缺失时启动报固定配置错误。HTTPS 私有 CA 可通过各项 `ca_file` 指定挂载文件，证书验证始终启用。Kubernetes 模板可从可选 Secret `llm-token-stats-observer-lookups` 注入同名环境变量，Compose 从启动环境传入，均不提交真实凭据。
+URI 为空时不要求查询凭据，改用本地服务身份或认证客户身份；非空但凭据缺失时启动报固定配置错误。HTTPS 私有 CA 可通过各项 `ca_file` 指定挂载文件，证书验证始终启用。Kubernetes 模板可从可选 Secret `llm-token-stats-observer-lookups` 注入同名环境变量，Compose 从启动环境传入，均不提交真实凭据。
 
 `credential_env` 只能填写环境变量名，不能直接填写密钥。服务查询应设置 `"credential_env": "METERING_SERVICE_LOOKUP_TOKEN"`，将真实密钥放入 `llm-token-stats-observer-lookups` Secret 的 `METERING_SERVICE_LOOKUP_TOKEN` 键；Observer StatefulSet 已通过 `envFrom` 注入该 Secret。
 
@@ -239,7 +239,7 @@ HTTP 不读取 `ca_file`，传输保护由部署链路提供；HTTPS 使用镜�
 
 `requests`、`request_statistics`、`event_details` 和 `usage_effective` 可直接查询名称；同一请求名称不一致按冲突隔离。
 
-同一 ID 的名称不可修改，名称不参与稳定身份摘要或日/月汇总分组；`usage_daily_mv` 和 `usage_monthly_mv` 按 `MAX` 带出三个名称，未知保持 NULL。明细保留期内可按请求 ID 查询：
+日/月汇总同时按客户、服务、供应商的 ID 和名称分组。同名不同 ID、同 ID 不同名称分别统计。
 
 ```sql
 SELECT observation_id, service_id, service_name,
@@ -531,7 +531,7 @@ G0–G5 仍须独立完成：私有镜像/真实 Auth、HTTP2 慢上传与断开
 
 Observer 必填 cluster_name、deployment_environment，service_lookup/customer_lookup 各有可空 uri。
 
-非空 URI 使用 HTTP/HTTPS 和独立 x-remote-data 凭据，空 URI 使用 lookup_not_implemented 占位；未启用接口时不要求第三方 Secret。
+非空 URI 使用 HTTP/HTTPS 和独立 x-remote-data 凭据，空 URI 采用[本地来源](spec/identity-lookup.md#身份来源)；未启用接口时不要求第三方 Secret。
 
 Wasm 先按 Host 筛选，非法 Host 不建立观察；invalid_host 仍为历史诊断契约保留。两事件复用快照，客户失败使 identity_status=invalid，但不单独影响 usage_eligible；用量资格由观察完整度、用量状态和质量异常决定。客户/API Key 报表仍需过滤未知归属。
 

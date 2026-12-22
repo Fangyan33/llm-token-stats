@@ -14,6 +14,23 @@ from yaml_block import yaml_block
 
 
 class WasmDistributionTests(unittest.TestCase):
+    def test_optional_istio_auth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory) / 'auth.wasm'
+            artifact.write_bytes(bytes.fromhex('0061736d01000000'))
+            output = Path(directory) / 'auth.yaml'
+            cmd = [sys.executable, str(ROOT / 'scripts/render_gateway_filter.py'), '--auth',
+                   '--wasm-file', str(artifact), '--wasm-cluster', 'download',
+                   '--wasm-url', 'http://download/auth.wasm', '--output', str(output)]
+            subprocess.run(cmd, check=True, capture_output=True)
+            self.assertNotIn('EXTENSION_CONFIG', output.read_text())
+            subprocess.run(cmd + ['--enable'], check=True, capture_output=True)
+            doc = decode_yaml(output.read_text())
+            self.assertEqual(doc['metadata']['name'], 'llm-token-stats-auth-wasm')
+            self.assertLess(doc['spec']['priority'], 0)
+            self.assertTrue(plugin_config(doc)['istio'])
+            self.assertTrue(plugin_config(doc)['enabled'])
+
     def test_rendered_filter_uses_exact_artifact_and_workload_labels(self):
         with tempfile.TemporaryDirectory() as directory:
             artifact = Path(directory) / 'plugin.wasm'

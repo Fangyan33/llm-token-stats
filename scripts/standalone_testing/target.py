@@ -63,7 +63,7 @@ class Target(Cluster):
         status = sts['status']
         check(self.pods and status.get('readyReplicas') == len(self.pods) and
               status['currentRevision'] == status['updateRevision'] and
-              self.port == self.values['service']['port'], '副本或 Service 未就绪')
+              self.port == 8080, '副本或 Service 未就绪')
         self.images = {c['name']: c['image'] for c in sts['spec']['template']['spec']['containers']}
         check({'envoy', 'observer', 'counter-service', 'discovery'} <= self.images.keys(), '组件缺失')
         for pod in self.pods:

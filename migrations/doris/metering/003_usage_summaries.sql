@@ -18,21 +18,21 @@ CREATE VIEW IF NOT EXISTS metering.request_statistics (
     started_count COMMENT '同一天内同一观察 ID 对应的不同开始时间数。大于 1 表示时间冲突',
     identity_count COMMENT '同一天内同一观察 ID 对应的不同快照数。按归属、部署和用户信息等 17 项比较，大于 1 表示冲突',
     name_count COMMENT '同一请求对应的不同名称组合数。大于 1 表示名称冲突',
-    customer_id COMMENT '客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要',
-    provider_id COMMENT '服务接口返回的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游',
+    customer_id COMMENT '客户查询或认证返回的客户 ID，未知为 NULL，不影响密钥摘要',
+    provider_id COMMENT '服务查询或独立网关提供的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游',
     api_key_id COMMENT '有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID',
-    service_id COMMENT '服务接口返回的服务 ID。未配置查询或查询失败时为 NULL，不填默认值',
+    service_id COMMENT '服务查询或独立网关提供的服务 ID，未知时为 NULL',
     service_name COMMENT '请求发生时的服务名称，未知时为 NULL。后续更名不影响历史记录',
     provider_name COMMENT '请求发生时的供应商名称，未知时为 NULL。后续更名不影响历史记录',
     customer_name COMMENT '请求发生时的客户名称，未知时为 NULL。后续更名不影响历史记录',
     cluster_name COMMENT 'Observer 配置中的集群名，业务请求无法覆盖',
     deployment_environment COMMENT 'Observer 配置中的部署环境，取值为 prd、stg 或 dev',
     request_host COMMENT '入口 DNS 域名。转为小写并去掉端口和末尾的点，格式无效时为 NULL',
-    mapping_status COMMENT '服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询',
-    mapping_version COMMENT '服务查询成功后，按 Host、集群、环境、服务和供应商信息计算的 SHA-256 摘要。未知时为 NULL',
-    customer_mapping_status COMMENT '客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询',
-    customer_mapping_version COMMENT '客户查询成功后，按部署环境信息、API Key ID 和客户信息计算的 SHA-256 摘要。未知时为 NULL',
-    identity_status COMMENT '客户信息完整且查询成功时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果',
+    mapping_status COMMENT '服务解析状态：local、mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值',
+    mapping_version COMMENT '按来源、集群、环境及服务归属计算的 SHA-256 摘要。未知时为 NULL',
+    customer_mapping_status COMMENT '客户解析状态：auth、mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值',
+    customer_mapping_version COMMENT '按客户来源、部署环境、密钥摘要和客户 ID 计算的 SHA-256 摘要。未知时为 NULL',
+    identity_status COMMENT '密钥摘要和客户信息完整时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果',
     request_model COMMENT '从请求正文提取的模型名或 ID，缺失或无效时为 NULL',
     response_model COMMENT '服务在响应中返回的模型名或 ID，可能与请求模型不同。缺失或无效时为 NULL',
     usage_eligible COMMENT '采集端的用量质量标记。1 表示通过检查，0 表示未通过。日、月汇总和计费各有独立的判断规则',
@@ -95,8 +95,8 @@ FROM (
 ) a
 LEFT JOIN metering.request_conflict_ids c ON a.observation_id = c.observation_id;
 
--- 日用量物化视图：按请求日期及九个维度汇总有效响应记录数与 token 用量。
--- 同一 ID 的名称固定，因此用 MAX 读取三个名称字段，不按名称分组。名称全部未知时返回 NULL。
+-- 日用量物化视图：按请求日期及十二个维度汇总有效响应记录数与 token 用量。
+-- 服务、供应商、客户的 ID 和名称分别参与分组。
 -- usage-worker 只刷新已结束的日期。整体统计包含归属未知的请求，客户和 API Key 报表需排除对应 ID 未知的记录。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
     request_date COMMENT '按北京时间计算的请求日期',
@@ -107,9 +107,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_daily_mv (
     provider_id COMMENT '供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量',
     api_key_id COMMENT '稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录',
     service_id COMMENT '服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量',
-    service_name COMMENT '分组内的服务名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
-    customer_name COMMENT '分组内的供应商名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
-    provider_name COMMENT '分组内的客户名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
+    service_name COMMENT '服务名称，与 ID 一起参与分组，未知时为 NULL',
+    customer_name COMMENT '客户名称，与 ID 一起参与分组，未知时为 NULL',
+    provider_name COMMENT '供应商名称，与 ID 一起参与分组，未知时为 NULL',
     model COMMENT '响应模型，缺失为 NULL',
     usage_source COMMENT '响应输入和输出 token 的来源，当前契约为 reported',
     usage_record_count COMMENT '参与汇总的有效响应记录数',
@@ -135,7 +135,7 @@ PROPERTIES (
     "refresh_partition_num" = "1"
 ) AS
 SELECT request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
-       MAX(service_name) AS service_name, MAX(customer_name) AS customer_name, MAX(provider_name) AS provider_name,
+       service_name, customer_name, provider_name,
        response_model AS model,
        input_tokens_source AS usage_source,
        COUNT(*) AS usage_record_count,
@@ -151,10 +151,10 @@ SELECT request_date, cluster_name, deployment_environment, user_id, customer_id,
        COUNT(reasoning_tokens) AS reasoning_known_requests,
        COUNT(reported_total_tokens) AS reported_total_known_requests
 FROM metering.usage_effective
-GROUP BY request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, response_model, input_tokens_source;
+GROUP BY request_date, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, service_name, customer_name, provider_name, response_model, input_tokens_source;
 
--- 月用量嵌套物化视图：直接按自然月及相同九个维度累加日物化视图的指标，不重新扫描原始事件。
--- 与日统计一样，用 MAX 读取三个名称字段，不按名称分组。
+-- 月用量嵌套物化视图：直接按自然月及相同十二个维度累加日物化视图的指标，不重新扫描原始事件。
+-- 月统计保留日统计的全部分组维度。
 -- 由 usage-worker 在相关日统计成功后刷新，当前月累计到昨日；全未知用量保持 NULL，已知零保持 0。
 CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
     request_month COMMENT '统计月份的第一天，按北京时间计算',
@@ -165,9 +165,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_monthly_mv (
     provider_id COMMENT '供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量',
     api_key_id COMMENT '稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录',
     service_id COMMENT '服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量',
-    service_name COMMENT '分组内的服务名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
-    customer_name COMMENT '分组内的供应商名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
-    provider_name COMMENT '分组内的客户名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL',
+    service_name COMMENT '服务名称，与 ID 一起参与分组，未知时为 NULL',
+    customer_name COMMENT '客户名称，与 ID 一起参与分组，未知时为 NULL',
+    provider_name COMMENT '供应商名称，与 ID 一起参与分组，未知时为 NULL',
     model COMMENT '响应模型，缺失为 NULL',
     usage_source COMMENT '响应输入和输出 token 的来源，当前契约为 reported',
     usage_record_count COMMENT '参与汇总的有效响应记录数',
@@ -193,7 +193,7 @@ PROPERTIES (
     "refresh_partition_num" = "1"
 ) AS
 SELECT DATE_TRUNC(request_date, 'month') AS request_month, cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id,
-       MAX(service_name) AS service_name, MAX(customer_name) AS customer_name, MAX(provider_name) AS provider_name,
+       service_name, customer_name, provider_name,
        model, usage_source,
        SUM(usage_record_count) AS usage_record_count,
        SUM(input_tokens) AS input_tokens,
@@ -208,7 +208,7 @@ SELECT DATE_TRUNC(request_date, 'month') AS request_month, cluster_name, deploym
        SUM(reasoning_known_requests) AS reasoning_known_requests,
        SUM(reported_total_known_requests) AS reported_total_known_requests
 FROM metering.usage_daily_mv
-GROUP BY DATE_TRUNC(request_date, 'month'), cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, model, usage_source;
+GROUP BY DATE_TRUNC(request_date, 'month'), cluster_name, deployment_environment, user_id, customer_id, provider_id, api_key_id, service_id, service_name, customer_name, provider_name, model, usage_source;
 
 CREATE TABLE IF NOT EXISTS metering.summary_mv_refresh_runs (
     period_type VARCHAR(8) NOT NULL COMMENT '统计周期，DAY 表示日，MONTH 表示月',

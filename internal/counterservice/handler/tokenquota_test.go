@@ -3,10 +3,13 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"github.com/Fangyan33/llm-token-stats/internal/config"
+	"github.com/Fangyan33/llm-token-stats/internal/observation"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,4 +99,48 @@ func TestTokenQuotaManagementAndCheck(t *testing.T) {
 	require.JSONEq(t, `{"status":"deleted"}`, r.Body.String())
 	require.Equal(t, 404, call("GET", path, "").Code)
 	require.Equal(t, 404, call("POST", "/token-quota/reset", usage).Code)
+}
+
+func TestTokenQuotaServiceLookup(t *testing.T) {
+	t.Setenv("TEST_SERVICE_TOKEN", "synthetic")
+	var calls atomic.Int32
+	directory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var in map[string]string
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in["request_host"] != "model.test" || in["cluster_name"] != "cluster" || in["deployment_environment"] != "dev" {
+			w.WriteHeader(503)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"responseCode":"000000","responseMsg":"ok","success":true,"data":{"service_id":"id","service_name":"single","provider_id":"p","provider_name":"name"}}`))
+	}))
+	defer directory.Close()
+	lookup, err := observation.TokenServiceLookup(config.Observer{ClusterName: "cluster", DeploymentEnvironment: "dev", ServiceLookup: config.Lookup{URI: directory.URL, CredentialEnv: "TEST_SERVICE_TOKEN"}})
+	require.NoError(t, err)
+	memory := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: memory.Addr()})
+	defer client.Close()
+	store := tokenquota.NewStore(client, "test:")
+	mux := http.NewServeMux()
+	RegisterTokenQuotaWithLookup(mux, store, "cluster.local", lookup)
+	hash := credentials.HashAPIKey([]byte("test"))
+	for _, key := range []string{"single", "ai/original"} {
+		require.NoError(t, store.Write(t.Context(), q.Rule{Service: key, APIKeyHash: hash, Enabled: true, Periods: []q.Period{{MaxTokens: 0}}}))
+	}
+	for _, host := range []string{"model.test", "model.test", "failed.test", ""} {
+		raw, _ := json.Marshal(q.CheckRequest{RequestHost: host, APIKeyHash: hash, UserID: "alice", UpstreamCluster: "outbound|8080||original.ai.svc.cluster.local", StartedMS: time.Now().UnixMilli()})
+		r := httptest.NewRequest("POST", q.CheckPath, strings.NewReader(string(raw)))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		require.Equal(t, 200, w.Code)
+		var decision q.Decision
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &decision))
+		if host == "model.test" {
+			require.Equal(t, q.Exhausted, decision.Decision)
+		} else {
+			require.Equal(t, q.Allow, decision.Decision)
+		}
+	}
+	require.Equal(t, int32(2), calls.Load())
 }

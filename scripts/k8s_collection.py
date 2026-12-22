@@ -148,9 +148,10 @@ def validate_events(results, rows, gateway_instance_id, producer_ids, topic, api
         require(len({row[11] for row in matches}) == 1
                 and matches[0][11] in ('synthetic-model-route', 'unknown'),
                 '事件必须记录真实 HTTP 路由名或 unknown，且请求内保持不变')
-        require(all(row[12:16] == ['NULL', 'NULL', api_key_id, 'NULL'] and row[16:18] == ['lookup_not_implemented'] * 2
-                    and row[19:21] == ['stg', 'wasm-verify.local'] and row[21:23] == ['NULL'] * 2
-                    for row in matches), '占位归属、上下文或版本错误')
+        require(all(row[12:16] == ['NULL', 'NULL', api_key_id, 'NULL'] and row[16:18] == ['local', 'lookup_not_implemented']
+                    and row[19:21] == ['stg', 'wasm-verify.local'] and re.fullmatch('[0-9a-f]{64}', row[21])
+                    and row[22] == 'NULL' and row[24] == gateway_instance_id.split('/')[0] + '/llm-token-stats-collection-fixture'
+                    for row in matches), 'Istio 服务归属、上下文或版本错误')
         usage = next(row for row in matches if row[1] == 'usage_observed')
         require(usage[6] == 'complete', '观察结果不完整')
         expected = ['unknown', 'NULL', 'NULL'] if result['scenario'] == 'unknown' else ['known', '10', '4']
@@ -517,7 +518,7 @@ class Harness:
         sql = ('SELECT logical_request_id,event_type,observation_id,usage_status,input_tokens,output_tokens,'
                'observation_status,usage_eligible,gateway_instance_id,producer_id,kafka_topic,route_name,'
                'service_id,provider_id,api_key_id,customer_id,mapping_status,customer_mapping_status,'
-               'cluster_name,deployment_environment,request_host,mapping_version,customer_mapping_version,x_request_id '
+               'cluster_name,deployment_environment,request_host,mapping_version,customer_mapping_version,x_request_id,service_name '
                'FROM metering.events_raw WHERE logical_request_id IN (' + ids + ') ORDER BY logical_request_id,event_type;')
 
         def events():

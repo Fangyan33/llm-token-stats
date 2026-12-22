@@ -4,8 +4,10 @@ image:
   repository: llm-token-stats-envoy
   tag: "fe651c68f0db"
   pull_policy: IfNotPresent
-service:
-  port: 8080
+# 必填，入口名称由命名空间与 Release 名组成，入口端口固定为 8080。
+service_id: ""
+provider_id: ""
+provider_name: ""
 istio:
   enabled: true
   # 空列表默认使用 <release>.<namespace>.paic.com.cn

@@ -12,7 +12,7 @@
 
 事件已移除应用维度。Observer 分别查询服务和客户归属。两个接口均可通过 HTTP 或 HTTPS 发送 POST 请求，请求体使用 JSON，认证头为 x-remote-data。
 
-未配置 URI 时不发起查询，返回 lookup_not_implemented。Observer 从配置读取部署环境（prd、stg 或 dev），在资源限额内异步查询 ID 和名称。
+未配置 URI 时，服务取自 Wasm 配置或 Istio 路由（local），客户取自可信认证结果（auth）。无来源时保留 NULL。Observer 从配置读取部署环境（prd、stg 或 dev），在资源限额内异步查询 ID 和名称。
 
 service_name、provider_name、customer_name 在两种投递模式下都会写入 Doris 的独立列和 event_json。如果某个接口未配置或查询失败，对应的 ID、名称和版本为 null，历史记录不再补写。
 
@@ -111,12 +111,12 @@ UUIDv4 不包含时间。`request_started_at_ms` 仍由网关观察并作为事�
 | `request_host` | 字符串 / 是 | 规范入口 DNS 域名；非法输入为 null，不保存 URL/query。 |
 | `cluster_name` | 字符串 / 否 | Observer 配置的固定集群名称，客户端不可覆盖。 |
 | `deployment_environment` | 字符串 / 否 | Observer 固定 prd/stg/dev。 |
-| `provider_id` | 字符串 / 是 | 服务接口返回的供应商归属；未实现或失败为 null。 |
-| `mapping_status` / `customer_mapping_status` | 字符串 / 否 | 两类查询各自的固定状态；成功为 mapped，空 URI 为 lookup_not_implemented，非法输入为 invalid_host/invalid_api_key，HTTP 故障按归属接口契约分类。 |
+| `provider_id` | 字符串 / 是 | 服务查询或独立网关配置提供的供应商 ID，未知时为 null。 |
+| `mapping_status` / `customer_mapping_status` | 字符串 / 否 | 查询成功为 mapped，入口服务解析成功为 local，认证客户为 auth。其他状态见[归属规格](spec/identity-lookup.md)。 |
 | `mapping_version` / `customer_mapping_version` | 字符串 / 是 | 成功结果的规范 SHA-256 摘要；未知时为 null。 |
-| `service_id` | 字符串 / 是 | Observer 按 request_host + 固定集群/环境查询服务；占位或失败为 null，不填默认服务。 |
+| `service_id` | 字符串 / 是 | 服务查询或独立网关配置提供的 ID，未知时为 null。 |
 | `api_key_id` | 字符串 / 是 | 有效密钥的 SHA-256 摘要（64 位小写十六进制），缺失或非法时为 null。历史事件可能为客户接口返回的 ID。 |
-| `customer_id` | 字符串 / 是 | 客户查询返回的 ID。查询未配置或失败时为 null，仍保留有效密钥的摘要。 |
+| `customer_id` | 字符串 / 是 | 客户查询或认证成功响应提供的客户 ID，未知时为 null。 |
 | `service_name` | 字符串 / 是 | 请求发生时的服务名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |
 | `provider_name` | 字符串 / 是 | 请求发生时的供应商名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |
 | `customer_name` | 字符串 / 是 | 请求发生时的客户名称快照，非空合法 UTF-8、最多 512 字节；对应解析失败为 null。两类事件一致，重命名不覆盖历史。 |

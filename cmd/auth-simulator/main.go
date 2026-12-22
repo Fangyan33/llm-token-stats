@@ -23,9 +23,11 @@ var tiers = func() map[string]string {
 }()
 
 type decision struct {
-	Allowed bool   `json:"allowed"`
-	Reason  string `json:"reason"`
-	Tier    string `json:"inference_tier,omitempty"`
+	CustomerID   string `json:"customer_id,omitempty"`
+	CustomerName string `json:"customer_name,omitempty"`
+	Allowed      bool   `json:"allowed"`
+	Reason       string `json:"reason"`
+	Tier         string `json:"inference_tier,omitempty"`
 }
 
 func handler() http.Handler {
@@ -47,7 +49,7 @@ func handler() http.Handler {
 		if req.Hash == "" {
 			d.Reason = "missing_api_key"
 		} else if tier, ok := tiers[req.Hash]; ok {
-			d = decision{Allowed: true, Reason: "authorized", Tier: tier}
+			d = decision{Allowed: true, Reason: "authorized", Tier: tier, CustomerID: "test-" + tier, CustomerName: "Test " + tier}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(d)

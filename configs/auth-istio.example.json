@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "istio": true,
+  "auth_service_cluster": "outbound|8080||llm-token-stats-auth-service.gateway.svc.cluster.local",
+  "authority": "llm-token-stats-auth-service.gateway.svc.cluster.local",
+  "timeout_ms": 100,
+  "api_key_header": ["Authorization"],
+  "user_id_header": ["x-sfe-user-id"],
+  "log_level": "info"
+}

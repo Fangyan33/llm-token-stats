@@ -162,12 +162,12 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (ac
 	}
 	if cluster == "" {
 		raw, err := proxywasm.GetProperty([]string{"cluster_name"})
-		if err != nil {
-			return types.ActionContinue
+		if err == nil && len(raw) <= 1024 {
+			cluster = string(raw)
 		}
-		cluster = string(raw)
 	}
-	if len(cluster) == 0 || len(cluster) > 1024 {
+	// A Host lookup can resolve Token quotas even without a route cluster.
+	if cluster == "" && !h.root.cfg.TokenQuota.Enabled {
 		return types.ActionContinue
 	}
 
@@ -180,7 +180,7 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) (ac
 	clear(key)
 
 	h.distributedAPIKey = apiKey
-	if h.root.cfg.TokenQuota.Enabled && apiKey != "" && h.dispatchToken(cluster, apiKey) {
+	if h.root.cfg.TokenQuota.Enabled && apiKey != "" && h.dispatchToken(cluster, apiKey, requesthost.Normalize(authority)) {
 		return types.ActionPause
 	}
 	return h.continueConcurrent(cluster)

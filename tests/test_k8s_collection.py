@@ -149,7 +149,7 @@ class KubernetesCollectionTests(unittest.TestCase):
                 ['request', 'usage_observed', 'logical', 'unknown', 'NULL', 'NULL',
                  'complete', '0', 'gateway-test/gateway-pod', 'observer-pod-uid', 'test-topic', 'synthetic-model-route']]
         for row in rows:
-            row.extend(['NULL', 'NULL', 'a' * 64, 'NULL'] + ['lookup_not_implemented'] * 2 + ['kind','stg','wasm-verify.local','NULL','NULL','gateway-visible-id'])
+            row.extend(['NULL', 'NULL', 'a' * 64, 'NULL'] + ['local', 'lookup_not_implemented'] + ['kind','stg','wasm-verify.local','b' * 64,'NULL','gateway-visible-id','gateway-test/llm-token-stats-collection-fixture'])
         checked = copy.deepcopy(results)
         k8s.validate_events(checked, rows, 'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic', 'a' * 64)
         self.assertEqual(checked[0]['x_request_id'], 'gateway-visible-id')
@@ -163,7 +163,7 @@ class KubernetesCollectionTests(unittest.TestCase):
         known[1][7] = '1'
         k8s.validate_events([{'scenario': 'json', 'logical_request_id': 'request'}], known,
                             'gateway-test/gateway-pod', {'observer-pod-uid'}, 'test-topic', 'a' * 64)
-        for column, value in ((14, 'NULL'), (9, 'compose-observer'), (10, 'llm-metering-events'), (4, '0'), (11, '*'), (11, 'llm-chat')):
+        for column, value in ((24, 'incorrect'), (14, 'NULL'), (9, 'compose-observer'), (10, 'llm-metering-events'), (4, '0'), (11, '*'), (11, 'llm-chat')):
             invalid = copy.deepcopy(rows)
             invalid[1][column] = value
             with self.assertRaises(RuntimeError):

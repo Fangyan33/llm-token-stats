@@ -18,6 +18,7 @@ const (
 )
 
 type CheckRequest struct {
+	RequestHost     string `json:"request_host,omitempty"`
 	APIKeyHash      string `json:"api_key_hash"`
 	UserID          string `json:"user_id,omitempty"`
 	UpstreamCluster string `json:"upstream_cluster"`

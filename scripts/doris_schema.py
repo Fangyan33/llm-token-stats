@@ -65,16 +65,16 @@ NOTES = {
                            '按日期和 observation_id 合并开始与结果事件，保留未知归属。输入和输出 token 及其来源均取结果事件。'
                            'statistics_usage_eligible 和 has_conflict 用于请求诊断。'
                            '当前日汇总通过 usage_effective 按持久冲突标记排除响应。'),
-    'usage_daily_mv': ('usage-worker 显式刷新', '日统计查询、usage_monthly_mv', '北京时间日期加九个统计维度',
+    'usage_daily_mv': ('usage-worker 显式刷新', '日统计查询、usage_monthly_mv', '北京时间日期加十二个统计维度',
                        '按 request_date 日分区，按 customer_id、api_key_id、service_id 分 8 桶，保留前 12 个完整北京时间月加当月',
                        '已实现，生产验收待完成',
                        '仅刷新已结束日期。每条 usage_effective 记录为 usage_record_count 贡献 1，只有开始事件或缺失有效用量时不生成分组。'
-                       'model 取 response_model，缺失为 NULL。usage_source 取 input_tokens_source。三个名称按 MAX 带出，未知保持 NULL。'
+                       'model 取 response_model，缺失为 NULL。usage_source 取 input_tokens_source。三个名称均参与分组，未知保持 NULL。'
                        '公共统计含未知客户。客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。'),
-    'usage_monthly_mv': ('usage-worker 在日成功后刷新', '月统计查询', '北京时间月首加九个统计维度',
+    'usage_monthly_mv': ('usage-worker 在日成功后刷新', '月统计查询', '北京时间月首加十二个统计维度',
                          '按 request_month 自然月分区，按 customer_id、api_key_id、service_id 分 8 桶，随日视图同步过期',
                          '已实现，生产验收待完成',
-                         '按月首和相同九个维度累加日物化视图的指标，当前月累计到昨日。三个名称从日结果按 MAX 带出，全部未知仍为 NULL。'),
+                         '按月首和相同十二个维度累加日物化视图的指标，当前月累计到昨日。三个名称与对应 ID 一起参与分组。'),
     'summary_mv_refresh_runs': ('usage-worker', '任务恢复及通知确认', '统计期加刷新 UUID', '按 period_type 分 4 桶，独立于原始分区保留', '已实现', '提交前持久化恢复信息，成功须匹配 Doris 任务 ID 及完成分区。'),
     'summary_mv_refresh_inputs': ('usage-worker', '通知确认', '日期加刷新 UUID 加通知 ID', '按 stat_date 分 4 桶，独立于原始分区保留', '已实现', '仅当任务状态为 SUCCEEDED 时，才确认该任务读取的通知。新通知留给下轮。'),
     'summary_mv_refresh_state': ('usage-worker', '查询覆盖和任务状态', '统计期', '按 period_type 分 4 桶，保留最新成功版本、覆盖范围和月依赖的日版本', '已实现', '分别记录覆盖缺口、待生成、过期和刷新成功的空结果。空结果表示该期没有有效用量记录。')
@@ -305,6 +305,7 @@ def document(relations, live):
                 '存量库按已有结构选择升级脚本。执行前将 SQL 渲染到目标库，具体顺序和核验步骤见[数据库初始化](../deploy/doris/README.md)。', '',
                 '- 启用 Observer 直写时，执行 [004_observer_direct.sql](../migrations/doris/upgrades/004_observer_direct.sql)，确认 Observer 来源列已添加且 Kafka 坐标允许 NULL。',
                 '- 更新有效用量视图和日/月汇总时，先暂停 usage-worker，等待在途刷新结束并处理未决任务。依次执行 [005_usage_effective.sql](../migrations/doris/upgrades/005_usage_effective.sql) 和 [006_usage_summaries.sql](../migrations/doris/upgrades/006_usage_summaries.sql)。006 重建日/月物化视图并清空刷新覆盖状态，原始事件、通知和刷新审计继续保留。新版 Worker 从在线原始分区重算汇总。',
+                '- 升级到名称与 ID 联合分组时，暂停 usage-worker 并等待在途任务结束，执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)，再启动新版 Worker 从在线原始分区重算。', '',
                 '- 启用请求正文字段采集时，执行 [007_request_body_column.sql](../migrations/doris/upgrades/007_request_body_column.sql)，确认列变更完成后执行 [008_request_body_event_details.sql](../migrations/doris/upgrades/008_request_body_event_details.sql)。', '',
                 '修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：', '', '```sh',
                 'python3 scripts/doris_schema.py document --database metering_schema_test > docs/doris-database-schema.md',

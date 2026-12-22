@@ -21,11 +21,23 @@ istio:
     - deepseek-alt.example.com
 ```
 
+安装时必须在 values 指定三个身份字段，即使启用了服务查询也要填写。两个 ID 各不超过 128 字节，名称不超过 512 字节。入口服务名自动使用命名空间与 release 名组成的 namespace/name，端口固定 8080。升级时删除旧的 service.port。
+
+将下列示例保存为 pool-values.yaml，并替换为实际值。
+
+~~~yaml
+service_id: "svc-001"
+provider_id: "provider-001"
+provider_name: "智能推理平台"
+~~~
+
+observer.config.service_lookup.uri 非空时，服务和供应商信息全部取自查询响应。Counter Service 和 Observer 分别使用同一套配置发起查询。未启用客户查询时，从有效授权响应提取客户信息，详见[身份来源](../../docs/spec/identity-lookup.md)。
+
 从仓库根目录执行以下命令。
 
 ```sh
 kubectl -n ai label pod model-0 model-1 sfe-inference-pool=deepseek
-helm upgrade --install deepseek helm/standalone-envoy -n ai
+helm upgrade --install deepseek helm/standalone-envoy -n ai -f pool-values.yaml
 kubectl -n ai rollout status statefulset/deepseek
 kubectl -n ai get endpoints deepseek deepseek-headless
 ```
@@ -115,7 +127,7 @@ auth:
 
 启用认证后，网关始终清除客户端传入的两个调度头，仅在开启排队时将可信调度头传给 EPP。授权通过可返回 `{"allowed":true,"reason":"authorized","inference_tier":"high"}`，Wasm 写入 `x-inference-tier` 和 SHA-256 摘要形式的 `x-llm-d-inference-fairness-id`。未知或缺失等级使用 middle，豁免及故障使用 middle 和 anonymous。调度头不会转发到模型。
 
-从仓库根目录执行 `make test-standalone-auth`，需安装 Helm 3 和 PyYAML。该测试用 Docker 启动独立 Envoy，以回环 HTTP mock 验证认证、限流、picker 和模型请求，不验证 EPP 内部出队顺序。
+从仓库根目录执行 `make test-standalone-auth`，需安装 Helm 3、PyYAML 和 grpcio-tools。该测试用 Docker 启动独立 Envoy，以回环 HTTP mock 验证认证、限流、picker 和模型请求，不验证 EPP 内部出队顺序。
 
 ## 选址策略
 
@@ -192,9 +204,9 @@ make smoke-test-standalone CONTEXT=my-cluster NAMESPACE=ai RELEASE=deepseek MODE
 
 ```sh
 helm lint --strict ../standalone-common --set doris.dsn=synthetic
-helm lint --strict .
+helm lint --strict . -f ../../pool-values.yaml
 python3 tests/test_render.py
-helm template deepseek . -n ai -f examples/priority_queue.yaml
+helm template deepseek . -n ai -f ../../pool-values.yaml -f examples/priority_queue.yaml
 ```
 
 ## 流式请求用量注入

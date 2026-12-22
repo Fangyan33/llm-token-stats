@@ -16,8 +16,11 @@ resources:
           configuration:
             "@type": type.googleapis.com/google.protobuf.Struct
             value:
-              upstream_service: {{ .Release.Namespace }}/{{ .Release.Name }}
-              upstream_port: {{ .Values.service.port }}
+              service_name: {{ printf "%s/%s" .Release.Namespace .Release.Name | quote }}
+              service_port: 8080
+              service_id: {{ .Values.service_id | quote }}
+              provider_id: {{ .Values.provider_id | quote }}
+              provider_name: {{ .Values.provider_name | quote }}
           code:
             local:
               filename: /opt/wasm/gateway-observer-v1.wasm

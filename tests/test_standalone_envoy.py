@@ -68,7 +68,8 @@ class StandaloneTests(unittest.TestCase):
             self.assertTrue(wasm['fail_open'])
             self.assertTrue(wasm['vm_config']['nack_on_code_cache_miss'])
             self.assertEqual(wasm['vm_config']['configuration']['value'], {
-                'upstream_service': 'metering/' + name, 'upstream_port': 8080})
+                'service_name': 'metering/' + name, 'service_port': 8080,
+                'service_id': '', 'provider_id': '', 'provider_name': ''})
             self.assertIn('local', wasm['vm_config']['code'])
             value = wasm['configuration']['value']
             if isinstance(value, str):
@@ -108,7 +109,8 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(hcm['http_filters'][0]['name'], 'auth-wasm')
         auth = decode_yaml(files['auth-wasm.yaml'])['resources'][0]['typed_config']['config']
         self.assertEqual(auth['vm_config']['configuration']['value'],
-                         {'upstream_service': 'metering/' + name, 'upstream_port': 8080})
+                         {'service_name': 'metering/' + name, 'service_port': 8080,
+                'service_id': '', 'provider_id': '', 'provider_name': ''})
         self.assertEqual(auth['configuration']['value']['authority'], 'auth.internal:9100')
         self.assertTrue(auth['fail_open'])
 

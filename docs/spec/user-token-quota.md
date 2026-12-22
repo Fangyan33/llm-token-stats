@@ -8,9 +8,9 @@
 
 轮换密钥前，要先为新摘要配置规则。新密钥使用自己的余额，已用旧密钥放行的请求仍按旧摘要结算。结算时根据最新配置和请求开始时间确定所属窗口。访问权限仍由前置鉴权决定。
 
-`service` 是 Envoy 请求头阶段选中的实际 Kubernetes 上游，表示为小写 `namespace/name`。例如 `outbound|8000|v1|service-1.default.svc.cluster.local` 解析为 `default/service-1`。
+`service` 由服务身份来源决定。配置 service_lookup.uri 时，Counter Service 和 Observer 各自按入口 Host 查询，直接使用 service_name 作为规则键，不拼接命名空间。两个进程缓存独立，缓存刷新和故障可能令检查与扣账结果不同。无可用查询结果时跳过该侧 Token 操作，保留并发检查。未配置查询时，独立 Envoy 使用入口服务名，Istio 从请求头阶段的 cluster 解析 `namespace/name`。例如 `outbound|8000|v1|service-1.default.svc.cluster.local` 解析为 `default/service-1`。
 
-同一 Service 的不同端口、subset 和入口域名共用 token 额度。同名 Service 位于不同命名空间时分别计数。
+同一 Service 的不同端口、subset 和入口域名共用 token 额度。按 namespace/name 配置时，不同命名空间分别计数。查询返回单名时，同一套 Redis 中同名、同密钥摘要、同用户和同窗口共用额度。
 
 例如 Key K 在 Service A 的白天额度为 100000，夜间为 200000。白天用户甲已用 99000，又有一个请求实际使用 3000，入账后记录 102000。
 
@@ -44,9 +44,9 @@
 | 命中规则且有用户，已用量小于上限 | 放行，不预扣 |
 | 规则查询失败或无法确定已用量 | 放行并记录具体故障；已明确可判定的 400 或零额度 429 无须查询用量 |
 
-超时、异常返回或依赖故障按表放行，鉴权结果仍生效。准入和结算使用同一请求头阶段选中的 Service。加权路由按实际选中的分支计数。后续重试或改投其他 Service 时，响应的实际用量仍归请求头阶段选中的 Service。
+超时、异常返回或依赖故障按表放行，鉴权结果仍生效。未配置查询时，准入和结算使用请求头阶段选中的 Service。加权路由按实际选中的分支计数。后续重试或改投其他 Service 时，响应的实际用量仍归请求头阶段选中的 Service。
 
-若请求头阶段上游为空、不可读、无法按 Istio Kubernetes outbound cluster 解析或属于外部上游，跳过 token 检查和结算。依赖故障导致准入放行后，若 Observer 已取得有效上游且能确定规则与用量，仍可按原窗口入账。
+未配置查询时，若请求头阶段上游为空、不可读、无法按 Istio Kubernetes outbound cluster 解析或属于外部上游，跳过 token 检查和结算。依赖故障导致准入放行后，若 Observer 已取得有效上游且能确定规则与用量，仍可按原窗口入账。
 
 ## 结算与恢复
 
@@ -68,7 +68,7 @@ Doris 批次确认成功后，写入端用内存中的结算明细异步尝试�
 | 组件 | 输入及职责 |
 | --- | --- |
 | 前置鉴权、限流 Wasm | 前置鉴权负责访问授权。限流 Wasm 从所选 API key 原文计算摘要，按 `user_id_header` 提取用户身份并读取 Envoy 的 `cluster_name`，向 token 检查发送摘要及请求上下文。 |
-| Counter Service | 管理规则。解析 Envoy cluster 得到 `namespace/name`，选择规则并检查 Redis。并发检查使用同一解析规则，并将端口计入并发池。 |
+| Counter Service | 管理规则。按查询结果或入口服务选择规则并检查 Redis。并发检查始终按原路由，并将端口计入并发池。 |
 | 采集 Wasm、Observer | 采集 Wasm 在请求头阶段把计算出的摘要和同一个 Envoy cluster 随观察开始帧发送。Observer 解出 Service，保存身份与请求开始时间，结算时读取最新配置定位窗口。统计字段 `api_key_id` 由 Observer 对同一有效密钥独立计算 SHA-256，未启用配额时也会写入，`service_lookup` 继续为统计事件提供归属。 |
 | Redis | 提供当前规则、用户窗口已用量和全局观察去重。Observer 拿到已定稿用量后单笔异步结算。 |
 | Doris 写入端、补扣执行器 | 两种模式均在已有批次回执可见后异步补扣。Doris 保留原统计结构、统计事件和批次回执。补扣任务与结果只在进程内处理，失败通过 Prometheus 计数。Observer 直写部署无需 Kafka。 |
@@ -90,7 +90,7 @@ Doris 批次确认成功后，写入端用内存中的结算明细异步尝试�
 
 GET、DELETE 身份参数放 query；PUT、用量查询及重置放 JSON。并发身份必须提供端口；token 不接受 `port`。两套 PUT 不要求条件头，不返回 ETag，不保存内部配置版本。多次写入以最后成功写入为准。
 
-`service` 必须为小写 `namespace/name`。`api_key_hash` 必填且匹配 `^[0-9a-f]{64}$`。并发共享规则显式使用 `SHA256("")`；token 禁止空值、缺失值和这个空 Key 摘要，返回 `400 {"error":"api_key_hash must identify a non-empty API key"}`。所有管理查询不返回明文 Key。
+Token 配额的 `service` 可以是查询返回的单名或小写 `namespace/name`。并发限流的 `service` 仍须使用小写 `namespace/name`。`api_key_hash` 必填且匹配 `^[0-9a-f]{64}$`。并发共享规则显式使用 `SHA256("")`；token 禁止空值、缺失值和这个空 Key 摘要，返回 `400 {"error":"api_key_hash must identify a non-empty API key"}`。所有管理查询不返回明文 Key。
 
 ### Token 规则写入与查询
 
@@ -147,7 +147,7 @@ DELETE 清除规则和累计值，保留观察去重记录；同身份重建后�
 
 ## 内部准入 API
 
-限流插件调用 `POST /token-quotas/check`。内部请求示例为 `{"api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a","user_id":"alice","upstream_cluster":"outbound|8000||service-1.default.svc.cluster.local","request_started_at_ms":1796875200000}`。缺少用户头时省略 `user_id`。没有合法 API key 候选时跳过 token 检查。
+限流插件调用 `POST /token-quotas/check`。内部请求示例为 `{"api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a","user_id":"alice","request_host":"model.example.com","upstream_cluster":"outbound|8000||service-1.default.svc.cluster.local","request_started_at_ms":1796875200000}`。缺少用户头时省略 `user_id`。没有合法 API key 候选时跳过 token 检查。
 
 内部请求中的 `api_key_hash` 必填且必须匹配 `^[0-9a-f]{64}$`。user_id 按头值区分大小写，不查用户目录。传输或字段读取错误不得伪装成缺头。
 
@@ -174,7 +174,7 @@ SQLite spool 和 Kafka 投递中的 `usage_observed` 可携带 `quota_charge` �
 | 字段 | 冻结和使用时点 |
 | --- | --- |
 | `observation_id`、`request_started_at_ms` | 复用事件级值，重启或重放时沿用。 |
-| `service`、`api_key_hash`、`user_id` | 保存从请求头阶段 Envoy cluster 解析得到的 `namespace/name`、Wasm 从 Bearer 密钥计算的摘要和用户头原值。无法确定路由 Service 或缺少合法摘要、用户时跳过。 |
+| `service`、`api_key_hash`、`user_id` | 保存 Observer 冻结的 service_name、Wasm 从 Bearer 密钥计算的摘要和用户头原值。无法确定路由 Service 或缺少合法摘要、用户时跳过。 |
 | `input_tokens`、`output_tokens` | 保留非负原值，二者之和须在有符号 64 位整数范围内。 |
 | `resolution` | 固定为 `pending_rule`，只持久化身份和定稿用量。结算时查最新配置，不冻结配置版本、窗口或扣减摘要。 |
 

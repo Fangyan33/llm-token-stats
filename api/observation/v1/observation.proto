@@ -77,6 +77,11 @@ message Start {
   bool request_body_capture_enabled = 22;
   QuotaIdentity quota_identity = 23;
   optional string upstream_cluster = 24;
+  string pool_service_id = 25;
+  string pool_provider_id = 26;
+  string pool_provider_name = 27;
+  string auth_customer_id = 28;
+  string auth_customer_name = 29;
 }
 
 message ResponseHeaders {

@@ -231,12 +231,15 @@ def validate_event(event, kafka_key=None, now_ms=None, input_size=None):
         try: ipaddress.ip_address(host)
         except ValueError: pass
         else: raise ContractError('request_host_ip')
-    service_mapped = event['mapping_status'] == 'mapped'
-    require(service_mapped == all(event[n] is not None for n in ('service_id','provider_id','mapping_version','service_name','provider_name')), 'service_mapping')
+    if event['mapping_status'] == 'local':
+        require(event['service_name'] is not None and event['mapping_version'] is not None, 'local_service')
+        require(len({event[k] is None for k in ('service_id','provider_id','provider_name')}) == 1, 'local_provider')
+    service_mapped = event['mapping_status'] in ('mapped', 'local')
+    require(event['mapping_status'] == 'local' or service_mapped == all(event[n] is not None for n in ('service_id','provider_id','mapping_version','service_name','provider_name')), 'service_mapping')
     if not service_mapped:
         require(all(event[n] is None for n in ('service_id','provider_id','mapping_version','service_name','provider_name')), 'partial_service_mapping')
-    require((event['mapping_status'] == 'invalid_host') == (host is None), 'host_mapping')
-    customer_mapped = event['customer_mapping_status'] == 'mapped'
+    require(event['mapping_status'] == 'local' or (event['mapping_status'] == 'invalid_host') == (host is None), 'host_mapping')
+    customer_mapped = event['customer_mapping_status'] in ('mapped','auth')
     require(customer_mapped == all(event[n] is not None for n in ('api_key_id','customer_id','customer_mapping_version','customer_name')), 'customer_mapping')
     if not customer_mapped:
         require(all(event[n] is None for n in ('customer_id','customer_mapping_version','customer_name')), 'partial_customer_mapping')

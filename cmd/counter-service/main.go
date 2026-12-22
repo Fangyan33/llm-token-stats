@@ -11,11 +11,29 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Fangyan33/llm-token-stats/internal/config"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/handler"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/models"
 	"github.com/Fangyan33/llm-token-stats/internal/counterservice/redis"
+	"github.com/Fangyan33/llm-token-stats/internal/observation"
 	"github.com/Fangyan33/llm-token-stats/internal/tokenquota"
+	"github.com/Fangyan33/llm-token-stats/pkg/strictjson"
 )
+
+func serviceLookup() func(context.Context, string) string {
+	raw, set := os.LookupEnv("TOKEN_QUOTA_OBSERVER_CONFIG")
+	if !set {
+		return nil
+	}
+	var cfg config.Config
+	if strictjson.DecodeConfig([]byte(raw), &cfg) == nil && cfg.Observer.ClusterName != "" {
+		if lookup, err := observation.TokenServiceLookup(cfg.Observer); err == nil {
+			return lookup
+		}
+	}
+	log.Print("invalid service lookup configuration, bypassing token checks")
+	return func(context.Context, string) string { return "" }
+}
 
 func main() {
 	redisAddr := getEnv("REDIS_ADDR", "localhost:6379")
@@ -50,7 +68,7 @@ func main() {
 	mux.Handle("/conn-quota", configHandler)
 	mux.Handle("/conn-quota/usage", configHandler)
 	mux.Handle("/conn-quotas", configHandler)
-	handler.RegisterTokenQuota(mux, tokenquota.NewStore(client.Rdb(), keyPrefix), clusterDomain)
+	handler.RegisterTokenQuotaWithLookup(mux, tokenquota.NewStore(client.Rdb(), keyPrefix), clusterDomain, serviceLookup())
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))

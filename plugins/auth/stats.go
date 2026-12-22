@@ -26,6 +26,9 @@ type stats struct {
 func (r *root) initStats() {
 	defer func() { _ = recover() }()
 	r.prefix = "auth." + strings.ReplaceAll(r.vm.service, "/", ".") + "." + strconv.Itoa(r.vm.port) + "."
+	if r.cfg.Istio {
+		r.prefix = "auth.istio."
+	}
 	r.logs = map[string]*sample{}
 	r.counters = map[string]proxywasm.MetricCounter{}
 	r.gauge = proxywasm.DefineGaugeMetric(r.prefix + "waiting")

@@ -117,18 +117,18 @@ flowchart TD
 | request_host | VARCHAR(253) | 是 | 未声明 | — | 入口 DNS 域名。转为小写并去掉端口和末尾的点，格式无效时为 NULL |
 | cluster_name | VARCHAR(128) | 否 | 未声明 | — | Observer 配置中的集群名，业务请求无法覆盖 |
 | deployment_environment | VARCHAR(16) | 否 | 未声明 | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
-| mapping_status | VARCHAR(32) | 否 | 未声明 | — | 服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| mapping_version | CHAR(64) | 是 | 未声明 | — | 服务查询成功后，按 Host、集群、环境、服务和供应商信息计算的 SHA-256 摘要。未知时为 NULL |
-| customer_mapping_status | VARCHAR(32) | 否 | 未声明 | — | 客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| customer_mapping_version | CHAR(64) | 是 | 未声明 | — | 客户查询成功后，按部署环境信息、API Key ID 和客户信息计算的 SHA-256 摘要。未知时为 NULL |
-| service_id | VARCHAR(128) | 是 | 未声明 | — | 服务接口返回的服务 ID。未配置查询或查询失败时为 NULL，不填默认值 |
+| mapping_status | VARCHAR(32) | 否 | 未声明 | — | 服务解析状态：local、mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| mapping_version | CHAR(64) | 是 | 未声明 | — | 按来源、集群、环境及服务归属计算的 SHA-256 摘要。未知时为 NULL |
+| customer_mapping_status | VARCHAR(32) | 否 | 未声明 | — | 客户解析状态：auth、mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| customer_mapping_version | CHAR(64) | 是 | 未声明 | — | 按客户来源、部署环境、密钥摘要和客户 ID 计算的 SHA-256 摘要。未知时为 NULL |
+| service_id | VARCHAR(128) | 是 | 未声明 | — | 服务查询或独立网关提供的服务 ID，未知时为 NULL |
 | service_name | VARCHAR(512) | 是 | 未声明 | — | 请求发生时的服务名称，未知时为 NULL。后续更名不影响历史记录 |
 | provider_name | VARCHAR(512) | 是 | 未声明 | — | 请求发生时的供应商名称，未知时为 NULL。后续更名不影响历史记录 |
 | customer_name | VARCHAR(512) | 是 | 未声明 | — | 请求发生时的客户名称，未知时为 NULL。后续更名不影响历史记录 |
 | api_key_id | VARCHAR(128) | 是 | 未声明 | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
-| customer_id | VARCHAR(128) | 是 | 未声明 | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
-| provider_id | VARCHAR(128) | 是 | 未声明 | — | 服务接口返回的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
-| identity_status | VARCHAR(16) | 否 | 未声明 | — | 客户信息完整且查询成功时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
+| customer_id | VARCHAR(128) | 是 | 未声明 | — | 客户查询或认证返回的客户 ID，未知为 NULL，不影响密钥摘要 |
+| provider_id | VARCHAR(128) | 是 | 未声明 | — | 服务查询或独立网关提供的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
+| identity_status | VARCHAR(16) | 否 | 未声明 | — | 密钥摘要和客户信息完整时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
 | identity_hash | CHAR(64) | 否 | 未声明 | — | 对归属、部署和用户信息等 17 项固定字段做规范化后计算的 SHA-256 摘要。计算时排除原始密钥和诊断路由 |
 | request_started_at_ms | BIGINT | 否 | 未声明 | — | 网关收到请求头的 Unix 毫秒时间戳。按北京时间换算后确定统计日期 |
 | response_streaming | BOOLEAN | 是 | 未声明 | — | 是否为流式响应，未知时为 NULL |
@@ -526,18 +526,18 @@ flowchart TD
 | request_host | VARCHAR(253) | 是 | —（派生） | — | 入口 DNS 域名。转为小写并去掉端口和末尾的点，格式无效时为 NULL |
 | cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
 | deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
-| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| mapping_version | CHAR(64) | 是 | —（派生） | — | 服务查询成功后，按 Host、集群、环境、服务和供应商信息计算的 SHA-256 摘要。未知时为 NULL |
-| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 客户查询成功后，按部署环境信息、API Key ID 和客户信息计算的 SHA-256 摘要。未知时为 NULL |
-| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务 ID。未配置查询或查询失败时为 NULL，不填默认值 |
+| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：local、mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| mapping_version | CHAR(64) | 是 | —（派生） | — | 按来源、集群、环境及服务归属计算的 SHA-256 摘要。未知时为 NULL |
+| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：auth、mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 按客户来源、部署环境、密钥摘要和客户 ID 计算的 SHA-256 摘要。未知时为 NULL |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的服务 ID，未知时为 NULL |
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称，未知时为 NULL。后续更名不影响历史记录 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称，未知时为 NULL。后续更名不影响历史记录 |
 | customer_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的客户名称，未知时为 NULL。后续更名不影响历史记录 |
 | api_key_id | VARCHAR(128) | 是 | —（派生） | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
-| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
-| identity_status | VARCHAR(16) | 否 | —（派生） | — | 客户信息完整且查询成功时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询或认证返回的客户 ID，未知为 NULL，不影响密钥摘要 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
+| identity_status | VARCHAR(16) | 否 | —（派生） | — | 密钥摘要和客户信息完整时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
 | request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关收到请求头的 Unix 毫秒时间戳。按北京时间换算后确定统计日期 |
 | response_streaming | BOOLEAN | 是 | —（派生） | — | 是否为流式响应，未知时为 NULL |
 | first_output_elapsed_us | BIGINT | 是 | —（派生） | — | 从网关收到请求头到首次观察到有效生成内容的耗时，单位为微秒，未知时为 NULL |
@@ -604,19 +604,19 @@ flowchart TD
 | usage_variants | BIGINT | 否 | —（派生） | — | 同一次观察中结果事件的不同版本数。0 表示未观察到结果，大于 1 表示内容冲突 |
 | request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关收到请求头的 Unix 毫秒时间戳。按北京时间换算后确定统计日期 |
 | x_request_id | VARCHAR(128) | 是 | —（派生） | — | 网关看到的 X-Request-Id。允许缺失或重复，仅用于关联，不参与授权和去重 |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
-| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务 ID。未配置查询或查询失败时为 NULL，不填默认值 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询或认证返回的客户 ID，未知为 NULL，不影响密钥摘要 |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的服务 ID，未知时为 NULL |
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称，未知时为 NULL。后续更名不影响历史记录 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称，未知时为 NULL。后续更名不影响历史记录 |
 | customer_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的客户名称，未知时为 NULL。后续更名不影响历史记录 |
-| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
 | cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
 | deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
 | request_host | VARCHAR(253) | 是 | —（派生） | — | 入口 DNS 域名。转为小写并去掉端口和末尾的点，格式无效时为 NULL |
-| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| mapping_version | CHAR(64) | 是 | —（派生） | — | 服务查询成功后，按 Host、集群、环境、服务和供应商信息计算的 SHA-256 摘要。未知时为 NULL |
-| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 客户查询成功后，按部署环境信息、API Key ID 和客户信息计算的 SHA-256 摘要。未知时为 NULL |
+| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：local、mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| mapping_version | CHAR(64) | 是 | —（派生） | — | 按来源、集群、环境及服务归属计算的 SHA-256 摘要。未知时为 NULL |
+| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：auth、mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 按客户来源、部署环境、密钥摘要和客户 ID 计算的 SHA-256 摘要。未知时为 NULL |
 | response_model | VARCHAR(1024) | 是 | —（派生） | — | 服务在响应中返回的模型名或 ID，可能与请求模型不同。缺失或无效时为 NULL |
 | usage_status | STRING | 是 | —（派生） | — | 结果事件的用量状态。缺少结果时为 not_observed，存在多个版本时为 conflict |
 | observation_status | STRING | 是 | —（派生） | — | 结果事件的观察完整度。缺少结果时为 not_observed，存在多个版本时为 conflict |
@@ -668,18 +668,18 @@ flowchart TD
 | request_host | VARCHAR(253) | 是 | —（派生） | — | 入口 DNS 域名。转为小写并去掉端口和末尾的点，格式无效时为 NULL |
 | cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
 | deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
-| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| mapping_version | CHAR(64) | 是 | —（派生） | — | 服务查询成功后，按 Host、集群、环境、服务和供应商信息计算的 SHA-256 摘要。未知时为 NULL |
-| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 客户查询成功后，按部署环境信息、API Key ID 和客户信息计算的 SHA-256 摘要。未知时为 NULL |
-| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务 ID。未配置查询或查询失败时为 NULL，不填默认值 |
+| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：local、mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| mapping_version | CHAR(64) | 是 | —（派生） | — | 按来源、集群、环境及服务归属计算的 SHA-256 摘要。未知时为 NULL |
+| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：auth、mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 按客户来源、部署环境、密钥摘要和客户 ID 计算的 SHA-256 摘要。未知时为 NULL |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的服务 ID，未知时为 NULL |
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称，未知时为 NULL。后续更名不影响历史记录 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称，未知时为 NULL。后续更名不影响历史记录 |
 | customer_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的客户名称，未知时为 NULL。后续更名不影响历史记录 |
 | api_key_id | VARCHAR(128) | 是 | —（派生） | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
-| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
-| identity_status | VARCHAR(16) | 否 | —（派生） | — | 客户信息完整且查询成功时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询或认证返回的客户 ID，未知为 NULL，不影响密钥摘要 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
+| identity_status | VARCHAR(16) | 否 | —（派生） | — | 密钥摘要和客户信息完整时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
 | request_started_at_ms | BIGINT | 否 | —（派生） | — | 网关收到请求头的 Unix 毫秒时间戳。按北京时间换算后确定统计日期 |
 | response_streaming | BOOLEAN | 是 | —（派生） | — | 是否为流式响应，未知时为 NULL |
 | first_output_elapsed_us | BIGINT | 是 | —（派生） | — | 从网关收到请求头到首次观察到有效生成内容的耗时，单位为微秒，未知时为 NULL |
@@ -746,21 +746,21 @@ flowchart TD
 | started_count | BIGINT | 否 | —（派生） | — | 同一天内同一观察 ID 对应的不同开始时间数。大于 1 表示时间冲突 |
 | identity_count | BIGINT | 否 | —（派生） | — | 同一天内同一观察 ID 对应的不同快照数。按归属、部署和用户信息等 17 项比较，大于 1 表示冲突 |
 | name_count | BIGINT | 否 | —（派生） | — | 同一请求对应的不同名称组合数。大于 1 表示名称冲突 |
-| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询返回的客户 ID，未知为 NULL，不影响密钥摘要 |
-| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户查询或认证返回的客户 ID，未知为 NULL，不影响密钥摘要 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的供应商 ID，未知时为 NULL。无法据此确定实际执行请求的下游 |
 | api_key_id | VARCHAR(128) | 是 | —（派生） | — | 有效请求密钥的 SHA-256 小写十六进制摘要，缺失或非法为 NULL，历史值可能为客户接口 ID |
-| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务接口返回的服务 ID。未配置查询或查询失败时为 NULL，不填默认值 |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务查询或独立网关提供的服务 ID，未知时为 NULL |
 | service_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的服务名称，未知时为 NULL。后续更名不影响历史记录 |
 | provider_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的供应商名称，未知时为 NULL。后续更名不影响历史记录 |
 | customer_name | VARCHAR(512) | 是 | —（派生） | — | 请求发生时的客户名称，未知时为 NULL。后续更名不影响历史记录 |
 | cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
 | deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
 | request_host | VARCHAR(253) | 是 | —（派生） | — | 入口 DNS 域名。转为小写并去掉端口和末尾的点，格式无效时为 NULL |
-| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| mapping_version | CHAR(64) | 是 | —（派生） | — | 服务查询成功后，按 Host、集群、环境、服务和供应商信息计算的 SHA-256 摘要。未知时为 NULL |
-| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时返回 lookup_not_implemented，配置 HTTP/HTTPS 地址后才发起查询 |
-| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 客户查询成功后，按部署环境信息、API Key ID 和客户信息计算的 SHA-256 摘要。未知时为 NULL |
-| identity_status | VARCHAR(16) | 否 | —（派生） | — | 客户信息完整且查询成功时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
+| mapping_status | VARCHAR(32) | 否 | —（派生） | — | 服务解析状态：local、mapped、unknown_host、invalid_host、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| mapping_version | CHAR(64) | 是 | —（派生） | — | 按来源、集群、环境及服务归属计算的 SHA-256 摘要。未知时为 NULL |
+| customer_mapping_status | VARCHAR(32) | 否 | —（派生） | — | 客户解析状态：auth、mapped、unknown_api_key、invalid_api_key、lookup_not_implemented、lookup_timeout、lookup_unavailable、lookup_invalid_response、lookup_overloaded、lookup_rate_limited。URI 为空时使用本地来源，未获得身份时保留空值 |
+| customer_mapping_version | CHAR(64) | 是 | —（派生） | — | 按客户来源、部署环境、密钥摘要和客户 ID 计算的 SHA-256 摘要。未知时为 NULL |
+| identity_status | VARCHAR(16) | 否 | —（派生） | — | 密钥摘要和客户信息完整时为 known，否则为 invalid。此状态只描述客户归属，不代表鉴权结果 |
 | request_model | VARCHAR(1024) | 是 | —（派生） | — | 从请求正文提取的模型名或 ID，缺失或无效时为 NULL |
 | response_model | VARCHAR(1024) | 是 | —（派生） | — | 服务在响应中返回的模型名或 ID，可能与请求模型不同。缺失或无效时为 NULL |
 | usage_eligible | TINYINT | 是 | —（派生） | — | 采集端的用量质量标记。1 表示通过检查，0 表示未通过。日、月汇总和计费各有独立的判断规则 |
@@ -783,14 +783,14 @@ flowchart TD
 
 **作用：** 按天汇总有效用量，保留归属未知的记录。仅手动刷新已结束的日期。
 
-仅刷新已结束日期。每条 usage_effective 记录为 usage_record_count 贡献 1，只有开始事件或缺失有效用量时不生成分组。model 取 response_model，缺失为 NULL。usage_source 取 input_tokens_source。三个名称按 MAX 带出，未知保持 NULL。公共统计含未知客户。客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。
+仅刷新已结束日期。每条 usage_effective 记录为 usage_record_count 贡献 1，只有开始事件或缺失有效用量时不生成分组。model 取 response_model，缺失为 NULL。usage_source 取 input_tokens_source。三个名称均参与分组，未知保持 NULL。公共统计含未知客户。客户/API Key 报表过滤未知归属，服务及供应商按已知 ID 查询。
 
 | 属性 | 说明 |
 | --- | --- |
 | 类型 | 异步物化视图，手动分区刷新 |
 | 写入者 | usage-worker 显式刷新 |
 | 读取者 | 日统计查询、usage_monthly_mv |
-| 数据粒度 | 北京时间日期加九个统计维度 |
+| 数据粒度 | 北京时间日期加十二个统计维度 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 按 request_date 日分区，按 customer_id、api_key_id、service_id 分 8 桶，保留前 12 个完整北京时间月加当月 |
 | 实现状态 | 已实现，生产验收待完成 |
@@ -806,9 +806,9 @@ flowchart TD
 | provider_id | VARCHAR(128) | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量 |
 | api_key_id | VARCHAR(128) | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
 | service_id | VARCHAR(128) | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量 |
-| service_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内的服务名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL |
-| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内的供应商名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL |
-| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内的客户名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL |
+| service_name | VARCHAR(65533) | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
 | model | VARCHAR(1024) | 是 | —（派生） | — | 响应模型，缺失为 NULL |
 | usage_source | VARCHAR(16) | 是 | —（派生） | — | 响应输入和输出 token 的来源，当前契约为 reported |
 | usage_record_count | BIGINT | 否 | —（派生） | — | 参与汇总的有效响应记录数 |
@@ -828,14 +828,14 @@ flowchart TD
 
 **作用：** 按自然月累加已确认的日汇总结果。
 
-按月首和相同九个维度累加日物化视图的指标，当前月累计到昨日。三个名称从日结果按 MAX 带出，全部未知仍为 NULL。
+按月首和相同十二个维度累加日物化视图的指标，当前月累计到昨日。三个名称与对应 ID 一起参与分组。
 
 | 属性 | 说明 |
 | --- | --- |
 | 类型 | 异步物化视图，手动分区刷新 |
 | 写入者 | usage-worker 在日成功后刷新 |
 | 读取者 | 月统计查询 |
-| 数据粒度 | 北京时间月首加九个统计维度 |
+| 数据粒度 | 北京时间月首加十二个统计维度 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 按 request_month 自然月分区，按 customer_id、api_key_id、service_id 分 8 桶，随日视图同步过期 |
 | 实现状态 | 已实现，生产验收待完成 |
@@ -851,9 +851,9 @@ flowchart TD
 | provider_id | VARCHAR(128) | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量 |
 | api_key_id | VARCHAR(128) | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
 | service_id | VARCHAR(128) | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量 |
-| service_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内的服务名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL |
-| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内的供应商名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL |
-| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 分组内的客户名称。同一 ID 对应固定名称，用 MAX 取值，全部未知时为 NULL |
+| service_name | VARCHAR(65533) | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
 | model | VARCHAR(1024) | 是 | —（派生） | — | 响应模型，缺失为 NULL |
 | usage_source | VARCHAR(16) | 是 | —（派生） | — | 响应输入和输出 token 的来源，当前契约为 reported |
 | usage_record_count | BIGINT | 否 | —（派生） | — | 参与汇总的有效响应记录数 |
@@ -877,6 +877,8 @@ flowchart TD
 
 - 启用 Observer 直写时，执行 [004_observer_direct.sql](../migrations/doris/upgrades/004_observer_direct.sql)，确认 Observer 来源列已添加且 Kafka 坐标允许 NULL。
 - 更新有效用量视图和日/月汇总时，先暂停 usage-worker，等待在途刷新结束并处理未决任务。依次执行 [005_usage_effective.sql](../migrations/doris/upgrades/005_usage_effective.sql) 和 [006_usage_summaries.sql](../migrations/doris/upgrades/006_usage_summaries.sql)。006 重建日/月物化视图并清空刷新覆盖状态，原始事件、通知和刷新审计继续保留。新版 Worker 从在线原始分区重算汇总。
+- 升级到名称与 ID 联合分组时，暂停 usage-worker 并等待在途任务结束，执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)，再启动新版 Worker 从在线原始分区重算。
+
 - 启用请求正文字段采集时，执行 [007_request_body_column.sql](../migrations/doris/upgrades/007_request_body_column.sql)，确认列变更完成后执行 [008_request_body_event_details.sql](../migrations/doris/upgrades/008_request_body_event_details.sql)。
 
 修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：

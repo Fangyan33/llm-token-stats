@@ -412,7 +412,7 @@ Kubernetes 各组还会检查本轮依赖 Pod 就绪且未重启，并比对既�
 
 ## 双插件共存
 
-测试网关使用 `ndots:4`，优先按完整名称解析 `service.namespace.svc.cluster.local`。若缺身份请求持续返回 200，先核对 Envoy 管理接口 `clusters` 中 `rate-limiter-counter-service` 的实际地址与 Service ClusterIP，再检查远程 Wasm 下载和配额决策。
+双插件测试在 IPv4 单栈 kind 环境对 Counter Service 使用 `V4_ONLY`，避免上游 DNS 返回的无效 AAAA 地址。测试网关使用 `ndots:4`，优先按完整名称解析 `service.namespace.svc.cluster.local`。若缺身份请求持续返回 200，先核对 Envoy 管理接口 `clusters` 中 `rate-limiter-counter-service` 的实际地址与 Service ClusterIP，再检查远程 Wasm 下载和配额决策。
 
 共存脚本在热应用前为配置和 HTTP 过滤器分配同一个新 ECDS 订阅名，避免恢复旧订阅。排查热更新时，应同时核对订阅名、Pod 重启次数和上一实例的日志。详见[双插件对照记录](verification/stream-usage-injection.md#订阅与策略隔离后的完整回归)。
 
@@ -765,3 +765,10 @@ python3 scripts/collection_memory_soak.py --workers 8 --connections 64 --waves 3
 工具将当前插件复制到独立输出目录，仅在副本中增加堆统计和主动 GC 控制入口；不替换 dist 发布 Wasm，不修改 SDK。三轮使用同一 Envoy 进程及 Worker VM，60 秒响应及四档上下文分布保持不变；每轮结束后再记录各 Worker 的 GC 前后堆、固定批缓冲容量及进程 RSS。100 QPS 为默认归因负载，不代表 200 QPS 容量达标。主动 GC 的 RSS 不参与正式预算判定，正式容量仍使用原始发布 Wasm 的无插件/启用对照。
 
 输出保存每轮请求结果、RSS、Worker 统计和诊断源码；开始前确认没有其他压测占用本机。工具只清理自身带随机标记的容器和进程。
+
+### 服务和客户身份回归
+
+- make test 覆盖四种 URI 组合、查询故障不回退、无密钥的 Istio cluster 解析、单名规则和独立缓存。
+- make test-standalone-auth 需要 grpcio-tools。test_observed_identity 用真实 Envoy 检查 gRPC 开始帧的入口服务、供应商和客户，连续请求验证客户字段不会串用。test_observed_istio_cluster_identity 移除三个插件的独立 VM 身份，使用 istio/proxyv2:1.13.5 和 Istio 格式的路由 cluster，验证认证、采集与限流。该用例不涉及 Istio 控制面。
+- 独立双池 TestStandaloneDoris 校验入口服务名称与配置 ID 的对应关系。Istio 使用 coexistence 组验证检查、扣账和故障放行。
+- make summary-test 在独立 Doris 测试库验证 ID 不变而名称改变时日、月分组均拆开。

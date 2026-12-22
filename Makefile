@@ -42,7 +42,7 @@ wasm-auth:
 .PHONY: test-standalone-auth
 test-standalone-auth: wasm auth-simulator
 	helm lint --strict helm/standalone-common --set doris.dsn=synthetic
-	helm lint --strict helm/standalone-envoy
+	helm lint --strict helm/standalone-envoy --set service_id=svc,provider_id=provider,provider_name=platform
 	python3 -m unittest discover -s helm/standalone-envoy/tests
 	python3 scripts/standalone_auth_test.py
 test:

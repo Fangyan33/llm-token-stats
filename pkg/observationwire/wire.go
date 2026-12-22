@@ -204,8 +204,23 @@ func Validate(b []byte, kind string) error {
 		if isString && !utf8.Valid(f.B) {
 			return Err
 		}
-		if kind == "start" && (f.N == 17 && len(f.B) > 4096 || f.N == 16 && len(f.B) > 512 || f.N == 18 && len(f.B) > 128 || f.N == 19 && len(f.B) > 512 || f.N == 20 && len(f.B) > 2048) {
-			return Err
+		if kind == "start" {
+			var limit int
+			switch f.N {
+			case 18, 25, 26, 28:
+				limit = 128
+			case 16, 19, 27, 29:
+				limit = 512
+			case 24:
+				limit = 1024
+			case 20:
+				limit = 2048
+			case 17:
+				limit = 4096
+			}
+			if limit != 0 && len(f.B) > limit {
+				return Err
+			}
 		}
 		if kind == "chunk" && f.N == 4 && len(f.B) > 16384 {
 			return Err
@@ -247,7 +262,7 @@ func descriptor(kind string, n int) (int, bool, string, bool) {
 		if n == 21 {
 			return 2, true, "header_entry", false
 		}
-		if n >= 2 && n <= 16 || n >= 18 && n <= 20 {
+		if n >= 2 && n <= 16 || n >= 18 && n <= 20 || n >= 24 && n <= 29 {
 			return 2, true, "", true
 		}
 	case "header_entry":

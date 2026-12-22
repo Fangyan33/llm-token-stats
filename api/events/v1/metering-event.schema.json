@@ -73,7 +73,8 @@
       "properties": {
         "service": {
           "type": "string",
-          "pattern": "^[a-z0-9-]+/[a-z0-9-]+$"
+          "maxLength": 512,
+          "pattern": "^(?:[^/\u0000-\u001f\u007f]+|[a-z0-9-]+/[a-z0-9-]+)$"
         },
         "api_key_hash": {
           "type": "string",
@@ -276,6 +277,7 @@
     },
     "mapping_status": {
       "enum": [
+        "local",
         "mapped",
         "unknown_host",
         "invalid_host",
@@ -321,6 +323,7 @@
     },
     "customer_mapping_status": {
       "enum": [
+        "auth",
         "mapped",
         "unknown_api_key",
         "invalid_api_key",

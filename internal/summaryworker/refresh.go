@@ -293,17 +293,13 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 		}
 		// Compare every dimension, name and metric, including NULL semantics. EXCEPT is set
 		// equality here because both sides have one row per complete grouping key.
-		dims := "cluster_name,deployment_environment,user_id,customer_id,provider_id,api_key_id,service_id,model,usage_source"
-		names := []string{"service_name", "customer_name", "provider_name"}
-		aggregates := make([]string, 0, len(names)+len(metrics))
-		for _, name := range names {
-			aggregates = append(aggregates, "MAX("+name+") AS "+name)
-		}
+		dims := "cluster_name,deployment_environment,user_id,customer_id,provider_id,api_key_id,service_id,service_name,customer_name,provider_name,model,usage_source"
+		aggregates := make([]string, 0, len(metrics))
 		for _, m := range metrics {
 			aggregates = append(aggregates, "SUM("+m+") AS "+m)
 		}
 		day := "SELECT " + dims + "," + strings.Join(aggregates, ",") + " FROM " + w.Store.table("usage_daily_mv") + " WHERE request_date>=? AND request_date<? GROUP BY " + dims
-		month := "SELECT " + dims + "," + strings.Join(names, ",") + "," + strings.Join(metrics, ",") + " FROM " + w.Store.table("usage_monthly_mv") + " WHERE request_month=?"
+		month := "SELECT " + dims + "," + strings.Join(metrics, ",") + " FROM " + w.Store.table("usage_monthly_mv") + " WHERE request_month=?"
 		q := "SELECT COUNT(*) FROM ((" + day + " EXCEPT " + month + ") UNION ALL (" + month + " EXCEPT " + day + ")) differences"
 		if e := w.Store.DB.QueryRowContext(ctx, q, r.CoverageStart, r.CoverageEnd, r.Date, r.Date, r.CoverageStart, r.CoverageEnd).Scan(&count); e != nil {
 			return e

@@ -23,7 +23,7 @@ IDENTITY = "x-llm-d-inference-fairness-id"
 KEY = "synthetic-key"
 DIGEST = hashlib.sha256(KEY.encode()).hexdigest()
 PATH = "/v1/chat/completions"
-LIMITER_CLUSTER = "outbound|8150||deepseek.ai.svc.cluster.local"
+LIMITER_CLUSTER = "outbound|8080||deepseek.ai.svc.cluster.local"
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -76,7 +76,7 @@ class StandaloneAuth(unittest.TestCase):
                 "docker", "build", "-q", "-f", ROOT / "deploy/standalone/Dockerfile", stage
             ], text=True).strip()
 
-    def start(self, broken=False, queue=True, invalid_pool=False, simulator=False, inject=False):
+    def start(self, broken=False, queue=True, invalid_pool=False, simulator=False, inject=False, observer_port=None, istio=False):
         self.events = []
         servers = {}
         for role in ("auth-service", "epp-pick", "models", "counter-service"):
@@ -97,7 +97,7 @@ class StandaloneAuth(unittest.TestCase):
             self.addCleanup(self.simulator.terminate)
         raw = subprocess.check_output([
             "helm", "template", "deepseek", ROOT / "helm/standalone-envoy", "-n", "ai",
-            "--set", "auth.enabled=true,service.port=8150,"
+            "--set", "auth.enabled=true,service_id=svc,provider_id=provider,provider_name=platform,"
             f"observer.inject_stream_usage_enabled={str(inject).lower()},"
             f"{auth_settings},routing.priority_queue.enabled={str(queue).lower()}"])
         files = next(d["data"] for d in yaml.safe_load_all(raw)
@@ -124,9 +124,35 @@ class StandaloneAuth(unittest.TestCase):
             if role != "auth-service":
                 addr["endpoint"]["address"]["socket_address"].update(
                     address="127.0.0.1", port_value=servers[role].server_port if role in servers else free_port())
+            if role == "observer" and observer_port:
+                addr["endpoint"]["address"]["socket_address"]["port_value"] = observer_port
+        image_args = [self.image]
+        self.istio = istio
+        if istio:
+            # Use the Istio test proxy, which exposes cluster_name during request headers.
+            image_args = ["--entrypoint", "/usr/local/bin/envoy", "istio/proxyv2:1.13.5"]
+            for wasm in ("auth-plugin.wasm", "gateway-observer-v1.wasm", "rate-limiter-plugin.wasm"):
+                image_args[:0] = ["-v", str(ROOT / "dist" / wasm) + ":/opt/wasm/" + wasm + ":ro"]
+            hcm = resources["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+            hcm.pop("rds")
+            hcm["route_config"] = {"name": "pool", "virtual_hosts": [{"name": "inference", "domains": ["*"],
+                "routes": [{"name": "inference", "match": {"prefix": "/"}, "route": {"cluster": LIMITER_CLUSTER}}]}]}
+            resources["clusters"] = [c for c in resources["clusters"] if c["name"] in ("auth-service", "observer", "counter-service")]
+            resources["clusters"].append({"name": LIMITER_CLUSTER, "type": "STATIC", "connect_timeout": "1s",
+                "load_assignment": {"cluster_name": LIMITER_CLUSTER, "endpoints": [{"lb_endpoints": [{"endpoint": {
+                    "address": {"socket_address": {"address": "127.0.0.1", "port_value": servers["models"].server_port}}}}]}]}})
+            filters = []
+            for name in ("auth-wasm.yaml", "gateway-observer.yaml", "rate-limiter-wasm.yaml"):
+                extension = yaml.safe_load(files[name])["resources"][0]
+                plugin = extension["typed_config"]["config"]
+                del plugin["vm_config"]["configuration"]
+                if name == "auth-wasm.yaml":
+                    plugin["configuration"]["value"].update(istio=True, priority_queue_enabled=False)
+                filters.append({"name": extension["name"], "typed_config": extension["typed_config"]})
+            hcm["http_filters"] = filters + [hcm["http_filters"][-1]]
         files["envoy.yaml"] = yaml.safe_dump(config)
         if invalid_pool:
-            files["auth-wasm.yaml"] = files["auth-wasm.yaml"].replace("upstream_port: 8150", "upstream_port: 0")
+            files["auth-wasm.yaml"] = files["auth-wasm.yaml"].replace("service_port: 8080", "service_port: 0")
         if broken:
             files["auth-wasm.yaml"] = files["auth-wasm.yaml"].replace("auth-plugin.wasm", "missing.wasm")
         temp = tempfile.TemporaryDirectory()
@@ -137,12 +163,14 @@ class StandaloneAuth(unittest.TestCase):
         cid = subprocess.check_output([
             "docker", "run", "-d", "-e", "GATEWAY_POD_NAME=deepseek-0",
             "-e", "GATEWAY_POD_NAMESPACE=ai", "--network=host",
-            "-v", temp.name + ":/etc/llm-gateway:ro", self.image,
+            "-v", temp.name + ":/etc/llm-gateway:ro", *image_args,
             "-c", "/etc/llm-gateway/envoy.yaml", "--concurrency", "1", "-l", "warning"
         ], text=True).strip()
         self.addCleanup(subprocess.run, ["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL)
         self.addCleanup(self.save_logs, cid)
-        for _ in range(900):
+        for attempt in range(900):
+            if attempt == 15 and subprocess.check_output(["docker", "inspect", "-f", "{{.State.Running}}", cid]).strip() == b"false":
+                self.fail("Envoy exited before listening")
             try:
                 socket.create_connection(("127.0.0.1", self.port), timeout=.1).close()
                 break
@@ -187,6 +215,8 @@ class StandaloneAuth(unittest.TestCase):
         self.assertEqual(names.count("models"), 1)
         self.assertIn("counter-service", names)
         self.assertEqual(json.loads(self.events[names.index("counter-service")][3])["upstream_cluster"], LIMITER_CLUSTER)
+        if self.istio:
+            return
         picker = self.events[names.index("epp-pick")][2]
         self.assertEqual((picker.get_all(TIER), picker.get_all(IDENTITY)), ([tier], [identity]))
         self.assertNotIn("authorization", picker)
@@ -273,6 +303,52 @@ class StandaloneAuth(unittest.TestCase):
             picker, = [event[2] for event in self.events if event[0] == "epp-pick"]
             self.assertEqual(picker.get(TIER), tier)
             self.assertTrue(any(event[0] == "models" for event in self.events))
+
+    def test_observed_identity(self):
+        self.check_observed_identity(False)
+
+    def test_observed_istio_cluster_identity(self):
+        self.check_observed_identity(True)
+
+    def check_observed_identity(self, istio):
+        import grpc
+        import importlib.util
+        import queue
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run([sys.executable, "-m", "grpc_tools.protoc", "-I", ROOT / "api/observation/v1",
+                            "--python_out=" + out, "observation.proto"], check=True)
+            spec = importlib.util.spec_from_file_location("observation_pb2", Path(out) / "observation_pb2.py")
+            pb = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pb)
+        received = queue.Queue()
+
+        def observe(stream, context):
+            for batch in stream:
+                for frame in batch.frames:
+                    if frame.frame.HasField("start"):
+                        start = frame.frame.start
+                        received.put((start.upstream_cluster, start.pool_service_id, start.pool_provider_id,
+                                      start.pool_provider_name, start.auth_customer_id, start.auth_customer_name))
+                yield pb.ObservationAckBatch(accepted_batch_seq=batch.batch_seq)
+
+        server = grpc.server(ThreadPoolExecutor(max_workers=8))
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("metering.v1.ObservationService", {
+            "Observe": grpc.stream_stream_rpc_method_handler(observe, request_deserializer=pb.ObservationBatch.FromString,
+                                                              response_serializer=pb.ObservationAckBatch.SerializeToString)
+        }),))
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, 0)
+        self.start(observer_port=port, istio=istio)
+        pool = ("", "", "") if istio else ("svc", "provider", "platform")
+        for customer in ({"customer_id": "c1", "customer_name": "客户"}, {}):
+            answer = dict(allowed=True, reason="authorized", inference_tier="high", **customer)
+            self.send((200, json.dumps(answer).encode(), 0), 200, "high", DIGEST)
+            self.assertEqual(received.get(timeout=5), (LIMITER_CLUSTER, *pool,
+                             customer.get("customer_id", ""), customer.get("customer_name", "")))
 
     def test_auth_contract(self):
         self.start()

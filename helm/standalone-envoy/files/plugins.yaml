@@ -78,6 +78,7 @@ plugins:
     parameters:
       scheme: http
       path: /metrics
+      interval: 500ms
   - type: core-metrics-extractor
   - type: max-score-picker
 schedulingProfiles:

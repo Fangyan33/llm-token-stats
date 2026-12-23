@@ -123,6 +123,8 @@ class ChartTests(unittest.TestCase):
                     self.assertIn("epp", clusters)
                     cfg = yaml.safe_load(resources["ConfigMap", "deepseek-epp"]["data"]["plugins.yaml"])
                     plugins = {p["type"] for p in cfg["plugins"]}
+                    metrics = next(p for p in cfg["plugins"] if p["type"] == "metrics-data-source")
+                    self.assertEqual(metrics["parameters"]["interval"], "500ms")
                     self.assertTrue(set(scores.values()) <= plugins)
                     expected = [{"pluginRef": scores[mode], "weight": 1}] if mode in scores else []
                     if mode == "weighted":

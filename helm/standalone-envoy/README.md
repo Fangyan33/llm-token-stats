@@ -147,7 +147,7 @@ auth:
 helm upgrade deepseek helm/standalone-envoy -n ai --reuse-values --set routing.strategy=waiting_requests
 ```
 
-Envoy 通过文件 RDS 加载 `routes.yaml`，两个原生负载均衡集群共享同一份模型 EDS。关闭排队且使用原生策略时跳过调度正文读取和 EPP 调用。常驻 EPP 仍采集模型指标，预加载上下文、运行请求数、等待请求数、KV Cache 插件和最高分选择器，通过 `--watch-config-file` 重载固定名称的 `default` 调度配置。
+Envoy 通过文件 RDS 加载 `routes.yaml`，两个原生负载均衡集群共享同一份模型 EDS。关闭排队且使用原生策略时跳过调度正文读取和 EPP 调用。每个 EPP 副本仍每 500 ms 从每个模型实例的 `/metrics` 抓取一次指标。EPP 预加载上下文、运行请求数、等待请求数、KV Cache 插件和最高分选择器，通过 `--watch-config-file` 重载固定名称的 `default` 调度配置。
 
 Kubernetes 异步投递两份 ConfigMap，升级成功到所有副本生效之间可能短暂使用旧策略。核对各 Envoy 的管理端口 9901 上 `/stats?filter=rds.pool.version_text` 和 EPP 日志中的 `config reload completed` 结果，再用实际请求验证选址。仅改权重时 RDS 版本不变。EPP 拒绝不支持的热更新时继续使用上一次有效配置。
 

@@ -5,6 +5,7 @@ import re
 
 from .cluster import check, wait
 from .target import get
+from .report import note, step
 
 
 def broken_config(original, kind):
@@ -37,6 +38,7 @@ def switch(target, state, expected, new):
     path, current = volume(sts)
     check(sts['metadata']['uid'] == state['uid'] and current == expected,
           'StatefulSet 或挂载已变更，停止覆盖')
+    step(f'核对并切换配置挂载 {current} → {new}，等待所有副本更新')
     if current != new:
         ops = [dict(op='test', path='/metadata/resourceVersion', value=sts['metadata']['resourceVersion']),
                dict(op='test', path=path, value=current), dict(op='replace', path=path, value=new)]
@@ -75,6 +77,7 @@ def write_state(path, state):
 
 
 def verify_fault(target, pod, client, kind):
+    step(f'{pod} 验证普通请求和 SSE，故障目标 {kind or "无"}')
     admin = target.forward(pod, 9901)
     port = target.forward(pod, 8080)
     client.request(port)
@@ -82,11 +85,16 @@ def verify_fault(target, pod, client, kind):
         pass
     if kind == 'wasm':
         log = target.k('logs', pod, '-c', 'envoy')
+        note(f"Wasm 配置拒绝 {log.count('Filesystem config update rejected')} 次，预期至少 2 次且包含缺失路径")
         check(log.count('Filesystem config update rejected') >= 2 and '/missing.wasm' in log,
               '未确认两个 Wasm 配置均加载失败')
     elif kind:
         metric = f'cluster.{kind}.upstream_cx_connect_fail'
-        wait(lambda: int(get(admin, '/stats?filter=' + metric).split(b': ')[1].splitlines()[0]) > 0, 10)
+        def failed_connection():
+            count = int(get(admin, '/stats?filter=' + metric).split(b': ')[1].splitlines()[0])
+            note(f'{metric}={count}，预期 > 0')
+            return count > 0
+        wait(failed_connection, 10)
     else:
         def healthy():
             data = json.loads(get(admin, '/clusters?format=json'))
@@ -94,7 +102,8 @@ def verify_fault(target, pod, client, kind):
                 s['name'] == 'rq_total' and int(s.get('value', 0)) > 0
                 for h in c.get('host_statuses', []) for s in h['stats'])
                 for c in data['cluster_statuses']) for name in ('observer', 'counter-service'))
-        wait(healthy, 10)
+        wait(healthy, 10, '两个依赖均收到请求')
+        note('observer 和 counter-service 均有 rq_total > 0 的实例')
 
 
 def existing_faults(target, client):
@@ -118,6 +127,7 @@ def existing_faults(target, client):
     try:
         for name, (kind, data) in zip(copies, configs.items()):
             with report.case('Fault.' + kind, fatal=True):
+                step(f'创建临时 ConfigMap {name} 注入故障')
                 metadata = dict(name=name, namespace=target.ns, labels={'smoke-run': path.parent.name})
                 target.k('create', '-f', '-', data=json.dumps(dict(
                     kind='ConfigMap', apiVersion='v1', metadata=metadata, data=data, immutable=True)))
@@ -127,6 +137,7 @@ def existing_faults(target, client):
                     verify_fault(target, pod, client, kind)
     finally:
         with report.case('Cleanup.fault', fatal=True):
+            step('恢复原配置并清理临时 ConfigMap')
             restore_fault(target, path)
     with report.case('Fault.Recovery'):
         for pod in target.pods:

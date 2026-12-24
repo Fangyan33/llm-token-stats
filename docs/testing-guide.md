@@ -183,7 +183,33 @@ make smoke-test-standalone GROUPS=routing STRICT=true MODEL=demo-pool
 
 已有池默认不制造饱和，未配置排队时显示 N/A，已配置时显示 SKIP。显式设置 `ENABLE_QUEUE_TEST=true` 后两种池均会临时启用测试配置。用 `MODE=full GROUPS=queue` 在隔离池通过模拟指标制造饱和，验证队列行为，同时确认开关排队时仅替换 EPP。
 
-控制台及 `dist/smoke/<RUN_ID>/report.md`、`report.json` 区分 PASS、FAIL、SKIP、N/A。失败及清理错误返回非零退出码。已有池可设置 `STRICT=true` 将 SKIP 视为失败，full 始终严格检查。
+### 如何查看执行过程和结果？
+
+两种模式默认在终端实时打印用例、步骤、观测值和判定结果，同步写入 `dist/smoke/<RUN_ID>/execution.log`。用例连续约 5 秒没有新输出时会提示已用时间。另开终端可用 `tail -f dist/smoke/<RUN_ID>/execution.log` 跟踪进度。日志不记录请求或响应正文、凭据、用户标识和 Doris 连接串。
+
+下面节选了已有池中 `running_requests` 的一次成功探测，实例名和数值为示例。
+
+```text
+[RUN] Routing.running_requests
+  [3] 所有实例空闲，构造 1 个 SSE 长请求，stream_tokens=1024
+  SSE 实际命中 model-a
+  [4] 发送 4 个探测请求，预期候选 model-b
+  第 1/4 次探测，等待 2s 供 EPP 采集指标
+  请求前，读取各实例 /metrics
+    model-a  running_requests=1
+    model-b  running_requests=0
+  Envoy rq_total 增量 model-a=0，model-b=1
+  实际选择 model-b
+  EPP 204 增量 1，预期 1
+  请求后，读取各实例 /metrics
+    model-a  running_requests=1
+    model-b  running_requests=0
+  命中符合预期，负载排名稳定
+```
+
+每轮都核对请求前后的模型指标。汇总只统计探测请求的命中分布，单独列出 SSE 负载请求数。若已有唯一最优实例，则直接探测。隔离池的“模拟注入”表示写入测试模型的指标值，实际命中由测试模型返回的实例名确认。
+
+同目录的 `report.md` 和 `report.json` 汇总 PASS、FAIL、SKIP、N/A。失败及清理错误返回非零退出码。已有池可设置 `STRICT=true` 将 SKIP 视为失败，full 始终严格检查。
 
 ## 独立 Envoy 端到端测试
 

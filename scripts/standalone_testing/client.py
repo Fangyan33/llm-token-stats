@@ -3,10 +3,12 @@ from contextlib import contextmanager
 import hashlib
 import http.client
 import json
+import time
 from urllib.parse import urlsplit
 import uuid
 
 from .cluster import check
+from .report import note
 
 
 def verify_forward(resp, body):
@@ -55,14 +57,22 @@ class Client:
             conn.close()
 
     def request(self, target, status=200, reason=None, auth_code=None, **kwargs):
+        start = time.monotonic()
+        dest = f'本地转发端口 {target}' if isinstance(target, int) else '外部入口'
+        note(f'发送普通请求 → {dest}，预期 HTTP {status}')
         with self.send(target, **kwargs) as resp:
+            note(f'实际 HTTP {resp.status}，响应头耗时 {time.monotonic()-start:.3f}s')
             check(resp.status == status, f'预期 HTTP {status}，实际 {resp.status}')
             raw = resp.read(8388609)
             check(len(raw) <= 8388608, '响应超过 8 MiB')
             if auth_code:
-                check(json.loads(raw)['error']['code'] == auth_code, '认证拒绝来源错误')
+                code = json.loads(raw)['error']['code']
+                safe = code if code in ('missing_api_key', 'invalid_api_key', 'service_not_allowed') else '未知'
+                note(f'认证错误码预期 {auth_code}，实际 {safe}')
+                check(code == auth_code, '认证拒绝来源错误')
             if reason:
                 check(raw == reason.encode(), '拒绝来源与预期不符')
+                note('拒绝来源与预期一致')
             resp.data = {}
             if status == 200:
                 resp.data = json.loads(raw)
@@ -71,7 +81,11 @@ class Client:
 
     @contextmanager
     def stream(self, target, *, close_after_first=False, **kwargs):
+        start = time.monotonic()
+        dest = f'本地转发端口 {target}' if isinstance(target, int) else '外部入口'
+        note(f'发送 SSE 请求 → {dest}，预期 HTTP 200')
         with self.send(target, stream=True, **kwargs) as resp:
+            note(f'SSE 实际 HTTP {resp.status}')
             check(resp.status == 200, f'SSE HTTP {resp.status}')
             resp.data = {}
             started = False
@@ -84,13 +98,16 @@ class Client:
                 data = line[5:].strip()
                 if data == b'[DONE]':
                     check(started, 'SSE 无数据')
+                    note(f'SSE 收到结束标记，耗时 {time.monotonic()-start:.3f}s')
                     return
                 chunk = json.loads(data)
                 if chunk.get('usage'):
                     resp.data['usage'] = chunk['usage']
                 if not started:
                     started = True
+                    note(f'SSE 收到首片，耗时 {time.monotonic()-start:.3f}s')
                     yield resp
                     if close_after_first:
+                        note('按计划提前关闭 SSE')
                         return
             raise RuntimeError('SSE 缺少结束标记')

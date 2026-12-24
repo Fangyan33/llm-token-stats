@@ -6,6 +6,7 @@ import os
 from urllib.parse import urlencode
 
 from .cluster import check
+from .report import note, step
 
 
 def digest(key):
@@ -68,6 +69,8 @@ class Journal:
         conn = 'port' in identity
         endpoint = 'conn-quota' if conn else 'token-quota'
         shared = conn and identity['api_key_hash'] == digest('')
+        scope = '共享并发' if shared else '独立并发' if conn else 'Token'
+        step(f'设置{scope}上限 {limit} 并回读核对')
         current = self.api.request('GET', endpoint, identity)
         item = next((e for e in self.entries if e['identity'] == identity), None)
         if item is None:
@@ -87,6 +90,7 @@ class Journal:
         self.save()
 
     def restore(self):
+        step(f'恢复 {len(self.entries)} 条规则并核对原值')
         errors = []
         for item in reversed(self.entries.copy()):
             key, endpoint, old = item['identity'], item['endpoint'], item['original']
@@ -105,6 +109,7 @@ class Journal:
                         check(all(old.get(k) == v for k, v in key.items()), '备份身份不匹配')
                         self.api.request('PUT', endpoint, old)
                     check(self.api.request('GET', endpoint, key) == old, '恢复回读失败')
+                note(f'{endpoint} 已恢复')
                 self.entries.remove(item)
                 self.save()
             except Exception as exc:

@@ -7,7 +7,7 @@ from .cluster import Cluster, check
 from .client import Client
 from .probes import Probes
 from .quota import Counter, Journal
-from .report import Skip
+from .report import Skip, note, step
 
 
 def query(sql):
@@ -42,10 +42,12 @@ class Target(Cluster):
             return json.loads(subprocess.check_output(['helm', '--kube-context', self.context,
                               '-n', self.ns, *args, '-o', 'json'], timeout=40))
 
+        step(f'核对集群 {self.context}，命名空间 {self.ns}，Release {self.app}')
         matches = helm('list', '--all', '--filter', '^' + self.app + '$')
         check(len(matches) == 1 and matches[0]['chart'].startswith('standalone-envoy-')
               and matches[0]['status'] == 'deployed', 'Release 类型错误或未完成部署')
         chart = matches[0]
+        note(f"Chart {chart['chart']}，修订版 {chart['revision']}")
         self.values = helm('get', 'values', self.app, '--all')
         svc = self.resource('svc', self.app)
         sts = self.resource('sts', self.app)
@@ -92,6 +94,7 @@ class Target(Cluster):
         check('lb_policy: ' + expected_lb in cm['envoy.yaml'], 'Envoy 原生策略与 Release 不一致')
         check(self.observer['output_mode'] == self.values['observer']['config']['output_mode'],
               'Observer 输出模式与 Release 不一致')
+        note(f'就绪副本 {len(self.pods)}，路由 {self.strategy}，认证 {self.auth}，排队 {self.queue}')
         self.report.meta.update(chart=chart['chart'].removeprefix('standalone-envoy-'), revision=chart['revision'], images=self.images,
                                 strategy=self.strategy, auth=self.auth, queue=self.queue,
                                 replicas=len(self.pods), output=self.observer['output_mode'],
@@ -105,10 +108,12 @@ class Target(Cluster):
             if queue.exists():
                 from .live_queue import restore_queue
                 with report.case('Restore.queue', fatal=True):
+                    step('恢复网关挂载并删除临时排队资源')
                     restore_queue(self, queue)
             fault = report.out.parent / opts.restore / 'fault.json'
             if fault.exists():
                 with report.case('Restore.fault', fatal=True):
+                    step('恢复原始配置并删除故障副本')
                     restore_fault(self, fault)
             files = [report.out.parent / opts.restore / (g + '.json') for g in ('concurrency', 'token')]
             if (fault.exists() or queue.exists()) and not any(f.exists() for f in files):
@@ -132,17 +137,21 @@ class Target(Cluster):
                         max(90, report.meta['flush_ms'] / 1000 + 90))
         if 'basic' in groups:
             with report.case('Basic.Components'):
+                step('逐副本检查存活状态及模型成员')
                 for pod in self.pods:
                     get(self.forward(pod, 9091), '/livez')
                     data = json.loads(get(self.forward(pod, 9901), '/clusters?format=json'))
                     hosts = next(c for c in data['cluster_statuses'] if c['name'] == self.model_cluster)
                     check(hosts.get('host_statuses'), '未发现模型成员')
+                    note(f"{pod} /livez HTTP 200，模型成员 {len(hosts['host_statuses'])} 个")
                     report.meta.setdefault('members', {})[pod] = len(hosts['host_statuses'])
+                step('查询 Counter Service 共享规则')
                 api.request('GET', 'conn-quota', probes.shared)
         probes.forward(opts.url)
         if 'auth' in groups:
             if self.auth:
                 with report.case('Auth.AllowDeny'):
+                    step('验证正常凭据放行和缺失凭据拒绝')
                     client.request(probes.a)
                     client.request(probes.a, 401, auth_code='missing_api_key', key='')
                     if not os.getenv('SMOKE_INVALID_KEY'):
@@ -151,9 +160,10 @@ class Target(Cluster):
                     simulator = (not auth['host'] and
                                  auth['image']['repository'].split('/')[-1] == 'llm-token-stats-auth-simulator')
                     status, code = (403, 'service_not_allowed') if simulator else (401, 'invalid_api_key')
+                    step('验证无效凭据拒绝')
                     client.request(probes.a, status, auth_code=code, key=os.environ['SMOKE_INVALID_KEY'])
             else:
-                report.add('Auth', 'N/A')
+                report.add('Auth', 'N/A', '未启用认证')
         probes.quotas(opts.private, opts.shared)
         if 'routing' in groups:
             with report.case('Routing.' + self.strategy):
@@ -161,8 +171,10 @@ class Target(Cluster):
                 existing_route(client, probes.a, self)
         if 'discovery' in groups:
             with report.case('Discovery.Members'):
+                step('检查成员配置并逐副本发送请求')
                 check(self.resource('cm', self.app + '-upstreams')['data']['upstreams.yaml'], '缺少成员配置')
-                for port in ports:
+                for port, pod in ports.items():
+                    note(f'网关 {pod}')
                     client.request(port)
         if 'queue' in groups:
             if opts.queue:

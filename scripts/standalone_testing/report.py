@@ -2,6 +2,30 @@ import json
 import time
 import traceback
 from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Event, Lock, Thread
+
+
+# Scope helpers to the active smoke case. Shared cluster helpers also run outside smoke tests.
+_active = ContextVar('smoke_report', default=None)
+
+
+def note(message):
+    report = _active.get()
+    if report:
+        report.line('  ' * len(report.steps) + message)
+
+
+def step(message):
+    report = _active.get()
+    if report:
+        report.steps[-1] += 1
+        note(f'[{report.steps[-1]}] {message}')
+
+
+def numeric(value):
+    return str(value) if type(value) in (float, int) or (
+        isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20) else '未知'
 
 
 class Skip(Exception):
@@ -11,10 +35,60 @@ class Skip(Exception):
 class Report:
     def __init__(self, out, meta):
         self.out, self.meta, self.rows = out, meta, []
+        self.steps = []
+        self.lock = Lock()
+        self.log_failed = False
+        self.last_output = time.monotonic()
+
+    def line(self, message):
+        with self.lock:
+            # A closed console or unwritable trace must not prevent entering a cleanup case.
+            if not self.log_failed:
+                try:
+                    with (self.out / 'execution.log').open('a', encoding='utf-8') as log:
+                        print(message, file=log)
+                except OSError:
+                    self.log_failed = True
+                    message += '\n[WARN] execution.log 写入失败，后续日志仅输出到终端'
+            try:
+                print(message, flush=True)
+            except (OSError, UnicodeError):
+                pass
+            self.last_output = time.monotonic()
+
+    @contextmanager
+    def progress(self, name, start):
+        # Keep blocking requests and rollout waits visible without changing their deadlines.
+        done = Event()
+        self.steps.append(0)
+        token = _active.set(self)
+        depth = len(self.steps)
+        prefix = '  ' * depth
+
+        def heartbeat():
+            while not done.wait(max(0.2, self.last_output + 5 - time.monotonic())):
+                now = time.monotonic()
+                if now - self.last_output >= 5 and len(self.steps) == depth:
+                    self.line(f'{prefix}{name} 仍在执行，已用 {now-start:.1f}s')
+
+        worker = Thread(target=heartbeat, daemon=True)
+        try:
+            try:
+                worker.start()
+            except RuntimeError:
+                note('无法启动进度提示，继续执行用例')
+            yield
+        finally:
+            done.set()
+            self.steps.pop()
+            _active.reset(token)
+            if worker.is_alive():
+                worker.join()
 
     def add(self, name, status, detail='', seconds=0):
         self.rows.append(dict(name=name, status=status, detail=detail, seconds=round(seconds, 3)))
-        print(f'[{status}] {name} {detail}', flush=True)
+        prefix = '  ' * len(self.steps)
+        self.line(f'{prefix}[{status}] {name} ({seconds:.3f}s) {detail}'.rstrip())
         self.save()
 
     def save(self):
@@ -29,8 +103,10 @@ class Report:
     @contextmanager
     def case(self, name, fatal=False):
         start = time.monotonic()
+        self.line('  ' * len(self.steps) + '[RUN] ' + name)
         try:
-            yield
+            with self.progress(name, start):
+                yield
         except Skip as exc:
             self.add(name, 'SKIP', str(exc), time.monotonic()-start)
         except BaseException as exc:

@@ -13,6 +13,7 @@ from .fault import switch, volume, write_state
 from .quota import digest
 from .routing import verify_order
 from .target import get
+from .report import step, note
 
 
 def render(target, values):
@@ -162,10 +163,12 @@ class QueueTest:
         return saturation(get(self.metrics, '/metrics').decode())
 
     def idle(self):
+        note('等待 EPP 饱和度 < 1，上限 12s')
         deadline = time.monotonic() + 12
         while True:
             value = self.level()
             if value is not None and value < 1:
+                note(f'EPP 已空闲，饱和度 {value:g} < 1')
                 return
             check(time.monotonic() < deadline, '未观察到空闲状态，请检查指标或调高 SMOKE_QUEUE_KV_THRESHOLD')
             time.sleep(.3)
@@ -205,6 +208,7 @@ class QueueTest:
         while not any(e['outcome'] == outcome for e in self.records[before:]):
             check(time.monotonic() < deadline, '未观察到 EPP 的 ' + outcome)
             time.sleep(.05)
+        note(f'EPP 实际结果 {outcome}')
         self.report.meta.setdefault('queue_outcomes', []).append(outcome)
 
     def send(self, code, port=None):
@@ -218,6 +222,7 @@ class QueueTest:
     @contextmanager
     def busy(self):
         # Close the load stream before waiting for queued probes to complete.
+        step('构造 1 个 SSE 长请求，等待 EPP 饱和度 ≥ 1，上限 6s')
         response = self.client.send(self.load_port, stream=True, stream_tokens=1024, ignore_eos=self.simulator,
                                     prompt='List the integers from 1 to 500, one per line.')
         with response:
@@ -231,6 +236,7 @@ class QueueTest:
                     break
                 check(time.monotonic() < deadline, '真实指标未触发 EPP 饱和，请检查模型指标或负载持续时间')
                 time.sleep(.15)
+            note(f'负载 SSE HTTP {response.status}，实际饱和度 {value:g}')
             self.report.meta.setdefault('queue_saturation', []).append(value)
             yield
         self.idle()
@@ -239,8 +245,10 @@ class QueueTest:
         with ThreadPoolExecutor(5) as workers:
             pending, enqueued = [], []
             with self.busy():
+                step('依次发送 5 个请求，预期优先级为低、中、高、高、高')
                 seen = {e['requestID'] for e in self.events('Item enqueued.')}
                 for code, port in zip('LMAAB', self.pending_ports):
+                    note(f'发送第 {len(pending)+1}/5 个请求，等待对应入队事件，上限 3s')
                     pending.append(workers.submit(self.send, code, port))
                     deadline = time.monotonic() + 3
                     while True:
@@ -249,18 +257,23 @@ class QueueTest:
                                       e['flowKey'].split(':')[0] == digest(self.keys[code])), None)
                         if event:
                             enqueued.append(event)
+                            priority = event['flowKey'].split(':')[-1]
+                            safe = priority if priority in ('-10', '0', '100') else '未知'
+                            note(f'第 {len(enqueued)} 个请求已入队，实际优先级 {safe}')
                             seen.add(event['requestID'])
                             break
                         check(time.monotonic() < deadline, '未观察到测试身份入队')
                         time.sleep(.1)
                 check(not any(f.done() for f in pending), '饱和期间提前放行')
                 before = len(self.records)
+                step('第 6 个请求验证队满回退，预期 RejectedCapacity')
                 self.send('M')
                 self.expect_outcome(before, 'RejectedCapacity')
                 check(not any(f.done() for f in pending), '队满未及时回退')
                 check(self.level() >= 1, '测试请求未持续饱和')
             for future in pending:
                 future.result()
+            note('5 个排队请求均返回 HTTP 200')
         order = verify_order(enqueued, self.events('Item dispatched.'), self.keys)
         self.report.meta['queue_dispatch_order'] = order
         check([e['flowKey'].split(':')[-1] for e in enqueued] == ['-10', '0', '100', '100', '100'],
@@ -270,11 +283,14 @@ class QueueTest:
         # High-volume EPP trace logs can rotate during the ten-second wait.
         # Verify the exact per-priority counter delta across this isolated probe.
         with self.busy():
+            step('低优先级请求验证超时回退，预期 10 ≤ 耗时 < 17s')
             before = low_priority_outcomes(get(self.metrics, '/metrics').decode())
             start = time.monotonic()
             self.send('L')
             elapsed = time.monotonic() - start
             after = low_priority_outcomes(get(self.metrics, '/metrics').decode())
+            note(f'实际耗时 {elapsed:.3f}s，低优先级总数 {before[0]:g} → {after[0]:g}，'
+                 f'EvictedTTL {before[1]:g} → {after[1]:g}，预期各增 1')
             check(after == (before[0] + 1, before[1] + 1), '低优先级请求未唯一触发 EvictedTTL')
             check(10 <= elapsed < 17 and self.level() >= 1, '排队超时回退未确认')
             self.report.meta.setdefault('queue_outcomes', []).append('EvictedTTL')
@@ -294,6 +310,7 @@ def existing_queue(target, client):
     check(0 < threshold <= 1, 'SMOKE_QUEUE_KV_THRESHOLD 应在 (0,1] 范围内')
     simulator = os.getenv('SMOKE_QUEUE_SIMULATOR', 'false') == 'true'
     report.meta['queue_load_metric'] = 'running_requests' if simulator else 'kv_cache_or_waiting'
+    step(f"创建临时排队资源 {name}，负载指标 {report.meta['queue_load_metric']}")
     resources = temporary_resources(target, name, threshold, simulator)
     state = dict(target=target.identity, uid=sts['metadata']['uid'])
     write_state(path, state)
@@ -313,5 +330,6 @@ def existing_queue(target, client):
                 test.timeout()
     finally:
         with report.case('Cleanup.queue', fatal=True):
+            step('恢复原配置并删除临时排队资源')
             restore_queue(target, path)
     client.request(target.forward(target.pods[0], 8080))

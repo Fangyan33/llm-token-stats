@@ -50,9 +50,9 @@ def main():
     run = uuid.uuid4().hex
     out = Path('dist/smoke') / run
     out.mkdir(parents=True, mode=0o700)
-    print('报告目录', out)
     report = Report(out, dict(context=opts.context, namespace=opts.namespace,
                               release=opts.release, mode='restore' if opts.restore else opts.mode))
+    report.line(f'报告目录 {out}')
     target = Target(opts, report)
     try:
         with report.case('Release', fatal=True):
@@ -66,10 +66,10 @@ def main():
         report.add('Run', 'FAIL', str(exc) if type(exc) is RuntimeError else type(exc).__name__)
     finally:
         target.close()
-    print(dict(Counter(r['status'] for r in report.rows)))
+    report.line(str(dict(Counter(r['status'] for r in report.rows))))
     if any(r['status'] == 'FAIL' and r['name'].startswith(('Cleanup.', 'Restore.')) for r in report.rows):
         if opts.mode == 'existing':
-            print('make smoke-test-standalone-restore CONTEXT=%s NAMESPACE=%s RELEASE=%s RUN_ID=%s' %
+            report.line('make smoke-test-standalone-restore CONTEXT=%s NAMESPACE=%s RELEASE=%s RUN_ID=%s' %
                   (opts.context, opts.namespace, opts.release, opts.restore or run))
     return 0 if report.success(opts.strict or opts.mode == 'full') else 1
 

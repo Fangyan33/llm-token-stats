@@ -14,7 +14,7 @@ import smoke_standalone as smoke
 from standalone_testing.quota import Journal, digest
 from standalone_testing.client import Client
 from standalone_testing.probes import Probes, verify_events
-from standalone_testing.report import Report
+from standalone_testing.report import Report, step
 from standalone_testing.routing import (attributed_hit, counters, existing_route, load_value,
                                         preferred, verify_order)
 from standalone_testing.report import Skip
@@ -229,13 +229,13 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(preferred({'a': [1], 'b': [0], 'c': [0]}), {'b', 'c'})
 
     def test_running_requests_without_model_header(self):
-        for scenario, error in [('idle_hit', None), ('busy_hit', RuntimeError),
+        for scenario, error in [('idle_hit', None), ('loaded', None), ('busy_hit', RuntimeError),
                                 ('early_end', Skip), ('background', Skip), ('no_picker', RuntimeError)]:
             with self.subTest(scenario=scenario), patch('standalone_testing.routing.time.sleep'), \
                     patch('standalone_testing.routing.model_hosts') as hosts, \
                     patch('standalone_testing.target.get') as get:
                 target = MagicMock(strategy='running_requests', pods=['gateway'])
-                target.report.meta = {}
+                target.report = Report(self.path.parent, {})
                 target.k.return_value = json.dumps(dict(items=[
                     dict(status=dict(podIP=ip), metadata=dict(name=name))
                     for ip, name in [('10.0.0.1', 'vllm'), ('10.0.0.2', 'sglang')]]))
@@ -259,18 +259,46 @@ class SmokeTests(unittest.TestCase):
                         n = 0 if scenario == 'no_picker' else client.request.call_count
                         return f'cluster.epp-pick.upstream_rq_204: {n}'.encode()
                     if pod == 'vllm':
-                        return f'vllm:num_requests_running {int(client.stream.called)}'.encode()
+                        active = int(client.stream.called or scenario == 'loaded')
+                        return f'vllm:num_requests_running {active}'.encode()
                     return b'sglang:num_running_reqs 0'
 
                 hosts.side_effect = snapshot
                 get.side_effect = read
-                if error:
-                    with self.assertRaises(error):
-                        existing_route(client, 8080, target)
-                else:
+                with patch('sys.stdout', new_callable=io.StringIO) as output, \
+                        target.report.case('Routing.running_requests'):
                     existing_route(client, 8080, target)
+                log = output.getvalue()
+                status = {None: 'PASS', RuntimeError: 'FAIL', Skip: 'SKIP'}[error]
+                self.assertEqual(target.report.rows[-1]['status'], status)
+                if scenario == 'loaded':
+                    client.stream.assert_not_called()
+                    self.assertIn('无需额外负载请求', log)
+                    self.assertIn('负载请求 0 个', log)
+                else:
+                    self.assertIn('构造 1 个 SSE', log)
+                    self.assertIn('SSE 实际命中 vllm', log)
+                    client.stream.return_value.__exit__.assert_called_once()
+                self.assertIn('vllm  running_requests=1', log)
+                self.assertIn('sglang  running_requests=0', log)
+                self.assertIn('预期候选 sglang', log)
+                if scenario in ('idle_hit', 'loaded'):
                     self.assertEqual(target.report.meta['routing']['hits'], ['sglang'] * 4)
-                client.stream.return_value.__exit__.assert_called_once()
+                    self.assertEqual(log.count('实际选择 sglang'), 4)
+                    self.assertEqual(log.count('EPP 204 增量 1'), 4)
+                    self.assertIn('探测请求 4 个，符合预期 4/4', log)
+                    self.assertIn('探测命中分布 vllm=0，sglang=4', log)
+                elif scenario == 'busy_hit':
+                    self.assertIn('实际选择 vllm', log)
+                    self.assertIn('命中实例与稳定指标排名不符', log)
+                elif scenario == 'early_end':
+                    self.assertIn('rq_active=0', log)
+                    self.assertNotIn('实际选择', log)
+                elif scenario == 'background':
+                    self.assertIn('rq_total 增量 vllm=0，sglang=2', log)
+                    self.assertNotIn('实际选择', log)
+                else:
+                    self.assertIn('EPP 204 增量 0', log)
 
     def test_native_hit_without_response_header(self):
         host = dict(address=dict(socket_address=dict(address='127.0.0.1', port_value=8000)),
@@ -364,6 +392,49 @@ class SmokeTests(unittest.TestCase):
             self.book.set(token, 0)
         Journal(self.api, self.path, self.target, True).restore()
         self.assertFalse(self.api.rules)
+
+    @patch('sys.stdout', new_callable=io.StringIO)
+    def test_nested_execution_log(self, output):
+        report = Report(self.path.parent, {})
+        with report.case('Outer'):
+            step('准备')
+            with report.case('Inner'):
+                step('观测')
+                raise Skip('样本不足')
+            step('回收')
+        log = (report.out / 'execution.log').read_text()
+        self.assertEqual(log, output.getvalue())
+        self.assertIn('[RUN] Outer\n  [1] 准备\n  [RUN] Inner\n    [1] 观测', log)
+        self.assertIn('  [SKIP] Inner', log)
+        self.assertIn('样本不足\n  [2] 回收\n[PASS] Outer', log)
+        self.assertEqual(json.loads((report.out / 'report.json').read_text())['cases'], report.rows)
+
+    @patch('sys.stdout', new_callable=io.StringIO)
+    def test_trace_error_does_not_skip_cleanup(self, output):
+        report = Report(self.path.parent, {})
+        (report.out / 'execution.log').mkdir()
+        restore = MagicMock()
+        with report.case('Cleanup.token', fatal=True):
+            step('恢复规则')
+            restore()
+        restore.assert_called_once()
+        self.assertEqual(output.getvalue().count('[WARN]'), 1)
+        self.assertIn('[PASS] Cleanup.token', output.getvalue())
+
+    @patch('sys.stdout', new_callable=io.StringIO)
+    def test_log_excludes_private_data(self, output):
+        report = Report(self.path.parent, {})
+        client = Client('model', 'secret-key', 'secret-user')
+        with report.case('Auth.AllowDeny'), patch.object(client, 'send') as send:
+            response = send.return_value.__enter__.return_value
+            response.status = 403
+            response.read.return_value = b'{"error":{"code":"secret-code","message":"secret-message"}}'
+            client.request('https://secret-host', 403, auth_code='service_not_allowed', prompt='secret-prompt')
+        self.assertIn('认证错误码预期 service_not_allowed，实际 未知', output.getvalue())
+        self.assertIn('[FAIL]', output.getvalue())
+        self.assertNotIn('secret-', output.getvalue())
+        for name in ('execution.log', 'report.json', 'report.md'):
+            self.assertNotIn('secret-', (report.out / name).read_text())
 
     @patch('sys.stdout', new_callable=io.StringIO)
     def test_strict(self, output):

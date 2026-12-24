@@ -8,7 +8,7 @@
 | --- | --- |
 | `001_init.sql` | 原始事件、持久冲突、拒收诊断；事件冲突、事件明细、请求诊断及有效用量四个逻辑视图 |
 | `002_consumer_coordination.sql` | 重算通知、消费批次凭据、消费起点及缺口四张表 |
-| `003_usage_summaries.sql` | 统一请求统计投影、日/月异步物化视图、刷新任务/输入/状态三张表 |
+| `003_usage_summaries.sql` | 统一请求统计投影、小时查询视图、小时/日/月异步物化视图、刷新任务/输入/状态三张表 |
 | `004_observer_direct.sql` | Observer 直写的拒绝记录和批次凭据 |
 
 最终共 12 张实体表、5 个逻辑视图、2 个异步物化视图。完整职责和字段见[数据库字典](../../docs/doris-database-schema.md)。名称快照、全部字段和注释直接随初始化创建。旧日/月实体表、旧临时分区发布状态和转发视图不再创建，也不提供 PostgreSQL usage 迁移。
@@ -45,7 +45,9 @@ docker compose -f deploy/doris/compose.yaml exec doris mysql -uroot -h127.0.0.1 
 
 Consumer 确认原始/拒收、冲突、通知和批次凭据全部可见后才提交 Kafka offset。Stream Load 每批固定 label，使用 `format: json`、`read_json_by_line: true`、`max_filter_ratio: 0`、`timezone: Asia/Shanghai`，核对状态、行数和可见性。未知 schema 暂停对应分区。
 
-日/月视图均延迟构建、手动指定分区刷新。独立 Go usage-worker 每天北京时间 01:00（UTC 控制面 cron 为 `0 17 * * *`） 生成昨日统计并修正历史日期，月视图嵌套读取日视图。初始化不启动计算；任务配置与历史回填见[调度与恢复](../../docs/doris-summary-coordination.md)。统计 HTTP API 尚未实现。
+已有 009 版本库先暂停 usage-worker，等在途任务结束后执行 [010_usage_hourly.sql](../../migrations/doris/upgrades/010_usage_hourly.sql)，再部署新版 Worker 和 CronJob。该迁移保留日、月数据与刷新状态。
+
+三种物化视图均延迟构建、手动指定分区刷新。usage-worker 每小时整点刷新小时统计，查询 `usage_hourly` 获取已结束小时。每天北京时间 01:00 生成昨日统计并修正历史日期，月视图嵌套读取日视图。初始化不启动计算；任务配置与历史回填见[调度与恢复](../../docs/doris-summary-coordination.md)。统计 HTTP API 尚未实现。
 
 ## Kubernetes
 

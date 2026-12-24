@@ -81,14 +81,40 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 	if e = w.recover(ctx, today, cutoff); e != nil {
 		return e
 	}
-	phase = "purge"
-	if e = w.purge(ctx, cutoff); e != nil {
-		return e
+	daily := !w.Scheduled || from != ""
+	if !daily && !now.Before(today.Add(time.Hour)) {
+		marker, err := w.Store.state(ctx, "SCHEDULE", statwindow.Date(today))
+		if err != nil {
+			return err
+		}
+		daily = marker.Status != "SUCCEEDED"
+	}
+	if daily {
+		phase = "purge"
+		if e = w.purge(ctx, cutoff); e != nil {
+			return e
+		}
 	}
 	phase = "refresh"
 	parts, e := w.Store.partitions(ctx, "events_raw")
 	if e != nil {
 		return e
+	}
+	if from == "" {
+		hour := now.In(statwindow.Location()).Truncate(time.Hour)
+		if hour.After(today) {
+			if e = w.hourly(ctx, parts, today, hour, "", true); e != nil {
+				return e
+			}
+		} else if today.After(start) {
+			if e = w.hourly(ctx, parts, today.AddDate(0, 0, -1), today, "", false); e != nil {
+				return e
+			}
+		}
+	}
+	if !daily {
+		logging.Info("summary_run_completed", "duration_ms", time.Since(started).Milliseconds())
+		return nil
 	}
 	// Group work by month, yesterday's month first. Earlier months remain ordered.
 	months := map[string][]time.Time{}
@@ -113,7 +139,11 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 	gaps := false
 	for _, m := range keys {
 		logging.Debug("summary_month_selected", "stat_month", m, "day_count", len(months[m]))
-		for _, d := range months[m] {
+		days := months[m]
+		if from == "" && m == recent && len(days) > 1 {
+			days[0], days[len(days)-1] = days[len(days)-1], days[0]
+		}
+		for _, d := range days {
 			if e = ctx.Err(); e != nil {
 				return e
 			}
@@ -129,6 +159,9 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 				if e = w.Store.saveState(ctx, state); e != nil {
 					return e
 				}
+				if e = w.hourGap(ctx, date); e != nil {
+					return e
+				}
 				gaps = true
 				continue
 			}
@@ -140,6 +173,13 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 				if e = w.execute(ctx, "DAY", d, ids, nil, d, d.AddDate(0, 0, 1)); e != nil {
 					return e
 				}
+				state, e = w.Store.state(ctx, "DAY", date)
+				if e != nil {
+					return e
+				}
+			}
+			if e = w.hourly(ctx, parts, d, d.AddDate(0, 0, 1), state.SuccessID, from != ""); e != nil {
+				return e
 			}
 		}
 		month, _ := ParseDate(m)
@@ -191,6 +231,14 @@ func (w *Worker) Run(ctx context.Context, from, to string) (result error) {
 	if gaps {
 		return logging.WithCause("summary_coverage_gap", nil)
 	}
+	if from == "" && !now.Before(today.Add(time.Hour)) {
+		if e = w.Guard.Check(ctx); e != nil {
+			return e
+		}
+		if e = w.Store.saveState(ctx, State{Kind: "SCHEDULE", Date: statwindow.Date(today), Status: "SUCCEEDED", RefreshedAt: stamp()}); e != nil {
+			return e
+		}
+	}
 	logging.Info("summary_run_completed", "duration_ms", time.Since(started).Milliseconds())
 	return nil
 }
@@ -205,10 +253,19 @@ func (w *Worker) recover(ctx context.Context, today, cutoff time.Time) error {
 		if e != nil {
 			return e
 		}
-		if r.Kind != "DAY" && r.Kind != "MONTH" {
-			return logging.WithCause("invalid_run_kind", nil)
+		view, partition, err := refreshTarget(r.Kind, d)
+		if err != nil {
+			return err
 		}
-		if !d.Before(today) {
+		if r.View != view || r.Partition != partition {
+			return logging.WithCause("invalid_run_target", nil)
+		}
+		if r.Kind == "HOUR" {
+			if err = validateHourWindow(r); err != nil {
+				return err
+			}
+		}
+		if d.After(today) || (d.Equal(today) && r.Kind != "HOUR") {
 			return logging.WithCause("pending_run_outside_window", nil)
 		}
 		if d.Before(cutoff) {
@@ -237,15 +294,6 @@ func (w *Worker) recover(ctx context.Context, today, cutoff time.Time) error {
 				return e
 			}
 			continue
-		}
-		expectedView := "usage_daily_mv"
-		next := d.AddDate(0, 0, 1)
-		if r.Kind == "MONTH" {
-			expectedView = "usage_monthly_mv"
-			next = d.AddDate(0, 1, 0)
-		}
-		if r.View != expectedView || r.Partition != partitionName(d, next) {
-			return logging.WithCause("invalid_run_target", nil)
 		}
 		if r.Kind == "DAY" {
 			rows, e := w.Store.rows(ctx, "SELECT notification_id FROM "+w.Store.table("summary_mv_refresh_inputs")+" WHERE stat_date=? AND refresh_id=? ORDER BY notification_id", r.Date, r.ID)
@@ -278,7 +326,7 @@ func (w *Worker) recover(ctx context.Context, today, cutoff time.Time) error {
 	return nil
 }
 func (w *Worker) checkDefinitions(ctx context.Context) error {
-	for _, name := range []string{"usage_daily_mv", "usage_monthly_mv"} {
+	for _, name := range summaryViews {
 		rows, e := w.Store.rows(ctx, "SHOW CREATE MATERIALIZED VIEW "+w.Store.table(name))
 		if e != nil {
 			return e
@@ -301,7 +349,7 @@ func (w *Worker) checkDefinitions(ctx context.Context) error {
 }
 func (w *Worker) purge(ctx context.Context, cutoff time.Time) error {
 	// Recovery precedes purge, and no MV job may still be active.
-	for _, v := range []string{"usage_daily_mv", "usage_monthly_mv"} {
+	for _, v := range summaryViews {
 		ts, e := w.Store.tasks(ctx, v)
 		if e != nil {
 			return e
@@ -387,6 +435,9 @@ func (w *Worker) purgeTable(ctx context.Context, table string, cutoff time.Time)
 		state.Status = "EXPIRED"
 		state.ErrorCode = ""
 		if table == "events_raw" {
+			if e = w.Store.saveState(ctx, State{Kind: "HOUR", Date: date, Status: "EXPIRED"}); e != nil {
+				return e
+			}
 			ids, e := w.Store.notifications(ctx, date)
 			if e != nil {
 				return e

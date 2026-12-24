@@ -1,8 +1,8 @@
-# 日/月用量物化视图
+# 小时、日、月用量物化视图
 
-请求按**北京时间的开始日期**归入日汇总。例如，请求在 23:59 开始、次日 00:01 结束，仍计入开始当天。当天只采集原始事件，次日生成日汇总（T+1）。当月汇总累计到昨天。
+请求按**北京时间的开始日期**归入日汇总。例如，请求在 23:59 开始、次日 00:01 结束，仍计入开始当天。当天按小时汇总，次日生成日汇总（T+1）。当月汇总累计到昨天。
 
-`usage-worker` 是独立的 Go 程序，每天刷新一次 Doris 4.1.3 异步物化视图。它先更新日视图，再从日视图计算月汇总。统计 HTTP API 尚未实现。刷新顺序和恢复逻辑见[实现计划](plan/daily-monthly-summary-design.md)。
+`usage-worker` 是独立的 Go 程序，每小时刷新一次 Doris 4.1.3 异步物化视图。每天北京时间 01:00 还会先更新日视图，再从日视图计算月汇总。统计 HTTP API 尚未实现。刷新顺序和恢复逻辑见[实现计划](plan/daily-monthly-summary-design.md)。
 
 项目固定使用 `Asia/Shanghai`，不依赖主机或查询客户端的默认时区。Unix 毫秒时间戳保持标准数值，不加 8 小时；Consumer 在写入前生成北京时间的 `request_date`，SQL 会话和 Stream Load 同步使用该时区，`DATETIME(3)` 审计时间也按北京时间写入。无需在查询时逐行转换日期。
 
@@ -10,6 +10,8 @@
 SET time_zone = 'Asia/Shanghai';
 -- 北京时间 2026-11-22 全天，一条观察请求一行，冲突请求保留诊断标记。
 SELECT * FROM metering.requests WHERE request_date = '2026-11-22';
+-- 已结束且刷新成功的小时。
+SELECT * FROM metering.usage_hourly WHERE request_date = '2026-11-22';
 -- 已由 Worker 刷新的北京时间日汇总；未知值保持 NULL。
 SELECT * FROM metering.usage_daily_mv WHERE request_date = '2026-11-22';
 -- 北京时间自然月；当前月累计到昨日。
@@ -22,6 +24,8 @@ SELECT * FROM metering.usage_monthly_mv WHERE request_month = '2026-11-01';
 flowchart LR
   events_raw --> usage_effective
   request_conflict_ids --> usage_effective
+  usage_effective --> usage_hourly_mv --> usage_hourly
+  summary_mv_refresh_state --> usage_hourly
   usage_effective --> usage_daily_mv
   usage_daily_mv --> usage_monthly_mv
   summary_dirty_notifications --> usage-worker
@@ -29,9 +33,9 @@ flowchart LR
   usage-worker --> usage_monthly_mv
 ```
 
-日视图直接读取 `usage_effective`。每条输入和输出 token 均有值的响应贡献一条记录，按持久冲突标记排除冲突。请求开始事件只用于请求诊断。
+小时和日视图直接读取 `usage_effective`。每条输入和输出 token 均有值的响应贡献一条记录，按持久冲突标记排除冲突。请求开始事件只用于请求诊断。
 
-两层物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id、service_name、provider_name、customer_name 十二个维度。
+三种物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id、service_name、provider_name、customer_name 十二个维度。
 
 服务、供应商、API Key 等报表从相同基础粒度再次 GROUP BY；不混存重复的总计行。
 
@@ -52,7 +56,7 @@ flowchart LR
 
 ## 时间范围和生命周期
 
-原始、日、月统计统一保留“前 12 个完整自然月＋当月”。例如 2026-10-28 保留起点为 2025-10-01，正常统计截止 2026-10-27。所有边界按北京时间，查询范围左闭右开。
+原始、小时、日、月统计统一保留“前 12 个完整自然月＋当月”。例如 2026-10-28 保留起点为 2025-10-01，日、月统计截止 2026-10-27。所有边界按北京时间，查询范围左闭右开。
 
 明细继续按日分区，Doris 自动预建当天及未来两日；不再按固定 365 天自动删除。Worker 按月首边界清理过期分区。Doris 禁止在启用动态分区时手动删除，因此任务在清理单表期间暂停动态分区，退出时恢复自动创建；异常或崩溃后的下一轮也恢复该设置。冲突标记、通知及消费恢复凭据不随明细过期一起删除。
 
@@ -60,7 +64,9 @@ flowchart LR
 
 ## 刷新和恢复
 
-Worker 只刷新已结束的北京时间日期。正常运行优先处理昨日所在月份，并补齐历史通知和停机遗漏；回填按月顺序执行。当日和未来日期可以存在空分区元数据。
+小时物化视图按 `request_date` 分区，按北京时间整点 `request_hour` 分组。每小时重算当天分区，午夜重算昨天。查询视图按 HOUR 成功状态和覆盖截止整点过滤。日版本变化或小时覆盖缺失时重算历史小时，按维度累加全部指标，与日汇总双向对账。小时任务不确认日期通知。
+
+日、月汇总只计算已结束的北京时间日期。正常运行优先处理昨日所在月份，并补齐历史通知和停机遗漏；回填按月顺序执行。当日和未来日期可以存在空分区元数据。
 
 日刷新校验 Doris 任务和指标后，仅确认它捕获的通知。月刷新等待该月应有的日覆盖完整，并按日结果对账；日成功后中断或月失败时，下轮可以继续。日/月分区之间没有原子发布保证。
 

@@ -34,6 +34,15 @@ class DorisSQLTests(unittest.TestCase):
         views = init[init.index('CREATE MATERIALIZED VIEW'):init.index('CREATE TABLE')]
         self.assertEqual(upgrade[upgrade.index('CREATE MATERIALIZED VIEW'):].strip(), views.strip())
 
+    def test_hourly_upgrade_matches_fresh_install(self):
+        root = Path(__file__).resolve().parents[1] / 'migrations/doris'
+        init = (root / 'metering/003_usage_summaries.sql').read_text()
+        upgrade = (root / 'upgrades/010_usage_hourly.sql').read_text()
+        self.assertEqual(init[init.index('-- 小时汇总'):], upgrade[upgrade.index('-- 小时汇总'):])
+        self.assertIn('CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_hourly_mv', upgrade)
+        self.assertIn('CREATE VIEW IF NOT EXISTS metering.usage_hourly', upgrade)
+        self.assertNotIn('DROP ', upgrade)
+
     def test_single_be_render_only_sets_database_replica_policy(self):
         root = Path(__file__).resolve().parents[1] / 'migrations/doris/metering'
         for name in MIGRATIONS:

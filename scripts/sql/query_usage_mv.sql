@@ -1,6 +1,14 @@
 -- Internal examples only. Bind authenticated customer IDs in a future query API.
 SET time_zone = 'Asia/Shanghai';
 -- request_date/request_month are Beijing business dates; Unix milliseconds stay unchanged.
+-- Completed Beijing hours only. Check HOUR coverage before interpreting absent rows.
+SELECT request_hour, cluster_name, deployment_environment, model,
+       SUM(usage_record_count) AS usage_record_count, SUM(total_tokens) AS total_tokens
+FROM metering.usage_hourly
+WHERE request_date = CURRENT_DATE()
+GROUP BY request_hour, cluster_name, deployment_environment, model
+ORDER BY request_hour;
+
 -- Provider totals, including unknown customers; current day is never included.
 SELECT request_date, cluster_name, deployment_environment, provider_id,
        SUM(usage_record_count) AS usage_record_count, SUM(total_tokens) AS total_tokens

@@ -17,10 +17,11 @@ type Guard interface {
 	Close() error
 }
 type Worker struct {
-	Store  *Store
-	Config Settings
-	Guard  Guard
-	Now    func() time.Time
+	Store     *Store
+	Config    Settings
+	Guard     Guard
+	Now       func() time.Time
+	Scheduled bool
 }
 
 func newID() string { // UUID v4 without a new dependency.
@@ -187,6 +188,11 @@ func (w *Worker) refresh(ctx context.Context, r *Run) error {
 }
 func (w *Worker) finish(ctx context.Context, r *Run) error {
 	if e := w.validate(ctx, *r); e != nil {
+		// A completed task with inconsistent data needs a new refresh, not another poll.
+		if r.Kind == "HOUR" {
+			r.Status = "FAILED"
+			r.ErrorCode = "hourly_validation_failed"
+		}
 		return e
 	}
 	s, e := w.Store.state(ctx, r.Kind, r.Date)
@@ -215,14 +221,16 @@ func (w *Worker) finish(ctx context.Context, r *Run) error {
 func (w *Worker) execute(ctx context.Context, kind string, date time.Time, ids []string, versions map[string]string, start, end time.Time) error {
 	started := time.Now()
 	logging.Info("summary_refresh_started", "period_type", kind, "period_start", date.Format("2006-01-02"), "notification_count", len(ids))
-	view := "usage_daily_mv"
-	next := date.AddDate(0, 0, 1)
-	if kind == "MONTH" {
-		view = "usage_monthly_mv"
-		next = date.AddDate(0, 1, 0)
+	view, partition, err := refreshTarget(kind, date)
+	if err != nil {
+		return err
 	}
-	r := Run{Kind: kind, Date: date.Format("2006-01-02"), ID: newID(), Status: "PENDING", View: view, Partition: partitionName(date, next), InputCount: len(ids), InputDigest: events.Tuple(ids), DailyVersions: versions, CoverageStart: start.Format("2006-01-02"), CoverageEnd: end.Format("2006-01-02"), StartedAt: stamp()}
-	if kind == "MONTH" {
+	r := Run{Kind: kind, Date: date.Format("2006-01-02"), ID: newID(), Status: "PENDING", View: view, Partition: partition, InputCount: len(ids), InputDigest: events.Tuple(ids), DailyVersions: versions, CoverageStart: start.Format("2006-01-02"), CoverageEnd: end.Format("2006-01-02"), StartedAt: stamp()}
+	if kind == "HOUR" {
+		r.CoverageStart = start.Format(hourLayout)
+		r.CoverageEnd = end.Format(hourLayout)
+	}
+	if kind == "MONTH" || kind == "HOUR" {
 		r.InputCount = len(versions)
 		r.InputDigest = events.Tuple(versions)
 	}
@@ -253,6 +261,22 @@ func (w *Worker) execute(ctx context.Context, kind string, date time.Time, ids [
 	logging.Info("summary_refresh_completed", "refresh_id", r.ID, "task_id", r.TaskID, "view", r.View, "partition", r.Partition, "duration_ms", time.Since(started).Milliseconds())
 	return nil
 }
+
+var summaryViews = []string{"usage_daily_mv", "usage_monthly_mv", "usage_hourly_mv"}
+
+func refreshTarget(kind string, day time.Time) (string, string, error) {
+	switch kind {
+	case "DAY":
+		return "usage_daily_mv", partitionName(day, day.AddDate(0, 0, 1)), nil
+	case "HOUR":
+		return "usage_hourly_mv", partitionName(day, day.AddDate(0, 0, 1)), nil
+	case "MONTH":
+		return "usage_monthly_mv", partitionName(day, day.AddDate(0, 1, 0)), nil
+	default:
+		return "", "", logging.WithCause("invalid_run_kind", nil)
+	}
+}
+
 func partitionName(a, b time.Time) string {
 	return "p_" + a.Format("20060102") + "_" + b.Format("20060102")
 }
@@ -271,6 +295,9 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
  OR (cached_write_known_requests=0 AND cached_write_tokens IS NOT NULL)
  OR (reasoning_known_requests=0 AND reasoning_tokens IS NOT NULL)
  OR (reported_total_known_requests=0 AND reported_total_tokens IS NOT NULL)`
+	if r.Kind == "HOUR" {
+		bad += " OR request_hour IS NULL OR CAST(request_hour AS DATE)<>request_date OR request_hour<>DATE_TRUNC(request_hour,'hour')"
+	}
 	var count int
 	if e := w.Store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+w.Store.table(r.View)+" WHERE "+col+"=? AND ("+bad+")", r.Date).Scan(&count); e != nil {
 		return e
@@ -278,9 +305,17 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 	if count != 0 {
 		return logging.WithFields("summary_invariant", nil, "view", r.View, "partition", r.Partition, "reason", "invalid_summary_rows", "invalid_row_count", count)
 	}
-	if r.Kind == "MONTH" {
+	if r.Kind == "MONTH" || r.Kind == "HOUR" {
+		if r.Kind == "HOUR" {
+			if err := validateHourWindow(r); err != nil {
+				return err
+			}
+		}
 		if r.InputCount != len(r.DailyVersions) || r.InputDigest != events.Tuple(r.DailyVersions) {
-			return logging.WithFields("monthly_input_digest", nil, "view", r.View, "partition", r.Partition, "expected_input_count", r.InputCount, "actual_input_count", len(r.DailyVersions))
+			return logging.WithFields("summary_input_digest", nil, "view", r.View, "partition", r.Partition, "expected_input_count", r.InputCount, "actual_input_count", len(r.DailyVersions))
+		}
+		if r.Kind == "HOUR" && len(r.DailyVersions) == 0 {
+			return nil
 		}
 		for date, version := range r.DailyVersions {
 			state, e := w.Store.state(ctx, "DAY", date)
@@ -288,7 +323,7 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 				return e
 			}
 			if state.Status != "SUCCEEDED" || state.SuccessID != version {
-				return logging.WithCause("monthly_input_changed", nil)
+				return logging.WithCause("summary_input_changed", nil)
 			}
 		}
 		// Compare every dimension, name and metric, including NULL semantics. EXCEPT is set
@@ -298,13 +333,22 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 		for _, m := range metrics {
 			aggregates = append(aggregates, "SUM("+m+") AS "+m)
 		}
-		day := "SELECT " + dims + "," + strings.Join(aggregates, ",") + " FROM " + w.Store.table("usage_daily_mv") + " WHERE request_date>=? AND request_date<? GROUP BY " + dims
-		month := "SELECT " + dims + "," + strings.Join(metrics, ",") + " FROM " + w.Store.table("usage_monthly_mv") + " WHERE request_month=?"
-		q := "SELECT COUNT(*) FROM ((" + day + " EXCEPT " + month + ") UNION ALL (" + month + " EXCEPT " + day + ")) differences"
-		if e := w.Store.DB.QueryRowContext(ctx, q, r.CoverageStart, r.CoverageEnd, r.Date, r.Date, r.CoverageStart, r.CoverageEnd).Scan(&count); e != nil {
+		source, target, key := "usage_daily_mv", "usage_monthly_mv", "request_month"
+		start, end := r.CoverageStart, r.CoverageEnd
+		if r.Kind == "HOUR" {
+			source, target, key = "usage_hourly_mv", "usage_daily_mv", "request_date"
+			start, end = start[:10], end[:10]
+		}
+		detail := "SELECT " + dims + "," + strings.Join(aggregates, ",") + " FROM " + w.Store.table(source) + " WHERE request_date>=? AND request_date<? GROUP BY " + dims
+		total := "SELECT " + dims + "," + strings.Join(metrics, ",") + " FROM " + w.Store.table(target) + " WHERE " + key + "=?"
+		q := "SELECT COUNT(*) FROM ((" + detail + " EXCEPT " + total + ") UNION ALL (" + total + " EXCEPT " + detail + ")) differences"
+		if e := w.Store.DB.QueryRowContext(ctx, q, start, end, r.Date, r.Date, start, end).Scan(&count); e != nil {
 			return e
 		}
 		if count != 0 {
+			if r.Kind == "HOUR" {
+				return logging.WithFields("hourly_daily_mismatch", nil, "view", r.View, "partition", r.Partition, "difference_count", count)
+			}
 			return logging.WithFields("monthly_daily_mismatch", nil, "view", r.View, "partition", r.Partition, "reason", "monthly_daily_rows_differ", "difference_count", count)
 		}
 	}

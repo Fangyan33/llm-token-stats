@@ -239,7 +239,7 @@ HTTP 不读取 `ca_file`，传输保护由部署链路提供；HTTPS 使用镜�
 
 `requests`、`request_statistics`、`event_details` 和 `usage_effective` 可直接查询名称；同一请求名称不一致按冲突隔离。
 
-日/月汇总同时按客户、服务、供应商的 ID 和名称分组。同名不同 ID、同 ID 不同名称分别统计。
+小时、日、月汇总同时按客户、服务、供应商的 ID 和名称分组。同名不同 ID、同 ID 不同名称分别统计。
 
 ```sql
 SELECT observation_id, service_id, service_name,
@@ -248,7 +248,7 @@ FROM metering_development.requests
 WHERE observation_id = '<observation_id>' AND has_conflict = 0;
 ```
 
-新库初始化直接包含名称列及最终视图；名称作为请求快照保存，并带入日/月汇总。迁移不再提供补列、重建旧视图或补注释脚本，本地入口要求已有库与当前模型一致，否则应选择隔离空库重新初始化。工具不会自动删除旧开发数据。
+新库初始化直接包含名称列及最终视图；名称作为请求快照保存，并带入小时、日、月汇总。迁移不再提供补列、重建旧视图或补注释脚本，本地入口要求已有库与当前模型一致，否则应选择隔离空库重新初始化。工具不会自动删除旧开发数据。
 
 ## 协议生成与版本
 
@@ -497,7 +497,7 @@ DSN 模板使用 MySQL 建连 10 秒、读取 30 秒、写入 10 秒；已有部
 
 存在缺口、缺凭据或巡检失败会使 Consumer `/readyz` 为 503。单次证据/凭据扫描有 100000 行保护，达限即停止确认并计数；生产扩展需验证巡检容量。
 
-统计/查询 HTTP API 尚未实现。usage-worker 已实现基于日期通知的 T+1 日/月物化视图刷新和恢复；成功状态说明对应日期的已观察数据完成计算，不代表 Kafka 已消费到最新或不存在历史缺口。
+统计/查询 HTTP API 尚未实现。usage-worker 每小时刷新当天的小时统计，每日根据日期通知刷新日、月统计并修正历史小时数据；成功状态说明对应日期的已观察数据完成计算，不代表 Kafka 已消费到最新或不存在历史缺口。
 
 需同时核对消费凭据、offset 和 consumer_partition_gaps，不能把 Consumer 健康探针当作完整性证明。运行及回填见[Doris 调度与恢复](doris-summary-coordination.md)。
 

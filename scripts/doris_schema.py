@@ -57,7 +57,7 @@ NOTES = {
     'requests': ('逻辑视图，无独立写入', '请求诊断', '一个观察请求，跨在线日期聚合',
                  '无物理存储，查询会涉及全部在线日期证据', '已实现',
                  '合并开始/结果事件并检查内容、开始时间、日期、归属及持久冲突标记。它保留冲突行，通过 has_conflict 标识；冲突行的聚合归属不能作为可信归属使用。'),
-    'usage_effective': ('逻辑视图，无独立写入', '用量明细查询、usage_daily_mv', '一条未命中持久冲突标记的结果事件',
+    'usage_effective': ('逻辑视图，无独立写入', '用量明细查询、usage_hourly_mv、usage_daily_mv', '一条未命中持久冲突标记的结果事件',
                         '无物理存储，继承基础表在线范围', '已实现',
                         '从 events_raw 选取输入与输出 token 均非 NULL 的 usage_observed 事件，保留零值，再按 request_conflict_ids 排除已标记的观察。'
                         '符合条件的响应即使缺少结束标记也会入选。存在冲突的响应在标记写入前可能暂时可见。'),
@@ -65,6 +65,11 @@ NOTES = {
                            '按日期和 observation_id 合并开始与结果事件，保留未知归属。输入和输出 token 及其来源均取结果事件。'
                            'statistics_usage_eligible 和 has_conflict 用于请求诊断。'
                            '当前日汇总通过 usage_effective 按持久冲突标记排除响应。'),
+    'usage_hourly_mv': ('usage-worker 每小时刷新', 'usage_hourly', '北京时间整点加十二个统计维度',
+                        '按 request_date 日分区，按 customer_id、api_key_id、service_id 分 8 桶，随日视图同步过期',
+                        '已实现，生产验收待完成', '按请求开始小时汇总有效用量。底层分区可能包含尚未结束的小时。'),
+    'usage_hourly': ('逻辑视图，无独立写入', '小时统计查询', '北京时间整点加十二个统计维度',
+                     '继承小时物化视图的日分区范围', '已实现', '仅展示 HOUR 状态成功且早于 coverage_end 的小时。'),
     'usage_daily_mv': ('usage-worker 显式刷新', '日统计查询、usage_monthly_mv', '北京时间日期加十二个统计维度',
                        '按 request_date 日分区，按 customer_id、api_key_id、service_id 分 8 桶，保留前 12 个完整北京时间月加当月',
                        '已实现，生产验收待完成',
@@ -250,12 +255,12 @@ def document(relations, live):
     mv_count = sum(r['kind'] == 'MATERIALIZED VIEW' for r in relations.values())
     view_columns = sum(len(r['columns']) for r in relations.values() if r['kind'] == 'VIEW')
     out = ['# Doris 数据库表与字段说明', '',
-           '查单次请求时先看 `requests`，排查事件内容时看 `event_details` 和 `event_conflicts`。核对日、月用量请从 `usage_effective` 入手，再对照 `usage_daily_mv` 和 `usage_monthly_mv`。', '',
+           '查单次请求时先看 `requests`，排查事件内容时看 `event_details` 和 `event_conflicts`。核对小时、日、月用量请从 `usage_effective` 入手，再对照 `usage_hourly`、`usage_daily_mv` 和 `usage_monthly_mv`。', '',
            f'本手册列出 {table_count} 张实体表（{table_columns} 个字段）、{view_count} 个逻辑视图（{view_columns} 个字段）和 {mv_count} 个异步物化视图。实体表的类型和键来自初始化 SQL，视图的字段类型和可空性以 Doris 4.1.3 元数据为准。文档统一了整数显示宽度和 DECIMALV3 的写法。', '',
            '本地 Consumer 和直写模式下的 Observer 均可写入 `metering_development`。新库与已有库的操作步骤见[初始化与文档再生成](#初始化与文档再生成)。', '',
            '## 使用口径', '',
            '- **请求数**按 `observation_id` 去重。一次观察可能同时产生 `request_started` 和 `usage_observed`，按事件行数统计会重复计数。`logical_request_id` 来自客户端，允许缺失或重复。`x_request_id` 是网关看到的 X-Request-Id。',
-           '- **用量**以响应为准。`NULL` 表示未知，`0` 表示已知为零。输入总量已包含缓存用量，输出总量已包含推理用量。请求开始时的输入估算仅供诊断，日、月汇总读取 `usage_effective`。',
+           '- **用量**以响应为准。`NULL` 表示未知，`0` 表示已知为零。输入总量已包含缓存用量，输出总量已包含推理用量。请求开始时的输入估算仅供诊断，小时、日、月汇总使用 `usage_effective`。',
            '- **采集范围**由 Wasm 的 `accepted_request_hosts` 决定。Host 无效或未匹配时不产生事件。Observer 和 Consumer 不再按服务或 Host 筛选，已有诊断记录保持原样。',
            '- **归属**由 Observer 通过 HTTP/HTTPS 查询，环境限于 prd、stg、dev。服务、供应商和客户的 ID 及名称按请求保存，历史数据不回填。未配置 URI 或查询无可用结果时，对应字段为 `NULL`。',
            '- **缓存**默认保留成功结果 30 分钟。遇到瞬时故障时最多再用 15 分钟，状态仍为 `mapped`。明确的错误会使旧值失效。观察取消时保留已返回的结果。其余查询到原截止时间再检查旧值，无法复用时记为 `lookup_timeout`。迟到结果不会改写事件。',
@@ -277,6 +282,7 @@ def document(relations, live):
                 '  events_raw --> requests', '  request_conflict_ids --> requests', '  event_details --> requests',
                 '  events_raw --> usage_effective', '  request_conflict_ids --> usage_effective',
                 '  events_raw --> request_statistics', '  request_conflict_ids --> request_statistics',
+                '  usage_effective --> usage_hourly_mv', '  usage_hourly_mv --> usage_hourly', '  summary_mv_refresh_state --> usage_hourly',
                 '  usage_effective --> usage_daily_mv', '  usage_daily_mv --> usage_monthly_mv',
                 '  summary_dirty_notifications --> summary_mv_refresh_inputs',
                 '  summary_mv_refresh_inputs --> summary_mv_refresh_runs',
@@ -305,13 +311,14 @@ def document(relations, live):
                 '存量库按已有结构选择升级脚本。执行前将 SQL 渲染到目标库，具体顺序和核验步骤见[数据库初始化](../deploy/doris/README.md)。', '',
                 '- 启用 Observer 直写时，执行 [004_observer_direct.sql](../migrations/doris/upgrades/004_observer_direct.sql)，确认 Observer 来源列已添加且 Kafka 坐标允许 NULL。',
                 '- 更新有效用量视图和日/月汇总时，先暂停 usage-worker，等待在途刷新结束并处理未决任务。依次执行 [005_usage_effective.sql](../migrations/doris/upgrades/005_usage_effective.sql) 和 [006_usage_summaries.sql](../migrations/doris/upgrades/006_usage_summaries.sql)。006 重建日/月物化视图并清空刷新覆盖状态，原始事件、通知和刷新审计继续保留。新版 Worker 从在线原始分区重算汇总。',
-                '- 升级到名称与 ID 联合分组时，暂停 usage-worker 并等待在途任务结束，执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)，再启动新版 Worker 从在线原始分区重算。', '',
+                '- 升级到名称与 ID 联合分组时，暂停 usage-worker 并等待在途任务结束，执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)，再执行 010 迁移。', '',
                 '- 启用请求正文字段采集时，执行 [007_request_body_column.sql](../migrations/doris/upgrades/007_request_body_column.sql)，确认列变更完成后执行 [008_request_body_event_details.sql](../migrations/doris/upgrades/008_request_body_event_details.sql)。', '',
+                '- 新增小时统计时，暂停 Worker 并等待在途任务结束，在 009 基础上执行 [010_usage_hourly.sql](../migrations/doris/upgrades/010_usage_hourly.sql)，再更新 Worker 和 CronJob。', '',
                 '修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：', '', '```sh',
                 'python3 scripts/doris_schema.py document --database metering_schema_test > docs/doris-database-schema.md',
                 'make test', '```', '',
                 '文档生成只读取元数据，要求目标库与初始化 SQL 的对象清单、列顺序和注释一致，并校验实体表字段的类型与可空性。字段字典保留 SQL COMMENT 原文，对象职责、查询口径和保留策略在生成器中维护。', '',
-                '相关说明：[数据库初始化](../deploy/doris/README.md)、[Kafka 事件字段](kafka-event-integration-guide.md)、[日/月汇总口径](spec/daily-monthly-summary-design.md)、[协调与恢复协议](doris-summary-coordination.md)。', ''])
+                '相关说明：[数据库初始化](../deploy/doris/README.md)、[Kafka 事件字段](kafka-event-integration-guide.md)、[小时、日、月汇总口径](spec/daily-monthly-summary-design.md)、[协调与恢复协议](doris-summary-coordination.md)。', ''])
     return '\n'.join(out)
 
 

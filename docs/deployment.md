@@ -219,7 +219,7 @@ mysql --defaults-extra-file=/run/secrets/doris/admin.cnf \
 
 三个脚本直接定义最终模型，不提供历史补丁或旧开发库兼容迁移；已有旧结构需选择隔离空库重新初始化，工具不会自动删库。`CREATE TABLE IF NOT EXISTS` 不会转换已有表。所有 FE 都应持久化 `dynamic_partition_enable=true`，并确认 BE 为 Alive、当天及所需历史日期的分区已存在。副本、分桶等生产参数需逐项审查；仅修改副本数不足以完成容量验收。
 
-明细按北京时间请求日期分区，保留前 12 个完整自然月加当月。003 创建手动刷新的日/月嵌套物化视图；每天由 usage-worker 生成昨日统计并修正有通知的历史日期。执行迁移只建对象，实际刷新由 CronJob 或单次任务触发。
+明细按北京时间请求日期分区，保留前 12 个完整自然月加当月。003 创建小时、日和月物化视图。每小时刷新当天的用量，每天由 usage-worker 生成昨日统计并修正有通知的历史日期。执行迁移只建对象，实际刷新由 CronJob 或单次任务触发。
 
 ### 3. 准备服务配置与 Secret
 
@@ -364,9 +364,11 @@ kubectl apply -f "$DEPLOY_DIR/envoyfilter.disabled.yaml"
 
 采集范围统一由 Wasm 顶层 `accepted_request_hosts` 决定，支持精确域名、`*.example.com` 和 `*`。后缀通配匹配任意层级子域名，不含根域名；`*` 仅匹配合法 DNS Host。请求 `:authority` 先拒绝非 ASCII 字符，再转小写并去端口和末尾点，不使用转发头。缺失、非法或不匹配的 Host 直接透传，不读取凭据、不建立观察流、不缓存或改写正文；名单缺省或为空时全部不采集。Observer / Consumer 不维护服务或 Host 白名单；旧 `accepted_service_ids`、`accepted_routes` 等字段会被严格配置解析拒绝，配置版本、适配器和事件状态一致性仍会校验。未映射事件仍可保留质量诊断。
 
-功能尚未上线，协议、代码、配置和新开发库统一使用当前格式，不接纳旧格式消息，也不双写旧表。001 定义明细及诊断视图，002 定义消费协调与恢复事实，003 定义日/月物化视图及刷新状态。旧结构库无法通过 CREATE IF NOT EXISTS 直接升级，使用隔离空库和独立 topic/group 重新初始化。
+功能尚未上线，协议、代码、配置和新开发库统一使用当前格式，不接纳旧格式消息，也不双写旧表。001 定义明细及诊断视图，002 定义消费协调与恢复事实，003 定义小时、日和月物化视图及刷新状态。旧结构库无法通过 CREATE IF NOT EXISTS 直接升级，使用隔离空库和独立 topic/group 重新初始化。
 
-已有 008 版本库升级日月汇总时，先暂停 usage-worker，等待刷新任务全部结束。确认待回算日期仍有原始分区并备份历史汇总，再执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)。脚本会删除并重建日月物化视图、清空刷新状态。启动新版 usage-worker 后只能从保留的原始数据重新汇总。
+已有 008 版本库升级日月汇总时，先暂停 usage-worker，等待刷新任务全部结束。确认待回算日期仍有原始分区并备份历史汇总，再执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)。脚本会删除并重建日月物化视图、清空刷新状态。随后执行 010 迁移。启动新版 usage-worker 后只能从保留的原始数据重新汇总。
+
+已有 009 版本库暂停 Worker 并等待在途任务结束后，仅执行 [010_usage_hourly.sql](../migrations/doris/upgrades/010_usage_hourly.sql)。再部署新版 Worker 和每小时运行的 CronJob，保留既有日、月汇总。
 
 Istio 的[可选认证过滤器](spec/api-key-auth.md#istio-可选认证)默认关闭。启用服务查询前，按[身份来源](spec/identity-lookup.md#身份来源)核对 Observer 与 Counter Service 的配置和凭据，并按返回的服务名称配置 Token 规则。
 

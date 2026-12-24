@@ -1,6 +1,6 @@
-# Doris 日/月统计调度与恢复
+# Doris 小时、日、月统计调度与恢复
 
-每天由 `usage-worker` 刷新 Doris 异步物化视图，先计算已结束日期的用量，再汇总到对应月份（T+1）。Observer 直写和 Kafka 两种模式共用这套调度机制，无需额外部署 PostgreSQL。
+`usage-worker` 每小时刷新当天的小时用量，午夜补齐昨天最后一小时。每天北京时间 01:00 先计算已结束日期的用量，再汇总到对应月份（T+1）。Observer 直写和 Kafka 两种模式共用这套调度机制，无需额外部署 PostgreSQL。
 
 Kafka 模式下，Consumer 按以下顺序确认 Doris 中的数据可查，随后提交 offset，无需等待汇总完成。
 
@@ -8,6 +8,12 @@ Kafka 模式下，Consumer 按以下顺序确认 Doris 中的数据可查，随�
 2. 请求冲突标记。
 3. 需要重算的日期通知。
 4. 本批次的处理凭据。
+
+## 查询小时用量
+
+查询 `usage_hourly`。例如北京时间 14:00 触发的任务成功后，当天覆盖区间为 [00:00, 14:00)。请求按开始时间归属，迟到的结果随当天分区重算补入。底层 `usage_hourly_mv` 可能包含未结束小时，请勿直接用于报表。
+
+`HOUR` 每天保存一条状态，`coverage_end` 是不包含在内的北京时间整点。查询视图只返回状态为 `SUCCEEDED` 的日期，刷新期间或失败时该日期可能暂时查不到。请结合状态区分空结果和缺口。午夜先刷新昨天，日任务成功后再按日版本重算并核对全部维度和指标。历史通知仅由日任务确认。
 
 ## 状态与责任
 
@@ -29,7 +35,7 @@ Kafka 模式下，Consumer 按以下顺序确认 Doris 中的数据可查，随�
 | `GAP` | 缺少源分区，或月汇总所需的日结果不全 |
 | `EXPIRED` | 统计期已超出按自然月计算的保留窗口 |
 
-`coverage_start` 和 `coverage_end` 只表示已计算的日期范围。排查 Kafka 数据缺失或积压时，还需检查 `consumer_partition_gaps` 和消费延迟（lag）。
+`coverage_start` 和 `coverage_end` 只表示已计算的时间范围。排查 Kafka 数据缺失或积压时，还需检查 `consumer_partition_gaps` 和消费延迟（lag）。
 
 启动新任务时会保留上次成功的 ID 和时间。刷新期间，物化视图中的数据可能已变化，不能把当前查询结果当作上次成功的快照。
 
@@ -45,7 +51,7 @@ kubectl --context "$CONTEXT" -n metering create job \
   "llm-token-stats-usage-worker-manual-$(date -u +%Y%m%d%H%M%S)"
 ```
 
-CronJob 在控制面为 UTC 时每天北京时间 01:00 触发。完整部署步骤见[离线包部署手册](offline-deployment.md)。
+CronJob 每小时整点以 `--once --scheduled` 启动。北京时间 01:00 起，若当天缺少 `SCHEDULE` 成功标记，就执行每日任务。若长任务触发 Forbid 跳过下一轮，下一次运行会重算当天已结束的所有小时。手动从 CronJob 创建的 Job 也遵循此规则。完整部署步骤见[离线包部署手册](offline-deployment.md)。
 
 ## 本地运行
 
@@ -59,6 +65,8 @@ dist/usage-worker --config configs/usage-worker.local.json --once
 dist/usage-worker --config configs/usage-worker.local.json --once \
   --backfill-from 2026-10-01 --backfill-to 2026-10-28
 ```
+
+单独使用 `--once` 会立即运行小时、日和月任务。指定日期回填时只刷新区间内的小时和日分区，并联动对应月份。首次升级在每日任务中补齐历史小时汇总，优先计算当天和昨天。
 
 先将 collection_start_date 设为该库实际采集开始日期；本地示例值不代表所有库的采集起点。默认刷新等待 1800 秒、任务轮询 2 秒、整轮预算 21600 秒。首次回填及停机恢复自动处理尚未成功的已结束日期；缺口不能当作零。
 
@@ -89,10 +97,10 @@ Worker 提交前记录既有任务 ID 基线，只匹配新出现且目标完全
 
 1. `001_init.sql` 创建原始事件表、冲突和拒收记录表，以及明细与诊断视图。
 2. `002_consumer_coordination.sql` 创建日期通知、消费凭据和分区恢复表。
-3. `003_usage_summaries.sql` 创建请求统计视图、日/月物化视图和刷新状态表。日汇总读取 `usage_effective`，月汇总累加每日结果。
+3. `003_usage_summaries.sql` 创建请求统计视图、小时查询视图、小时/日/月物化视图和刷新状态表。日汇总读取 `usage_effective`，月汇总累加每日结果。
 4. `004_observer_direct.sql` 创建 Observer 直写所需的拒收记录表和批次凭据表。
 
-已有北京时间库升级日/月视图的顺序见[数据库部署说明](../deploy/doris/README.md)。其他旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Observer，Kafka 模式同时部署 Consumer，最后开启汇总任务及历史回填。
+已有 009 版本库先执行 `010_usage_hourly.sql` 再更新 Worker。已有北京时间库升级视图的顺序见[数据库部署说明](../deploy/doris/README.md)。其他旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Observer，Kafka 模式同时部署 Consumer，最后开启汇总任务及历史回填。
 
 从 UTC 切换到北京时间时需要空库。已有 UTC 分区不能通过 `CREATE TABLE IF NOT EXISTS` 转成北京时间。初始化工具会拒绝动态分区时区不为 `Asia/Shanghai` 的旧表，禁止混写两个日期口径。
 
@@ -100,4 +108,4 @@ Worker 提交前记录既有任务 ID 基线，只匹配新出现且目标完全
 
 查询示例见[用量统计 SQL](../scripts/sql/query_usage_mv.sql)和[刷新状态 SQL](../scripts/sql/summary_mv_status.sql)。
 
-监控至少检查最后成功统计日期、最老未完成日期、失败/不确定任务、待更新月份和 GAP；K8s 任务退出非零应告警。
+监控至少检查最近成功覆盖的小时、每日调度标记、最后成功统计日期、最老未完成日期、失败/不确定任务、待更新月份和 GAP；K8s 任务退出非零应告警。

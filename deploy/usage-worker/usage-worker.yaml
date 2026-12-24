@@ -78,8 +78,8 @@
   "name": "llm-token-stats-usage-worker"
   "namespace": "metering"
 "spec":
-  # Kubernetes 1.22: UTC controller 17:00 = next day 01:00 Asia/Shanghai.
-  "schedule": "0 17 * * *"
+  # Kubernetes 1.22: Worker selects daily work at 01:00 Asia/Shanghai.
+  "schedule": "0 * * * *"
   "concurrencyPolicy": "Forbid"
   "successfulJobsHistoryLimit": 2
   "failedJobsHistoryLimit": 3
@@ -101,6 +101,7 @@
                 - "--config"
                 - "/config/usage-worker.json"
                 - "--once"
+                - "--scheduled"
               "envFrom":
                 -
                   "secretRef":

@@ -212,7 +212,7 @@ func (g *kubeGuard) Check(ctx context.Context) error {
 	return nil
 }
 func (g *kubeGuard) idle(ctx context.Context) error {
-	for _, v := range []string{"usage_daily_mv", "usage_monthly_mv"} {
+	for _, v := range summaryViews {
 		rows, e := g.store.tasks(ctx, v)
 		if e != nil {
 			return e

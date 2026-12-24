@@ -308,7 +308,7 @@ def summary_resources(args, images):
                                    'max_run_seconds': 21600, 'lock_mode': 'kubernetes',
                                    'lease_name': 'llm-token-stats-usage-worker'}}
     container = {'name': 'usage-worker', 'image': images['usage-worker'], 'imagePullPolicy': 'IfNotPresent',
-                 'args': ['--config', '/config/usage-worker.json', '--once'],
+                 'args': ['--config', '/config/usage-worker.json', '--once', '--scheduled'],
                  'envFrom': [{'secretRef': {'name': worker_credentials(args)}}],
                  'env': [{'name': key, 'valueFrom': {'fieldRef': {'fieldPath': field}}}
                          for key, field in [('POD_NAME', 'metadata.name'), ('POD_UID', 'metadata.uid'),
@@ -332,7 +332,7 @@ def summary_resources(args, images):
                      subjects=[{'kind': 'ServiceAccount', 'name': 'llm-token-stats-usage-worker', 'namespace': ns}],
                      roleRef={'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'Role', 'name': 'llm-token-stats-usage-worker'}),
             resource('CronJob', 'llm-token-stats-usage-worker', ns, apiVersion='batch/v1', spec={
-                'schedule': '0 17 * * *', 'concurrencyPolicy': 'Forbid',
+                'schedule': '0 * * * *', 'concurrencyPolicy': 'Forbid',
                 'successfulJobsHistoryLimit': 2, 'failedJobsHistoryLimit': 3,
                 'jobTemplate': {'spec': {'backoffLimit': 2, 'activeDeadlineSeconds': 21600,
                                          'template': template}}})]

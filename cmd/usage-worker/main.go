@@ -16,6 +16,7 @@ import (
 
 func run() error {
 	path := flag.String("config", "configs/usage-worker.local.json", "配置文件")
+	scheduled := flag.Bool("scheduled", false, "每小时调度，按北京时间判断是否需要执行每日任务")
 	once := flag.Bool("once", false, "执行一轮后退出")
 	from := flag.String("backfill-from", "", "回填起始北京时间日期，包含")
 	to := flag.String("backfill-to", "", "回填结束北京时间日期，不包含")
@@ -56,7 +57,7 @@ func run() error {
 			logging.Info("summary_lock_released")
 		}
 	}()
-	worker := summaryworker.Worker{Store: store, Config: c.Worker, Guard: guard}
+	worker := summaryworker.Worker{Store: store, Config: c.Worker, Guard: guard, Scheduled: *scheduled}
 	if e = worker.Run(ctx, *from, *to); e != nil {
 		return e
 	}

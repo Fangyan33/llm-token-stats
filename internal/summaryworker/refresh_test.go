@@ -109,3 +109,25 @@ func TestTakeoverWaitsForOldSQL(t *testing.T) {
 		t.Fatal("unknown metadata accepted")
 	}
 }
+
+func TestHourlyCoverage(t *testing.T) {
+	r := Run{Date: "2026-12-31", CoverageStart: "2026-12-31 00:00:00"}
+	for _, end := range []string{"2026-12-31 00:00:00", "2026-12-31 12:59:59", "2027-01-01 01:00:00", "invalid"} {
+		r.CoverageEnd = end
+		if validateHourWindow(r) == nil {
+			t.Errorf("accepted %s", end)
+		}
+	}
+	r.CoverageEnd = "2026-12-31 23:00:00"
+	if err := validateHourWindow(r); err != nil {
+		t.Fatal(err)
+	}
+	r.DailyVersions = map[string]string{r.Date: "version"}
+	if validateHourWindow(r) == nil {
+		t.Fatal("partial day cannot reconcile with a daily version")
+	}
+	r.CoverageEnd = "2027-01-01 00:00:00"
+	if err := validateHourWindow(r); err != nil {
+		t.Fatal(err)
+	}
+}

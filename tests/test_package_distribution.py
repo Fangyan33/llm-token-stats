@@ -180,7 +180,8 @@ class DistributionTests(unittest.TestCase):
         objects = {r['kind']: r for r in bundle.summary_resources(args, self.images())}
         cron = objects['CronJob']
         self.assertEqual(cron['apiVersion'], 'batch/v1')
-        self.assertEqual(cron['spec']['schedule'], '0 17 * * *')
+        self.assertEqual(cron['spec']['schedule'], '0 * * * *')
+        self.assertIn('--scheduled', cron['spec']['jobTemplate']['spec']['template']['spec']['containers'][0]['args'])
         self.assertEqual(cron['spec']['concurrencyPolicy'], 'Forbid')
         self.assertNotIn('timeZone', cron['spec'])
         pod = cron['spec']['jobTemplate']['spec']['template']['spec']
@@ -209,7 +210,8 @@ class DistributionTests(unittest.TestCase):
         static = (ROOT / 'deploy/usage-worker/usage-worker.yaml').read_text()
         cron = next(obj for obj in (decode_yaml(doc) for doc in static.split('\n---\n'))
                     if obj['kind'] == 'CronJob')
-        self.assertEqual(cron['spec']['schedule'], '0 17 * * *')
+        self.assertEqual(cron['spec']['schedule'], '0 * * * *')
+        self.assertIn('--scheduled', cron['spec']['jobTemplate']['spec']['template']['spec']['containers'][0]['args'])
 
     def test_yaml_scalars_preserve_booleans_numeric_strings_and_multiline(self):
         text = bundle.yaml_text({'data': {'empty': '', 'bool': 'false', 'number': '9092',

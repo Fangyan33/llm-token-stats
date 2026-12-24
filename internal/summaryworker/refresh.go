@@ -3,12 +3,14 @@ package summaryworker
 import (
 	"context"
 	"encoding/json"
-	"github.com/Fangyan33/llm-token-stats/internal/logging"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Fangyan33/llm-token-stats/internal/events"
+	"github.com/Fangyan33/llm-token-stats/internal/logging"
+	"github.com/go-sql-driver/mysql"
 )
 
 // Guard must cover every mutating statement and must stop after ownership loss.
@@ -74,6 +76,25 @@ func matchTask(r Run, rows []map[string]string) (map[string]string, error) {
 	}
 	return found, nil
 }
+
+// Only classify explicit pre-submission refusals. Doris uses HY000/1105 for
+// unrelated failures too. Never log the server message or infer refusal from
+// transport errors, which may occur after a task has been registered.
+func refreshRefusal(err error, partition string) string {
+	var server *mysql.MySQLError
+	if !errors.As(err, &server) || server.Number != 1105 {
+		return ""
+	}
+	detail := strings.TrimPrefix(server.Message, "errCode = 2, detailMessage = ")
+	switch {
+	case strings.HasPrefix(detail, "CREATE command denied to user "):
+		return "refresh_create_priv_denied"
+	case detail == "partition not exist: "+partition:
+		return "refresh_partition_missing"
+	}
+	return ""
+}
+
 func (w *Worker) refresh(ctx context.Context, r *Run) error {
 	if e := w.Guard.Check(ctx); e != nil {
 		return e
@@ -94,6 +115,7 @@ func (w *Worker) refresh(ctx context.Context, r *Run) error {
 			r.Baseline = append(r.Baseline, row["TaskId"])
 		}
 		sort.Strings(r.Baseline)
+		r.ErrorCode = ""
 		r.Submitted = true
 		r.Status = "UNCERTAIN"
 		if e = w.Store.saveRun(ctx, *r); e != nil {
@@ -108,6 +130,12 @@ func (w *Worker) refresh(ctx context.Context, r *Run) error {
 		}
 		_, submitErr := w.Store.exec(ctx, "REFRESH MATERIALIZED VIEW "+w.Store.table(r.View)+" PARTITIONS ("+r.Partition+")")
 		if submitErr != nil {
+			if code := refreshRefusal(submitErr, r.Partition); code != "" {
+				r.Status = "PENDING"
+				r.Submitted = false
+				r.ErrorCode = code
+				return logging.WithFields(code, submitErr, "target_view", r.View, "target_partition", r.Partition)
+			}
 			logging.Failure("summary_refresh_submit_uncertain", "summary_submit", submitErr, "view", r.View, "partition", r.Partition, "refresh_id", r.ID)
 			r.ErrorCode = "submit_uncertain"
 			_ = w.Store.saveRun(ctx, *r)
@@ -165,13 +193,21 @@ func (w *Worker) refresh(ctx context.Context, r *Run) error {
 						return logging.WithCause("unresolved_refresh_task", nil)
 					}
 				}
+				reason := "task_not_registered"
+				if r.TaskID != "" {
+					reason = "task_history_missing"
+				} else if r.ErrorCode == "submit_uncertain" {
+					reason = "submit_uncertain"
+				}
+				missingErr := logging.WithFields("refresh_task_missing_retry_next_run", nil, "reason", reason, "task_id", r.TaskID, "poll_count", missing, "visible_tasks", len(rows), "baseline_tasks", len(r.Baseline))
+				r.ErrorCode = "refresh_task_missing_retry_next_run"
 				r.Submitted = false
 				r.TaskID = ""
 				r.Status = "PENDING"
 				if e = w.Store.saveRun(ctx, *r); e != nil {
 					return e
 				}
-				return logging.WithCause("refresh_task_missing_retry_next_run", nil)
+				return missingErr
 			}
 		}
 		select {
@@ -280,6 +316,24 @@ func refreshTarget(kind string, day time.Time) (string, string, error) {
 func partitionName(a, b time.Time) string {
 	return "p_" + a.Format("20060102") + "_" + b.Format("20060102")
 }
+
+// A read failure or damaged input manifest is not proof that the inputs changed.
+func (w *Worker) dailyInputsCurrent(ctx context.Context, r Run) (bool, error) {
+	if r.InputCount != len(r.DailyVersions) || r.InputDigest != events.Tuple(r.DailyVersions) || (r.Kind == "MONTH" && r.InputCount == 0) {
+		return false, logging.WithFields("summary_input_digest", nil, "view", r.View, "partition", r.Partition, "expected_input_count", r.InputCount, "actual_input_count", len(r.DailyVersions))
+	}
+	for date, version := range r.DailyVersions {
+		state, err := w.Store.state(ctx, "DAY", date)
+		if err != nil {
+			return false, err
+		}
+		if state.Status != "SUCCEEDED" || state.SuccessID != version {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (w *Worker) validate(ctx context.Context, r Run) error {
 	col := "request_date"
 	if r.Kind == "MONTH" {
@@ -311,20 +365,15 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 				return err
 			}
 		}
-		if r.InputCount != len(r.DailyVersions) || r.InputDigest != events.Tuple(r.DailyVersions) {
-			return logging.WithFields("summary_input_digest", nil, "view", r.View, "partition", r.Partition, "expected_input_count", r.InputCount, "actual_input_count", len(r.DailyVersions))
+		current, err := w.dailyInputsCurrent(ctx, r)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return logging.WithCause("summary_input_changed", nil)
 		}
 		if r.Kind == "HOUR" && len(r.DailyVersions) == 0 {
 			return nil
-		}
-		for date, version := range r.DailyVersions {
-			state, e := w.Store.state(ctx, "DAY", date)
-			if e != nil {
-				return e
-			}
-			if state.Status != "SUCCEEDED" || state.SuccessID != version {
-				return logging.WithCause("summary_input_changed", nil)
-			}
 		}
 		// Compare every dimension, name and metric, including NULL semantics. EXCEPT is set
 		// equality here because both sides have one row per complete grouping key.
@@ -360,7 +409,7 @@ var metrics = []string{"usage_record_count", "input_tokens", "output_tokens", "t
 // Best-effort diagnostic state never acknowledges inputs and never writes after
 // ownership loss. The original error remains the caller's failure reason.
 func (w *Worker) failure(ctx context.Context, r *Run, cause error) error {
-	logging.Failure("summary_refresh_failed", "summary_refresh", cause, "refresh_id", r.ID, "view", r.View, "partition", r.Partition, "error_code", r.ErrorCode)
+	logging.Failure("summary_refresh_failed", "summary_refresh", cause, "refresh_id", r.ID, "view", r.View, "partition", r.Partition, "run_error_code", r.ErrorCode)
 	if w.Guard.Check(ctx) != nil {
 		return cause
 	}

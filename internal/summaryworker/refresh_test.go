@@ -3,10 +3,15 @@ package summaryworker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Fangyan33/llm-token-stats/internal/logging"
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestMatchTaskDoesNotConfuseOldOrOtherRefresh(t *testing.T) {
@@ -129,5 +134,28 @@ func TestHourlyCoverage(t *testing.T) {
 	r.CoverageEnd = "2027-01-01 00:00:00"
 	if err := validateHourWindow(r); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRefreshRefusal(t *testing.T) {
+	const partition = "p_20261224_20261225"
+	for _, tc := range []struct{ message, want string }{
+		{"CREATE command denied to user 'sensitive-account' for table 'sensitive-table'", "refresh_create_priv_denied"},
+		{"partition not exist: " + partition, "refresh_partition_missing"},
+		{"partition not exist: another", ""},
+		{"unclassified failure", ""},
+	} {
+		err := &mysql.MySQLError{Number: 1105, Message: "errCode = 2, detailMessage = " + tc.message}
+		got := refreshRefusal(err, partition)
+		if got != tc.want {
+			t.Errorf("got %q want %q", got, tc.want)
+		}
+		fields, _ := json.Marshal(logging.ErrorFields(logging.WithCause(got, err)))
+		if strings.Contains(string(fields), "sensitive-") {
+			t.Fatal("server details leaked")
+		}
+	}
+	if refreshRefusal(errors.New("CREATE command denied to user unknown"), partition) != "" {
+		t.Fatal("non-server error classified as refusal")
 	}
 }

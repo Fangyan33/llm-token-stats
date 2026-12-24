@@ -589,4 +589,78 @@ func TestDorisNestedSummaries(t *testing.T) {
 			t.Fatalf("%s conflict filtering: count=%d err=%v", test.view, count, e)
 		}
 	}
+
+	// A valid interrupted month, including a partial first month, must still recover.
+	var monthRun Run
+	if err = store.DB.QueryRowContext(ctx, "SELECT record_json FROM "+store.table("summary_mv_refresh_runs")+" WHERE refresh_id=?", state.SuccessID).Scan(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal([]byte(encoded), &monthRun); err != nil {
+		t.Fatal(err)
+	}
+	monthRun.Status = "UNCERTAIN"
+	if err = store.saveRun(ctx, monthRun); err != nil {
+		t.Fatal(err)
+	}
+	if err = worker.recover(ctx, first, statwindow.Start(first)); err != nil {
+		t.Fatal(err)
+	}
+	checkRun := func(want, code string) {
+		t.Helper()
+		var got Run
+		if err := store.DB.QueryRowContext(ctx, "SELECT record_json FROM "+store.table("summary_mv_refresh_runs")+" WHERE refresh_id=?", monthRun.ID).Scan(&encoded); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(encoded), &got); err != nil || got.Status != want || got.ErrorCode != code {
+			t.Fatalf("month status=%s code=%s err=%v", got.Status, got.ErrorCode, err)
+		}
+	}
+	checkRun("SUCCEEDED", "")
+
+	// Reproduce an interrupted month surviving 009 while its MV and DAY versions disappear.
+	if err = store.saveRun(ctx, monthRun); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := os.ReadFile("../../migrations/doris/upgrades/009_usage_summary_names.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range statements(strings.ReplaceAll(string(migration), "metering", name)) {
+		if _, err = admin.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker.Config.CollectionStartDate = statwindow.Date(first)
+	if err = worker.Run(ctx, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	checkRun("FAILED", "stale_month_inputs")
+	hour, err := store.state(ctx, "HOUR", statwindow.Date(first))
+	if err != nil || hour.Status != "SUCCEEDED" {
+		t.Fatal("hour blocked after 009", hour, err)
+	}
+	if tasks, err := store.tasks(ctx, "usage_monthly_mv"); err != nil || len(tasks) != 0 {
+		t.Fatal("obsolete month resubmitted", len(tasks), err)
+	}
+
+	// Restore the original collection window and verify rebuilding from retained raw data.
+	worker.Config.CollectionStartDate = statwindow.Date(previous)
+	if err = worker.Run(ctx, statwindow.Date(previous), statwindow.Date(first)); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := store.state(ctx, "MONTH", state.Date)
+	if err != nil || rebuilt.Status != "SUCCEEDED" || rebuilt.SuccessID == monthRun.ID {
+		t.Fatal("month not rebuilt", rebuilt, err)
+	}
+	if err = store.saveRun(ctx, monthRun); err != nil {
+		t.Fatal(err)
+	}
+	if err = worker.recover(ctx, first, statwindow.Start(first)); err != nil {
+		t.Fatal(err)
+	}
+	checkRun("FAILED", "stale_month_inputs")
+	latest, err := store.state(ctx, "MONTH", state.Date)
+	if err != nil || latest.SuccessID != rebuilt.SuccessID || latest.Status != "SUCCEEDED" {
+		t.Fatal("new month overwritten", latest, err)
+	}
 }

@@ -91,6 +91,47 @@ Worker 提交前记录既有任务 ID 基线，只匹配新出现且目标完全
 
 执行期间 Consumer 可继续入库。新通知下一轮修正，最后成功刷新时间不代表 Kafka 已消费到最新；数据是已观察到的用量统计，不是完整网关调用基数。不得使用 MAX(offset) 宣称连续消费水位。
 
+### 刷新任务查不到时
+
+按同一个 `refresh_id` 关联日志。默认首次立即查询，此后每 2 秒轮询，连续 5 次查不到目标任务且视图没有活动任务时，Worker 记录 `refresh_task_missing_retry_next_run`，保留待处理输入，下一轮重试。若先出现 `summary_refresh_submit_uncertain`，优先排查 REFRESH 命令。Doris 4.1.3 的权限拒绝和分区不存在都可能返回 1105/HY000。
+
+- `refresh_create_priv_denied` 表示 Doris 明确拒绝 CREATE 权限。使用 Worker 身份执行 `SHOW GRANTS`，核对出错视图。确认缺失后由管理员按需授予该视图的 CREATE_PRIV。已有日、月视图的单独授权不覆盖新视图。
+- `refresh_partition_missing` 表示 Doris 明确报告目标分区不存在。对照日志中的视图和分区，检查物化视图和源表的分区范围，保留缺口状态，不手动补空分区。
+- 若仍报任务缺失，查看 `reason`。当值为 `submit_uncertain` 时检查提交异常，`task_not_registered` 表示尚未观察到新任务，`task_history_missing` 表示之前已知的任务 ID 查不到。结合可见任务数与提交前基线核对，避免仅凭该错误认定刷新失败。
+
+以下为小时视图示例。检查时替换实际库名，授权信息只在本地核对。
+
+```sql
+SHOW GRANTS;
+SHOW PARTITIONS FROM metering.events_raw;
+SHOW PARTITIONS FROM metering.usage_hourly_mv;
+SELECT TaskId, Status, CompletedPartitions
+FROM tasks('type'='mv')
+WHERE MvDatabaseName='metering' AND MvName='usage_hourly_mv';
+```
+
+修复后等待下一轮接管原任务，按 `refresh_id` 确认状态变为 `SUCCEEDED`。无需清空刷新状态或重建物化视图。
+
+### 重建日、月物化视图后的旧任务
+
+`009_usage_summary_names.sql` 重建日、月视图并清空 `summary_mv_refresh_state`，保留 `summary_mv_refresh_runs` 和通知记录。旧月任务可能引用已消失的 Doris TaskId 和日成功版本。旧版 Worker 会先报 `refresh_task_missing_retry_next_run`，重提后还可能持续报 `summary_input_changed`，在恢复阶段阻塞小时刷新。
+
+新版 Worker 在恢复月任务前检查日版本和实际覆盖区间。若日版本已失效，或覆盖结束日期不晚于当前采集起点，且对应视图没有在途任务，旧任务记为 `FAILED / stale_month_inputs`，日志出现 `summary_stale_month_retired`。同一轮继续正常调度。输入摘要损坏、查询失败或仍有在途任务时保留恢复记录。月首早于采集起点本身不代表任务失效。
+
+检查原任务和采集范围时使用以下只读查询。
+
+```sql
+SELECT period_start, refresh_id, status,
+       JSON_EXTRACT_STRING(record_json, '$.coverage_start') AS coverage_start,
+       JSON_EXTRACT_STRING(record_json, '$.coverage_end') AS coverage_end,
+       JSON_EXTRACT_STRING(record_json, '$.error_code') AS error_code
+FROM metering.summary_mv_refresh_runs
+WHERE period_type = 'MONTH'
+ORDER BY updated_at DESC LIMIT 10;
+```
+
+无需删除旧任务或清空协调表。若只手工重建视图且保留了旧的成功状态，先核对实际数据与状态，再按仍有原始分区的日期显式回填。要恢复采集起点之前的数据，须先将 `collection_start_date` 恢复为真实采集起点。起点设为今天时仅刷新今天已结束的小时，日、月汇总在次日生成。
+
 ## 迁移与交付
 
 新库按顺序执行以下四个脚本，直接创建当前结构，无需创建旧汇总表或执行历史补丁。

@@ -5,14 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"github.com/Fangyan33/llm-token-stats/internal/logging"
-	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"reflect"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Fangyan33/llm-token-stats/internal/events"
+	"github.com/Fangyan33/llm-token-stats/internal/logging"
+	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"github.com/Fangyan33/llm-token-stats/pkg/statwindow"
 )
 
@@ -295,6 +295,20 @@ func (w *Worker) recover(ctx context.Context, today, cutoff time.Time) error {
 			}
 			continue
 		}
+		if r.Kind == "MONTH" {
+			current, err := w.dailyInputsCurrent(ctx, r)
+			if err != nil {
+				return err
+			}
+			// Compare the covered days, not the first of the month: the first
+			// collection month can legitimately have partial coverage.
+			if !current || r.CoverageEnd <= w.Config.CollectionStartDate {
+				if err = w.retireStaleMonth(ctx, r); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if r.Kind == "DAY" {
 			rows, e := w.Store.rows(ctx, "SELECT notification_id FROM "+w.Store.table("summary_mv_refresh_inputs")+" WHERE stat_date=? AND refresh_id=? ORDER BY notification_id", r.Date, r.ID)
 			if e != nil {
@@ -325,6 +339,50 @@ func (w *Worker) recover(ctx context.Context, today, cutoff time.Time) error {
 	}
 	return nil
 }
+
+// Migration 009 rebuilds the MVs and clears state, but retains the run ledger.
+// Replaying a month against lost daily versions can never pass reconciliation.
+func (w *Worker) retireStaleMonth(ctx context.Context, r Run) error {
+	tasks, err := w.Store.tasks(ctx, r.View)
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		switch task["Status"] {
+		case "SUCCESS", "FAILED", "CANCELED", "CANCELLED":
+		default:
+			return logging.WithCause("unresolved_refresh_task", nil)
+		}
+	}
+	state, err := w.Store.state(ctx, r.Kind, r.Date)
+	if err != nil {
+		return err
+	}
+	r.Status = "FAILED"
+	r.ErrorCode = "stale_month_inputs"
+	// Only release this run's state. Never replace a newer success or recreate
+	// a state cleared by migration. Publish the terminal run last for recovery.
+	if state.ActiveID == r.ID {
+		state.Status = r.Status
+		state.ErrorCode = r.ErrorCode
+		state.ActiveID = ""
+		if err = w.Guard.Check(ctx); err != nil {
+			return err
+		}
+		if err = w.Store.saveState(ctx, state); err != nil {
+			return err
+		}
+	}
+	if err = w.Guard.Check(ctx); err != nil {
+		return err
+	}
+	if err = w.Store.saveRun(ctx, r); err != nil {
+		return err
+	}
+	logging.Warn("summary_stale_month_retired", "summary_recover", "refresh_id", r.ID, "period_start", r.Date, "coverage_start", r.CoverageStart, "coverage_end", r.CoverageEnd)
+	return nil
+}
+
 func (w *Worker) checkDefinitions(ctx context.Context) error {
 	for _, name := range summaryViews {
 		rows, e := w.Store.rows(ctx, "SHOW CREATE MATERIALIZED VIEW "+w.Store.table(name))

@@ -20,8 +20,13 @@ SELECT * FROM metering.usage_monthly_mv WHERE request_month = '2026-11-01';
 
 ## 数据流与维度
 
+小时和日用量分别从 `usage_effective` 聚合。日任务完成后，将小时用量按天合计与日用量核对，月用量从日用量生成。独立的请求小时统计按无冲突观察计数，包含没有有效用量的错误请求，查询和回填见[调度与恢复](../doris-summary-coordination.md#查询小时请求与错误数)。
+
 ```mermaid
 flowchart LR
+  events_raw --> request_statistics --> request_hourly_mv --> request_hourly
+  request_conflict_ids --> request_statistics
+  summary_mv_refresh_state --> request_hourly
   events_raw --> usage_effective
   request_conflict_ids --> usage_effective
   usage_effective --> usage_hourly_mv --> usage_hourly
@@ -29,15 +34,19 @@ flowchart LR
   usage_effective --> usage_daily_mv
   usage_daily_mv --> usage_monthly_mv
   summary_dirty_notifications --> usage-worker
+  usage-worker --> request_hourly_mv
+  usage-worker --> usage_hourly_mv
   usage-worker --> usage_daily_mv
   usage-worker --> usage_monthly_mv
 ```
 
-小时和日视图直接读取 `usage_effective`。每条输入和输出 token 均有值的响应贡献一条记录，按持久冲突标记排除冲突。请求开始事件只用于请求诊断。
+用量统计中，每条输入和输出 token 均有值的响应贡献一条记录，按持久冲突标记排除冲突。请求开始事件不计入用量，但参与请求小时统计。
 
-三种物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id、service_name、provider_name、customer_name 十二个维度。
+三种用量物化视图保留 cluster_name、deployment_environment、customer_id、api_key_id、service_id、provider_id、model、usage_source、user_id、service_name、provider_name、customer_name 十二个维度。
 
-服务、供应商、API Key 等报表从相同基础粒度再次 GROUP BY；不混存重复的总计行。
+请求小时视图沿用上述维度中的归属 ID、名称、集群、环境和模型。模型优先取响应模型，缺失时取请求模型。请求按 `http_status`、`business_outcome` 和 `response_streaming` 区分，不按 `usage_source` 分组。
+
+服务、供应商、API Key 等报表从相同基础粒度再次 GROUP BY，不混存重复的总计行。
 
 未知客户、服务或供应商保留 NULL。客户/API Key 报表要求对应 ID 已知；服务/供应商报表按已知服务/供应商 ID 查询，包含客户未知但归属服务已知的请求。
 

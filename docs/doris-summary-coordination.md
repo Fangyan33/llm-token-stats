@@ -1,6 +1,6 @@
 # Doris 小时、日、月统计调度与恢复
 
-`usage-worker` 每小时刷新当天的小时用量，午夜补齐昨天最后一小时。每天北京时间 01:00 先计算已结束日期的用量，再汇总到对应月份（T+1）。Observer 直写和 Kafka 两种模式共用这套调度机制，无需额外部署 PostgreSQL。
+`usage-worker` 每小时刷新当天的小时用量和请求数，午夜补齐昨天最后一小时。每天北京时间 01:00 先计算已结束日期的用量，再汇总到对应月份（T+1）。Observer 直写和 Kafka 两种模式共用这套调度机制，无需额外部署 PostgreSQL。
 
 Kafka 模式下，Consumer 按以下顺序确认 Doris 中的数据可查，随后提交 offset，无需等待汇总完成。
 
@@ -14,6 +14,29 @@ Kafka 模式下，Consumer 按以下顺序确认 Doris 中的数据可查，随�
 查询 `usage_hourly`。例如北京时间 14:00 触发的任务成功后，当天覆盖区间为 [00:00, 14:00)。请求按开始时间归属，迟到的结果随当天分区重算补入。底层 `usage_hourly_mv` 可能包含未结束小时，请勿直接用于报表。
 
 `HOUR` 每天保存一条状态，`coverage_end` 是不包含在内的北京时间整点。查询视图只返回状态为 `SUCCEEDED` 的日期，刷新期间或失败时该日期可能暂时查不到。请结合状态区分空结果和缺口。午夜先刷新昨天，日任务成功后再按日版本重算并核对全部维度和指标。历史通知仅由日任务确认。
+
+## 查询小时请求与错误数
+
+查询 `request_hourly`，按北京时间请求开始小时和 HTTP 状态码汇总 `SUM(request_count)`。可按 `api_key_id`、`customer_id`、`provider_id`、`user_id` 等筛选。示例见[小时错误查询](../scripts/sql/query_request_hourly.sql)。
+
+`REQ_HOUR` 与 `HOUR` 分别记录覆盖范围，均按天刷新，只发布已成功覆盖的整小时。当天和午夜收尾时校验时间窗口、小时边界和正计数。日任务成功后，按日版本补算整天的请求数，与 `request_statistics` 的无冲突观察按小时和全部维度双向核对。日版本用于触发重算，计数直接来自请求明细。校验失败时该日期不可见，后续调度根据失败状态或日版本变化重试。指定日期回填会同时重建请求和用量。
+
+同一天的开始与结果事件按观察 ID 合并。只有开始事件时，状态码为空，仍计入总数。只有结果事件时也计一次。HTTP 429 可能来自网关或上游。流式响应不完整与 HTTP 错误可能重叠，两项不能直接相加。漏采的请求无法从此视图恢复。
+
+## 实时与合并查询
+
+完成 011 的库执行 [012_hourly_realtime.sql](../migrations/doris/upgrades/012_hourly_realtime.sql)。四个普通视图均沿用对应小时视图的列顺序、归属维度和计数口径，查询时计算，无需调整 Worker 调度。见[查询示例](../scripts/sql/query_hourly_realtime.sql)。
+
+| 视图 | 数据范围 |
+| --- | --- |
+| `usage_hourly_realtime` | 当天从 HOUR 覆盖终点开始的有效用量 |
+| `request_hourly_realtime` | 当天从 REQ_HOUR 覆盖终点开始的无冲突请求 |
+| `usage_hourly_all` | `usage_hourly` 全部已发布小时与当天实时用量 |
+| `request_hourly_all` | `request_hourly` 全部已发布小时与当天实时请求 |
+
+实时部分取北京时间当天已入库的明细。各自的 `coverage_end` 整点归入实时部分。当天没有成功状态时，包括刷新中和失败时，对应的已发布视图隐藏当天，实时视图改查当天全部明细。历史日期只取已发布的小时，午夜后昨日尚未发布的数据需等 Worker 补齐。
+
+例如 14:35 时若覆盖到 14:00，实时视图只取 14:00 起的记录。13:59 开始、14:05 才上报用量的请求归属 13 点，等后续分区重算后补入。查询当天累计时对 `_all` 按北京时间筛选 `request_date`，无需再叠加 `_realtime`。请求数和有效用量记录数分别取 `SUM(request_count)` 和 `SUM(usage_record_count)`。
 
 ## 状态与责任
 
@@ -105,9 +128,10 @@ Worker 提交前记录既有任务 ID 基线，只匹配新出现且目标完全
 SHOW GRANTS;
 SHOW PARTITIONS FROM metering.events_raw;
 SHOW PARTITIONS FROM metering.usage_hourly_mv;
-SELECT TaskId, Status, CompletedPartitions
+SHOW PARTITIONS FROM metering.request_hourly_mv;
+SELECT MvName, TaskId, Status, CompletedPartitions
 FROM tasks('type'='mv')
-WHERE MvDatabaseName='metering' AND MvName='usage_hourly_mv';
+WHERE MvDatabaseName='metering' AND MvName IN ('usage_hourly_mv', 'request_hourly_mv');
 ```
 
 修复后等待下一轮接管原任务，按 `refresh_id` 确认状态变为 `SUCCEEDED`。无需清空刷新状态或重建物化视图。
@@ -141,7 +165,7 @@ ORDER BY updated_at DESC LIMIT 10;
 3. `003_usage_summaries.sql` 创建请求统计视图、小时查询视图、小时/日/月物化视图和刷新状态表。日汇总读取 `usage_effective`，月汇总累加每日结果。
 4. `004_observer_direct.sql` 创建 Observer 直写所需的拒收记录表和批次凭据表。
 
-已有 009 版本库先执行 `010_usage_hourly.sql` 再更新 Worker。已有北京时间库升级视图的顺序见[数据库部署说明](../deploy/doris/README.md)。其他旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Observer，Kafka 模式同时部署 Consumer，最后开启汇总任务及历史回填。
+已有 009 版本库先执行 `010_usage_hourly.sql`，再执行 `011_request_hourly.sql` 后更新 Worker。已有北京时间库升级视图的顺序见[数据库部署说明](../deploy/doris/README.md)。其他旧开发结构需要选择隔离空库重建；初始化工具不会自动删除数据库或升级旧数据。建库后部署 Observer，Kafka 模式同时部署 Consumer，最后开启汇总任务及历史回填。
 
 从 UTC 切换到北京时间时需要空库。已有 UTC 分区不能通过 `CREATE TABLE IF NOT EXISTS` 转成北京时间。初始化工具会拒绝动态分区时区不为 `Asia/Shanghai` 的旧表，禁止混写两个日期口径。
 

@@ -38,10 +38,33 @@ class DorisSQLTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'migrations/doris'
         init = (root / 'metering/003_usage_summaries.sql').read_text()
         upgrade = (root / 'upgrades/010_usage_hourly.sql').read_text()
-        self.assertEqual(init[init.index('-- 小时汇总'):], upgrade[upgrade.index('-- 小时汇总'):])
+        self.assertEqual(init[init.index('-- 小时汇总'):init.index('-- 请求小时汇总')].rstrip() + '\n', upgrade[upgrade.index('-- 小时汇总'):])
         self.assertIn('CREATE MATERIALIZED VIEW IF NOT EXISTS metering.usage_hourly_mv', upgrade)
         self.assertIn('CREATE VIEW IF NOT EXISTS metering.usage_hourly', upgrade)
         self.assertNotIn('DROP ', upgrade)
+
+    def test_request_hourly_upgrade_matches_fresh_install(self):
+        root = Path(__file__).resolve().parents[1] / 'migrations/doris'
+        init = (root / 'metering/003_usage_summaries.sql').read_text()
+        upgrade = (root / 'upgrades/011_request_hourly.sql').read_text()
+        request = init[init.index('CREATE VIEW IF NOT EXISTS metering.request_statistics'):].split(';', 1)[0]
+        self.assertIn(request.replace('CREATE VIEW IF NOT EXISTS', 'ALTER VIEW') + ';', upgrade)
+        self.assertEqual(init[init.index('-- 请求小时汇总'):init.index('-- 实时小时统计')].rstrip() + '\n', upgrade[upgrade.index('-- 请求小时汇总'):])
+        for name in ('usage_hourly_mv', 'request_hourly_mv'):
+            group = init.split('CREATE MATERIALIZED VIEW IF NOT EXISTS metering.' + name)[1].split(';', 1)[0].split('GROUP BY')[1]
+            for field in ('api_key_id', 'customer_id', 'provider_id', 'user_id'):
+                self.assertIn(field, group)
+
+    def test_realtime_upgrade_matches_fresh_install(self):
+        root = Path(__file__).resolve().parents[1] / 'migrations/doris'
+        init = (root / 'metering/003_usage_summaries.sql').read_text()
+        upgrade = (root / 'upgrades/012_hourly_realtime.sql').read_text()
+        self.assertEqual(init[init.index('-- 实时小时统计'):], upgrade[upgrade.index('-- 实时小时统计'):])
+        for base in ('usage_hourly', 'request_hourly'):
+            def columns(name):
+                return init.split('CREATE VIEW IF NOT EXISTS metering.' + name + ' (')[1].split(') AS')[0]
+            for suffix in ('_realtime', '_all'):
+                self.assertEqual(columns(base), columns(base + suffix))
 
     def test_single_be_render_only_sets_database_replica_policy(self):
         root = Path(__file__).resolve().parents[1] / 'migrations/doris/metering'

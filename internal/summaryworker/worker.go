@@ -260,12 +260,12 @@ func (w *Worker) recover(ctx context.Context, today, cutoff time.Time) error {
 		if r.View != view || r.Partition != partition {
 			return logging.WithCause("invalid_run_target", nil)
 		}
-		if r.Kind == "HOUR" {
+		if isHourly(r.Kind) {
 			if err = validateHourWindow(r); err != nil {
 				return err
 			}
 		}
-		if d.After(today) || (d.Equal(today) && r.Kind != "HOUR") {
+		if d.After(today) || (d.Equal(today) && !isHourly(r.Kind)) {
 			return logging.WithCause("pending_run_outside_window", nil)
 		}
 		if d.Before(cutoff) {
@@ -493,8 +493,10 @@ func (w *Worker) purgeTable(ctx context.Context, table string, cutoff time.Time)
 		state.Status = "EXPIRED"
 		state.ErrorCode = ""
 		if table == "events_raw" {
-			if e = w.Store.saveState(ctx, State{Kind: "HOUR", Date: date, Status: "EXPIRED"}); e != nil {
-				return e
+			for _, kind := range hourlyKinds {
+				if e = w.Store.saveState(ctx, State{Kind: kind, Date: date, Status: "EXPIRED"}); e != nil {
+					return e
+				}
 			}
 			ids, e := w.Store.notifications(ctx, date)
 			if e != nil {

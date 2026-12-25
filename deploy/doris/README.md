@@ -45,9 +45,11 @@ docker compose -f deploy/doris/compose.yaml exec doris mysql -uroot -h127.0.0.1 
 
 Consumer 确认原始/拒收、冲突、通知和批次凭据全部可见后才提交 Kafka offset。Stream Load 每批固定 label，使用 `format: json`、`read_json_by_line: true`、`max_filter_ratio: 0`、`timezone: Asia/Shanghai`，核对状态、行数和可见性。未知 schema 暂停对应分区。
 
-已有 009 版本库先暂停 usage-worker，等在途任务结束后执行 [010_usage_hourly.sql](../../migrations/doris/upgrades/010_usage_hourly.sql)，再部署新版 Worker 和 CronJob。该迁移保留日、月数据与刷新状态。
+升级前暂停 usage-worker，等在途任务结束。009 版本库先执行 [010_usage_hourly.sql](../../migrations/doris/upgrades/010_usage_hourly.sql)。已完成 010 的库执行 [011_request_hourly.sql](../../migrations/doris/upgrades/011_request_hourly.sql)，再更新 Worker 和每小时运行的 CronJob。011 保留用量汇总和刷新状态，扩展请求诊断视图并创建请求小时汇总。
 
-三种物化视图均延迟构建、手动指定分区刷新。usage-worker 每小时整点刷新小时统计，查询 `usage_hourly` 获取已结束小时。每天北京时间 01:00 生成昨日统计并修正历史日期，月视图嵌套读取日视图。初始化不启动计算；任务配置与历史回填见[调度与恢复](../../docs/doris-summary-coordination.md)。统计 HTTP API 尚未实现。
+已完成 011 的库执行 [012_hourly_realtime.sql](../../migrations/doris/upgrades/012_hourly_realtime.sql) 增加实时与合并查询视图。012 无需暂停 Worker 或重建汇总。查询示例见[实时小时统计](../../scripts/sql/query_hourly_realtime.sql)。
+
+四种物化视图均延迟构建、手动指定分区刷新。usage-worker 每小时整点刷新小时统计，查询 `usage_hourly` 和 `request_hourly` 获取已结束小时的用量与请求数。每天北京时间 01:00 生成昨日统计并修正历史日期，月视图嵌套读取日视图。初始化不启动计算；任务配置与历史回填见[调度与恢复](../../docs/doris-summary-coordination.md)。统计 HTTP API 尚未实现。
 
 ## Kubernetes
 

@@ -103,7 +103,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 		{"summary_dirty_notifications", "TABLE"}, {"consumer_batch_receipts", "TABLE"},
 		{"consumer_partition_origins", "TABLE"}, {"consumer_partition_gaps", "TABLE"},
 		{"summary_mv_refresh_runs", "TABLE"}, {"summary_mv_refresh_inputs", "TABLE"}, {"summary_mv_refresh_state", "TABLE"},
-		{"usage_hourly_mv", "MATERIALIZED VIEW"}, {"usage_daily_mv", "MATERIALIZED VIEW"}, {"usage_monthly_mv", "MATERIALIZED VIEW"},
+		{"request_hourly_mv", "MATERIALIZED VIEW"}, {"usage_hourly_mv", "MATERIALIZED VIEW"}, {"usage_daily_mv", "MATERIALIZED VIEW"}, {"usage_monthly_mv", "MATERIALIZED VIEW"},
 	} {
 		rows, err := store.rows(ctx, "SHOW CREATE "+relation.kind+" "+store.table(relation.name))
 		if err != nil || len(rows) != 1 {
@@ -130,7 +130,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 			}
 		}
 	}
-	t.Log("DDL executed twice; 13 objects inherited one replica; dynamic partitions retained 16/8 buckets")
+	t.Log("DDL executed twice; 14 objects inherited one replica; dynamic partitions retained 16/8 buckets")
 	today := statwindow.Day(time.Now())
 	yesterday := today.AddDate(0, 0, -1)
 	if _, e = store.DB.ExecContext(ctx, "ALTER TABLE "+store.table("events_raw")+" SET (\"dynamic_partition.enable\"=\"false\")"); e != nil {
@@ -161,6 +161,9 @@ func TestDorisNestedSummaries(t *testing.T) {
 		id := newID()
 		event.ObservationID = id
 		event.EventID = id + ":usage"
+		if fixture == "request-started" {
+			event.EventID = id + ":start"
+		}
 		delta := date.Add(time.Minute).UnixMilli() - event.RequestStartedAtMs
 		event.RequestStartedAtMs += delta
 		for _, p := range []*int64{event.RequestFinishedAtMs, event.ObservationEndedAtMs} {
@@ -182,6 +185,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 		for _, change := range customize {
 			change(&event)
 		}
+		id = event.ObservationID
 		raw, _ := events.Canonical(&event)
 		batch, e := consumer.Freeze([]*kgo.Record{{Topic: "synthetic-mv-test", Partition: 0, Offset: 1, Key: []byte(id), Value: raw, Timestamp: time.Now()}}, config.Consumer{Bytes: 4 << 20, AcceptedConfigs: []string{event.ConfigVersion}}, time.Now())
 		if e != nil {
@@ -250,10 +254,21 @@ func TestDorisNestedSummaries(t *testing.T) {
 		event.MappingVersion = nil
 		event.MappingStatus = "lookup_not_implemented"
 	})
-	insert("usage-known", today, false)
+	for _, status := range []int64{429, 503, 503} {
+		insert("usage-unknown", today, false, func(event *events.Event) {
+			event.HTTPStatus = events.Ptr(status)
+			event.UserID = events.Ptr("test-user")
+		})
+	}
+	paired := insert("usage-known", today, false)
+	insert("request-started", today, false, func(event *events.Event) {
+		event.ObservationID = paired
+		event.EventID = paired + ":start"
+	})
 	boundaryHour := today.Add(2 * time.Hour)
 	insert("usage-known", boundaryHour.Add(-time.Minute-time.Millisecond), false)
 	insert("usage-known", boundaryHour.Add(-time.Minute), false)
+	insert("request-started", boundaryHour, false)
 	worker.Now = func() time.Time { return boundaryHour.UTC() }
 	worker.Scheduled = true // missed 01:00, must catch up
 
@@ -275,6 +290,34 @@ func TestDorisNestedSummaries(t *testing.T) {
 		}
 	}
 
+	// Both real-time views use Beijing today, even before the first successful refresh.
+	checkTotals := func(view string, date time.Time, want int) {
+		t.Helper()
+		metric := "request_count"
+		if strings.HasPrefix(view, "usage_") {
+			metric = "usage_record_count"
+		}
+		var got int
+		query := "SELECT COALESCE(SUM(" + metric + "),0) FROM " + store.table(view) + " WHERE request_date=?"
+		if err := store.DB.QueryRowContext(ctx, query, statwindow.Date(date)).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s %s got %d want %d err=%v", view, statwindow.Date(date), got, want, err)
+		}
+	}
+	checkRealtime := func(usage, requests int) {
+		t.Helper()
+		checkTotals("usage_hourly_realtime", today, usage)
+		checkTotals("request_hourly_realtime", today, requests)
+	}
+	checkCombined := func(usage, requests int) {
+		t.Helper()
+		checkTotals("usage_hourly_all", today, usage)
+		checkTotals("request_hourly_all", today, requests)
+	}
+	checkRealtime(3, 7)
+	checkCombined(3, 7)
+	checkTotals("usage_hourly_realtime", yesterday, 0)
+	checkTotals("request_hourly_realtime", yesterday, 0)
+
 	// Snapshot the immutable old qualification and hash before backfill.
 	var original string
 	if e = store.DB.QueryRowContext(ctx, "SELECT event_json FROM "+store.table("events_raw")+" WHERE observation_id=?", id).Scan(&original); e != nil {
@@ -294,16 +337,48 @@ func TestDorisNestedSummaries(t *testing.T) {
 	checkHour(today.Add(time.Hour), 1)
 	checkHour(boundaryHour, 0)
 	checkHour(yesterday, 3)
+	checkRequests := func(hour time.Time, want int) {
+		t.Helper()
+		var got int
+		if err := store.DB.QueryRowContext(ctx, "SELECT COALESCE(SUM(request_count),0) FROM "+store.table("request_hourly")+" WHERE request_hour=?", hour.Format(hourLayout)).Scan(&got); err != nil || got != want {
+			t.Fatalf("request hour %v: got %d want %d err=%v", hour, got, want, err)
+		}
+	}
+	checkRequests(today, 4)
+	checkRequests(boundaryHour, 0)
+	checkRequests(yesterday, 4)
+	checkRealtime(1, 2)
+	checkCombined(3, 7)
+	checkTotals("usage_hourly_all", yesterday, 3)
+	checkTotals("request_hourly_all", yesterday, 4)
+	var realtimeTokens int64
+	if err := store.DB.QueryRowContext(ctx, "SELECT SUM(total_tokens) FROM "+store.table("usage_hourly_realtime")+" WHERE request_hour=?", boundaryHour.Format(hourLayout)).Scan(&realtimeTokens); err != nil || realtimeTokens != 1500 {
+		t.Fatal("boundary tokens", realtimeTokens, err)
+	}
+	for code, want := range map[int]int{429: 1, 503: 2} {
+		var got int
+		err := store.DB.QueryRowContext(ctx, "SELECT SUM(request_count) FROM "+store.table("request_hourly")+" WHERE request_hour=? AND http_status=? AND user_id='test-user' AND api_key_id IS NOT NULL AND customer_id IS NOT NULL AND provider_id IS NOT NULL", today.Format(hourLayout), code).Scan(&got)
+		if err != nil || got != want {
+			t.Fatalf("status %d: got %d want %d err=%v", code, got, want, err)
+		}
+	}
 	initialDay, err := store.state(ctx, "DAY", statwindow.Date(yesterday))
 	if err != nil || initialDay.SuccessID == "" {
 		t.Fatal("daily catchup", initialDay, err)
 	}
 	insert("usage-known", today, false) // late event
+	// Published hours stay unchanged until the next partition refresh.
+	checkRealtime(1, 2)
+	checkCombined(3, 7)
 	worker.Now = func() time.Time { return boundaryHour.Add(time.Hour) }
 	if e = worker.Run(ctx, "", ""); e != nil {
 		t.Fatal(e)
 	}
 	checkHour(today, 2)
+	checkRequests(today, 5)
+	checkRequests(boundaryHour, 2)
+	checkRealtime(0, 0)
+	checkCombined(4, 8)
 	checkHour(boundaryHour, 1)
 	afterDay, err := store.state(ctx, "DAY", statwindow.Date(yesterday))
 	if err != nil || afterDay.SuccessID != initialDay.SuccessID {
@@ -311,26 +386,38 @@ func TestDorisNestedSummaries(t *testing.T) {
 	}
 	// Recover today's completed task without advancing its coverage or consuming DAY notifications.
 	var encoded string
-	if err = store.DB.QueryRowContext(ctx, "SELECT record_json FROM "+store.table("summary_mv_refresh_runs")+" WHERE period_type='HOUR' AND period_start=? AND status='SUCCEEDED' ORDER BY updated_at DESC LIMIT 1", statwindow.Date(today)).Scan(&encoded); err != nil {
-		t.Fatal(err)
+	for _, kind := range hourlyKinds {
+		if err = store.DB.QueryRowContext(ctx, "SELECT record_json FROM "+store.table("summary_mv_refresh_runs")+" WHERE period_type=? AND period_start=? AND status='SUCCEEDED' ORDER BY updated_at DESC LIMIT 1", kind, statwindow.Date(today)).Scan(&encoded); err != nil {
+			t.Fatal(err)
+		}
+		var interrupted Run
+		if err = json.Unmarshal([]byte(encoded), &interrupted); err != nil {
+			t.Fatal(err)
+		}
+		interrupted.Status = "UNCERTAIN"
+		if err = store.saveRun(ctx, interrupted); err != nil {
+			t.Fatal(err)
+		}
+		if err = store.saveState(ctx, State{Kind: kind, Date: interrupted.Date, Status: "RUNNING", ActiveID: interrupted.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if kind == requestHour {
+			checkRequests(today, 0)
+			checkRealtime(0, 8)
+			checkHour(today, 2)
+		} else {
+			checkHour(today, 0)
+			checkRealtime(4, 0)
+			checkRequests(today, 5)
+		}
+		checkCombined(4, 8)
+		if err = worker.recover(ctx, today, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		checkHour(today, 2)
+		checkHour(boundaryHour, 1)
+		checkRequests(today, 5)
 	}
-	var interrupted Run
-	if err = json.Unmarshal([]byte(encoded), &interrupted); err != nil {
-		t.Fatal(err)
-	}
-	interrupted.Status = "UNCERTAIN"
-	if err = store.saveRun(ctx, interrupted); err != nil {
-		t.Fatal(err)
-	}
-	if err = store.saveState(ctx, State{Kind: "HOUR", Date: interrupted.Date, Status: "RUNNING", ActiveID: interrupted.ID}); err != nil {
-		t.Fatal(err)
-	}
-	checkHour(today, 0)
-	if err = worker.recover(ctx, today, cutoff); err != nil {
-		t.Fatal(err)
-	}
-	checkHour(today, 2)
-	checkHour(boundaryHour, 1)
 	worker.Scheduled = false
 	var requests int
 	var tokens sql.NullInt64
@@ -482,6 +569,9 @@ func TestDorisNestedSummaries(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	if err := worker.validateRequestHours(ctx, Run{Date: statwindow.Date(yesterday), View: "request_hourly_mv"}); err == nil {
+		t.Fatal("request validation accepted a stale group after conflict")
+	}
 	_, e = store.DB.ExecContext(ctx, "INSERT INTO "+store.table("summary_dirty_notifications")+" (stat_date,notification_id,reason,source_id,evidence_hash,created_at) VALUES (?,?,'CONFLICT','synthetic',?,?)", yesterday.Format("2006-01-02"), events.Hash([]byte(id)), events.Hash([]byte(id)), stamp())
 	if e != nil {
 		t.Fatal(e)
@@ -495,6 +585,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 	if requests != 2 || !tokens.Valid || tokens.Int64 != 0 {
 		t.Fatalf("conflict not withdrawn: %d %+v", requests, tokens)
 	}
+	checkRequests(yesterday, 3)
 	ids, e := store.notifications(ctx, yesterday.Format("2006-01-02"))
 	if e != nil || len(ids) != 0 {
 		t.Fatalf("notification not acknowledged %v %v", ids, e)
@@ -510,6 +601,7 @@ func TestDorisNestedSummaries(t *testing.T) {
 		t.Fatal("zero replacement retained old groups", count, e)
 	}
 	checkHour(yesterday, 0)
+	checkRequests(yesterday, 0)
 	// A month-first run must write yesterday into the previous natural month.
 	first := statwindow.Month(today).AddDate(0, -1, 0)
 	last := first.AddDate(0, 0, -1)

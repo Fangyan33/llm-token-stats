@@ -225,7 +225,7 @@ func (w *Worker) refresh(ctx context.Context, r *Run) error {
 func (w *Worker) finish(ctx context.Context, r *Run) error {
 	if e := w.validate(ctx, *r); e != nil {
 		// A completed task with inconsistent data needs a new refresh, not another poll.
-		if r.Kind == "HOUR" {
+		if isHourly(r.Kind) {
 			r.Status = "FAILED"
 			r.ErrorCode = "hourly_validation_failed"
 		}
@@ -262,11 +262,11 @@ func (w *Worker) execute(ctx context.Context, kind string, date time.Time, ids [
 		return err
 	}
 	r := Run{Kind: kind, Date: date.Format("2006-01-02"), ID: newID(), Status: "PENDING", View: view, Partition: partition, InputCount: len(ids), InputDigest: events.Tuple(ids), DailyVersions: versions, CoverageStart: start.Format("2006-01-02"), CoverageEnd: end.Format("2006-01-02"), StartedAt: stamp()}
-	if kind == "HOUR" {
+	if isHourly(kind) {
 		r.CoverageStart = start.Format(hourLayout)
 		r.CoverageEnd = end.Format(hourLayout)
 	}
-	if kind == "MONTH" || kind == "HOUR" {
+	if kind == "MONTH" || isHourly(kind) {
 		r.InputCount = len(versions)
 		r.InputDigest = events.Tuple(versions)
 	}
@@ -298,12 +298,14 @@ func (w *Worker) execute(ctx context.Context, kind string, date time.Time, ids [
 	return nil
 }
 
-var summaryViews = []string{"usage_daily_mv", "usage_monthly_mv", "usage_hourly_mv"}
+var summaryViews = []string{"usage_daily_mv", "usage_monthly_mv", "usage_hourly_mv", "request_hourly_mv"}
 
 func refreshTarget(kind string, day time.Time) (string, string, error) {
 	switch kind {
 	case "DAY":
 		return "usage_daily_mv", partitionName(day, day.AddDate(0, 0, 1)), nil
+	case requestHour:
+		return "request_hourly_mv", partitionName(day, day.AddDate(0, 0, 1)), nil
 	case "HOUR":
 		return "usage_hourly_mv", partitionName(day, day.AddDate(0, 0, 1)), nil
 	case "MONTH":
@@ -349,7 +351,10 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
  OR (cached_write_known_requests=0 AND cached_write_tokens IS NOT NULL)
  OR (reasoning_known_requests=0 AND reasoning_tokens IS NOT NULL)
  OR (reported_total_known_requests=0 AND reported_total_tokens IS NOT NULL)`
-	if r.Kind == "HOUR" {
+	if r.Kind == requestHour {
+		bad = "request_count IS NULL OR request_count <= 0"
+	}
+	if isHourly(r.Kind) {
 		bad += " OR request_hour IS NULL OR CAST(request_hour AS DATE)<>request_date OR request_hour<>DATE_TRUNC(request_hour,'hour')"
 	}
 	var count int
@@ -359,8 +364,8 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 	if count != 0 {
 		return logging.WithFields("summary_invariant", nil, "view", r.View, "partition", r.Partition, "reason", "invalid_summary_rows", "invalid_row_count", count)
 	}
-	if r.Kind == "MONTH" || r.Kind == "HOUR" {
-		if r.Kind == "HOUR" {
+	if r.Kind == "MONTH" || isHourly(r.Kind) {
+		if isHourly(r.Kind) {
 			if err := validateHourWindow(r); err != nil {
 				return err
 			}
@@ -372,8 +377,11 @@ func (w *Worker) validate(ctx context.Context, r Run) error {
 		if !current {
 			return logging.WithCause("summary_input_changed", nil)
 		}
-		if r.Kind == "HOUR" && len(r.DailyVersions) == 0 {
+		if isHourly(r.Kind) && len(r.DailyVersions) == 0 {
 			return nil
+		}
+		if r.Kind == requestHour {
+			return w.validateRequestHours(ctx, r)
 		}
 		// Compare every dimension, name and metric, including NULL semantics. EXCEPT is set
 		// equality here because both sides have one row per complete grouping key.

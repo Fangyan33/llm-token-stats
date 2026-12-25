@@ -2,14 +2,14 @@
 
 查单次请求时先看 `requests`，排查事件内容时看 `event_details` 和 `event_conflicts`。核对小时、日、月用量请从 `usage_effective` 入手，再对照 `usage_hourly`、`usage_daily_mv` 和 `usage_monthly_mv`。
 
-本手册列出 12 张实体表（145 个字段）、6 个逻辑视图（242 个字段）和 3 个异步物化视图。实体表的类型和键来自初始化 SQL，视图的字段类型和可空性以 Doris 4.1.3 元数据为准。文档统一了整数显示宽度和 DECIMALV3 的写法。
+本手册列出 12 张实体表（145 个字段）、11 个逻辑视图（348 个字段）和 4 个异步物化视图。实体表的类型和键来自初始化 SQL，视图的字段类型和可空性以 Doris 4.1.3 元数据为准。文档统一了整数显示宽度和 DECIMALV3 的写法。
 
 本地 Consumer 和直写模式下的 Observer 均可写入 `metering_development`。新库与已有库的操作步骤见[初始化与文档再生成](#初始化与文档再生成)。
 
 ## 使用口径
 
 - **请求数**按 `observation_id` 去重。一次观察可能同时产生 `request_started` 和 `usage_observed`，按事件行数统计会重复计数。`logical_request_id` 来自客户端，允许缺失或重复。`x_request_id` 是网关看到的 X-Request-Id。
-- **用量**以响应为准。`NULL` 表示未知，`0` 表示已知为零。输入总量已包含缓存用量，输出总量已包含推理用量。请求开始时的输入估算仅供诊断，小时、日、月汇总使用 `usage_effective`。
+- **用量**以响应为准。`NULL` 表示未知，`0` 表示已知为零。输入总量已包含缓存用量，输出总量已包含推理用量。请求开始时的输入估算仅供诊断，小时、日、月用量汇总使用 `usage_effective`。
 - **采集范围**由 Wasm 的 `accepted_request_hosts` 决定。Host 无效或未匹配时不产生事件。Observer 和 Consumer 不再按服务或 Host 筛选，已有诊断记录保持原样。
 - **归属**由 Observer 通过 HTTP/HTTPS 查询，环境限于 prd、stg、dev。服务、供应商和客户的 ID 及名称按请求保存，历史数据不回填。未配置 URI 或查询无可用结果时，对应字段为 `NULL`。
 - **缓存**默认保留成功结果 30 分钟。遇到瞬时故障时最多再用 15 分钟，状态仍为 `mapped`。明确的错误会使旧值失效。观察取消时保留已返回的结果。其余查询到原截止时间再检查旧值，无法复用时记为 `lookup_timeout`。迟到结果不会改写事件。
@@ -39,9 +39,15 @@
 | [usage_effective](#usage_effective) | 逻辑视图 | 输入与输出 token 均已知的响应用量明细 | 已实现 |
 | [request_statistics](#request_statistics) | 逻辑视图 | 按北京时间的请求日期检查用量来源和冲突 | 已实现 |
 | [usage_hourly](#usage_hourly) | 逻辑视图 | 仅展示 HOUR 状态成功且早于 coverage_end 的小时。 | 已实现 |
+| [request_hourly](#request_hourly) | 逻辑视图 | 仅展示 REQ_HOUR 状态成功且早于 coverage_end 的小时 | 已实现 |
+| [usage_hourly_realtime](#usage_hourly_realtime) | 逻辑视图 | 按 HOUR 发布边界聚合 usage_effective 中未汇总的小时 | 已实现 |
+| [usage_hourly_all](#usage_hourly_all) | 逻辑视图 | 合并 usage_hourly 和 usage_hourly_realtime，查询当天时按 request_date 筛选 | 已实现 |
+| [request_hourly_realtime](#request_hourly_realtime) | 逻辑视图 | 按 REQ_HOUR 发布边界聚合 request_statistics 中未汇总的无冲突请求 | 已实现 |
+| [request_hourly_all](#request_hourly_all) | 逻辑视图 | 合并 request_hourly 和 request_hourly_realtime，查询当天时按 request_date 筛选 | 已实现 |
 | [usage_daily_mv](#usage_daily_mv) | 异步物化视图 | 按天汇总有效用量，保留归属未知的记录。仅手动刷新已结束的日期 | 已实现，生产验收待完成 |
 | [usage_monthly_mv](#usage_monthly_mv) | 异步物化视图 | 按自然月累加已确认的日汇总结果 | 已实现，生产验收待完成 |
 | [usage_hourly_mv](#usage_hourly_mv) | 异步物化视图 | 按请求开始小时汇总有效用量。按天刷新，查询已结束小时请使用 usage_hourly | 已实现，生产验收待完成 |
+| [request_hourly_mv](#request_hourly_mv) | 异步物化视图 | 按请求开始小时、归属和响应状态统计无冲突请求数 | 已实现，生产验收待完成 |
 
 ## 数据流与逻辑关联
 
@@ -71,9 +77,20 @@ flowchart TD
   request_conflict_ids --> usage_effective
   events_raw --> request_statistics
   request_conflict_ids --> request_statistics
+  request_statistics --> request_hourly_mv
+  request_hourly_mv --> request_hourly
+  summary_mv_refresh_state --> request_hourly
   usage_effective --> usage_hourly_mv
   usage_hourly_mv --> usage_hourly
   summary_mv_refresh_state --> usage_hourly
+  usage_effective --> usage_hourly_realtime
+  summary_mv_refresh_state --> usage_hourly_realtime
+  request_statistics --> request_hourly_realtime
+  summary_mv_refresh_state --> request_hourly_realtime
+  usage_hourly --> usage_hourly_all
+  usage_hourly_realtime --> usage_hourly_all
+  request_hourly --> request_hourly_all
+  request_hourly_realtime --> request_hourly_all
   usage_effective --> usage_daily_mv
   usage_daily_mv --> usage_monthly_mv
   summary_dirty_notifications --> summary_mv_refresh_inputs
@@ -359,7 +376,7 @@ flowchart TD
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| period_type | VARCHAR(8) | 否 | 未声明 | 唯一键 | 统计周期，HOUR 表示按日刷新的小时汇总，DAY 表示日，MONTH 表示月，SCHEDULE 表示每日调度 |
+| period_type | VARCHAR(8) | 否 | 未声明 | 唯一键 | 统计周期，HOUR 表示小时用量，REQ_HOUR 表示小时请求，DAY 表示日，MONTH 表示月，SCHEDULE 表示每日调度 |
 | period_start | DATE | 否 | 未声明 | 唯一键 | 统计周期的开始日期（北京时间） |
 | refresh_id | VARCHAR(36) | 否 | 未声明 | 唯一键 | 本次刷新任务的唯一标识（UUID） |
 | status | VARCHAR(16) | 否 | 未声明 | — | 刷新任务状态，可取 PENDING、RUNNING、SUCCEEDED、FAILED 或 UNCERTAIN |
@@ -393,7 +410,7 @@ flowchart TD
 
 **作用：** 记录小时、日和月汇总已覆盖的日期及最近一次成功刷新的状态。
 
-分别记录覆盖缺口、待生成、过期和刷新成功的空结果。空结果表示该期没有有效用量记录。
+分别记录覆盖缺口、待生成、过期和刷新成功的空结果。成功的空结果表示该期没有符合对应口径的记录。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -408,7 +425,7 @@ flowchart TD
 
 | 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| period_type | VARCHAR(8) | 否 | 未声明 | 唯一键 | 统计周期，HOUR 表示按日刷新的小时汇总，DAY 表示日，MONTH 表示月，SCHEDULE 表示每日调度 |
+| period_type | VARCHAR(8) | 否 | 未声明 | 唯一键 | 统计周期，HOUR 表示小时用量，REQ_HOUR 表示小时请求，DAY 表示日，MONTH 表示月，SCHEDULE 表示每日调度 |
 | period_start | DATE | 否 | 未声明 | 唯一键 | 统计周期的开始日期（北京时间） |
 | status | VARCHAR(16) | 否 | 未声明 | — | 统计周期的刷新状态，可取 PENDING、RUNNING、UNCERTAIN、FAILED、SUCCEEDED、GAP 或 EXPIRED |
 | record_json | STRING | 否 | 未声明 | — | 记录最近成功的版本、已统计范围、当前任务及月汇总依赖的各日版本 |
@@ -644,7 +661,7 @@ flowchart TD
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
 | 写入者 | 逻辑视图，无独立写入 |
-| 读取者 | 用量明细查询、usage_hourly_mv、usage_daily_mv |
+| 读取者 | 用量明细查询、usage_hourly_mv、usage_hourly_realtime、usage_daily_mv |
 | 数据粒度 | 一条未命中持久冲突标记的结果事件 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 无物理存储，继承基础表在线范围 |
@@ -731,7 +748,7 @@ flowchart TD
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
 | 写入者 | 逻辑视图，无独立写入 |
-| 读取者 | 请求诊断 |
+| 读取者 | 请求诊断、request_hourly_mv、request_hourly_realtime |
 | 数据粒度 | 日期加观察请求 ID |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 继承原始日分区范围 |
@@ -783,6 +800,9 @@ flowchart TD
 | has_conflict | TINYINT | 否 | —（派生） | — | 同一天内事件版本、时间或归属冲突，或已有跨日期冲突标记时为 1，否则为 0。此标记用于请求诊断 |
 | model | STRING | 否 | —（派生） | — | 统计时优先使用响应模型，其次使用请求模型。两者均缺失时用空字符串表示未知 |
 | usage_source | STRING | 否 | —（派生） | — | 按用量来源分组，可取 reported、unknown、missing 或 mixed。estimated_model 和 estimated_generic 为预留的估算类别 |
+| request_started_at_ms | BIGINT | 否 | —（派生） | — | 请求开始时间，Unix 毫秒 |
+| business_outcome | VARCHAR(32) | 是 | —（派生） | — | 响应结束状态，未收到结果时为 NULL |
+| response_streaming | BOOLEAN | 是 | —（派生） | — | 是否为流式响应，未知时为 NULL |
 
 ## usage_hourly
 
@@ -794,7 +814,7 @@ flowchart TD
 | --- | --- |
 | 类型 | 逻辑视图，无物理数据副本 |
 | 写入者 | 逻辑视图，无独立写入 |
-| 读取者 | 小时统计查询 |
+| 读取者 | 小时统计查询、usage_hourly_all |
 | 数据粒度 | 北京时间整点加十二个统计维度 |
 | 唯一键 | 无独立唯一键 |
 | 分区、分桶及保留 | 继承小时物化视图的日分区范围 |
@@ -829,6 +849,209 @@ flowchart TD
 | cached_write_known_requests | BIGINT | 否 | —（派生） | — | 分组内缓存写入 token 数有值的有效请求数，包含上报值为 0 的请求 |
 | reasoning_known_requests | BIGINT | 否 | —（派生） | — | 分组内推理 token 数有值的有效请求数，包含上报值为 0 的请求 |
 | reported_total_known_requests | BIGINT | 否 | —（派生） | — | 分组内服务单独上报的总 token 数有值的有效请求数，包含上报值为 0 的请求 |
+
+## request_hourly
+
+**作用：** 仅展示 REQ_HOUR 状态成功且早于 coverage_end 的小时。
+
+仅展示 REQ_HOUR 状态成功且早于 coverage_end 的小时
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 逻辑视图，无物理数据副本 |
+| 写入者 | 逻辑视图，无独立写入 |
+| 读取者 | 请求和错误趋势查询、request_hourly_all |
+| 数据粒度 | 北京时间整点、归属、模型及响应状态 |
+| 唯一键 | 无独立唯一键 |
+| 分区、分桶及保留 | 继承请求小时物化视图的日分区范围 |
+| 实现状态 | 已实现 |
+| 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| request_date | DATE | 否 | —（派生） | — | 按北京时间计算的请求日期 |
+| request_hour | DATETIME | 是 | —（派生） | — | 北京时间请求开始小时的整点，包含该整点，不含下一整点 |
+| cluster_name | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
+| deployment_environment | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
+| user_id | VARCHAR(65533) | 是 | —（派生） | — | 客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求 |
+| customer_id | VARCHAR(65533) | 是 | —（派生） | — | 客户 ID。未知时为 NULL，生成客户报表时需排除这些记录 |
+| provider_id | VARCHAR(65533) | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的请求 |
+| api_key_id | VARCHAR(65533) | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
+| service_id | VARCHAR(65533) | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的请求 |
+| service_name | VARCHAR(65533) | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
+| model | STRING | 否 | —（派生） | — | 优先使用响应模型，其次为请求模型，均未知时为空字符串 |
+| http_status | SMALLINT | 是 | —（派生） | — | 网关观察到的 HTTP 状态码，未知时为 NULL |
+| business_outcome | VARCHAR(65533) | 是 | —（派生） | — | 响应结束状态，未收到结果时为 NULL |
+| response_streaming | BOOLEAN | 是 | —（派生） | — | 是否为流式响应，未知时为 NULL |
+| request_count | BIGINT | 否 | —（派生） | — | 无冲突观察数，包含没有有效用量或尚未观察到结果的请求 |
+
+## usage_hourly_realtime
+
+**作用：** 按 HOUR 发布边界聚合 usage_effective 中未汇总的小时。
+
+按 HOUR 发布边界聚合 usage_effective 中未汇总的小时
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 逻辑视图，无物理数据副本 |
+| 写入者 | 查询时计算 |
+| 读取者 | usage_hourly_all、实时用量查询 |
+| 数据粒度 | 北京时间整点加十二个用量维度 |
+| 唯一键 | 无独立唯一键 |
+| 分区、分桶及保留 | 仅北京时间当天，无物理存储 |
+| 实现状态 | 已实现 |
+| 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| request_date | DATE | 否 | —（派生） | — | 按北京时间计算的请求日期 |
+| request_hour | DATETIME | 是 | —（派生） | — | 北京时间请求开始小时的整点，包含该整点，不含下一整点 |
+| cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
+| deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
+| user_id | VARCHAR(512) | 是 | —（派生） | — | 客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户 ID。未知时为 NULL，生成客户报表时需排除这些记录 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量 |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量 |
+| service_name | VARCHAR(512) | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | VARCHAR(512) | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | VARCHAR(512) | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
+| model | VARCHAR(1024) | 是 | —（派生） | — | 响应模型，缺失为 NULL |
+| usage_source | VARCHAR(16) | 是 | —（派生） | — | 响应输入和输出 token 的来源，当前契约为 reported |
+| usage_record_count | BIGINT | 否 | —（派生） | — | 参与汇总的有效响应记录数 |
+| input_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的输入 token 总数之和。全部未知时为 NULL，已知为零时保留 0 |
+| output_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的输出 token 总数之和。全部未知时为 NULL，已知为零时保留 0 |
+| total_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的输入和输出 token 数之和。全部未知时为 NULL，缓存和推理等子项不重复累加 |
+| cached_read_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的缓存读取 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| cached_write_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的缓存写入 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| reasoning_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的推理 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| reported_total_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的服务单独上报的总 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| cached_read_known_requests | BIGINT | 否 | —（派生） | — | 分组内缓存读取 token 数有值的有效请求数，包含上报值为 0 的请求 |
+| cached_write_known_requests | BIGINT | 否 | —（派生） | — | 分组内缓存写入 token 数有值的有效请求数，包含上报值为 0 的请求 |
+| reasoning_known_requests | BIGINT | 否 | —（派生） | — | 分组内推理 token 数有值的有效请求数，包含上报值为 0 的请求 |
+| reported_total_known_requests | BIGINT | 否 | —（派生） | — | 分组内服务单独上报的总 token 数有值的有效请求数，包含上报值为 0 的请求 |
+
+## usage_hourly_all
+
+**作用：** 合并 usage_hourly 和 usage_hourly_realtime，查询当天时按 request_date 筛选。
+
+合并 usage_hourly 和 usage_hourly_realtime，查询当天时按 request_date 筛选
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 逻辑视图，无物理数据副本 |
+| 写入者 | 查询时计算 |
+| 读取者 | 小时用量趋势及当天累计查询 |
+| 数据粒度 | 北京时间整点加十二个用量维度 |
+| 唯一键 | 无独立唯一键 |
+| 分区、分桶及保留 | 已发布的小时及当天实时部分，无物理存储 |
+| 实现状态 | 已实现 |
+| 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| request_date | DATE | 否 | —（派生） | — | 按北京时间计算的请求日期 |
+| request_hour | DATETIME | 是 | —（派生） | — | 北京时间请求开始小时的整点，包含该整点，不含下一整点 |
+| cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
+| deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
+| user_id | VARCHAR(512) | 是 | —（派生） | — | 客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户 ID。未知时为 NULL，生成客户报表时需排除这些记录 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的用量 |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的用量 |
+| service_name | VARCHAR(512) | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | VARCHAR(512) | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | VARCHAR(512) | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
+| model | VARCHAR(1024) | 是 | —（派生） | — | 响应模型，缺失为 NULL |
+| usage_source | VARCHAR(16) | 是 | —（派生） | — | 响应输入和输出 token 的来源，当前契约为 reported |
+| usage_record_count | BIGINT | 否 | —（派生） | — | 参与汇总的有效响应记录数 |
+| input_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的输入 token 总数之和。全部未知时为 NULL，已知为零时保留 0 |
+| output_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的输出 token 总数之和。全部未知时为 NULL，已知为零时保留 0 |
+| total_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的输入和输出 token 数之和。全部未知时为 NULL，缓存和推理等子项不重复累加 |
+| cached_read_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的缓存读取 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| cached_write_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的缓存写入 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| reasoning_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的推理 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| reported_total_tokens | DECIMAL(38,0) | 是 | —（派生） | — | 分组内有效响应的服务单独上报的总 token 数之和。全部未知时为 NULL，已知为零时保留 0 |
+| cached_read_known_requests | BIGINT | 否 | —（派生） | — | 分组内缓存读取 token 数有值的有效请求数，包含上报值为 0 的请求 |
+| cached_write_known_requests | BIGINT | 否 | —（派生） | — | 分组内缓存写入 token 数有值的有效请求数，包含上报值为 0 的请求 |
+| reasoning_known_requests | BIGINT | 否 | —（派生） | — | 分组内推理 token 数有值的有效请求数，包含上报值为 0 的请求 |
+| reported_total_known_requests | BIGINT | 否 | —（派生） | — | 分组内服务单独上报的总 token 数有值的有效请求数，包含上报值为 0 的请求 |
+
+## request_hourly_realtime
+
+**作用：** 按 REQ_HOUR 发布边界聚合 request_statistics 中未汇总的无冲突请求。
+
+按 REQ_HOUR 发布边界聚合 request_statistics 中未汇总的无冲突请求
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 逻辑视图，无物理数据副本 |
+| 写入者 | 查询时计算 |
+| 读取者 | request_hourly_all、实时请求查询 |
+| 数据粒度 | 北京时间整点、归属、模型及响应状态 |
+| 唯一键 | 无独立唯一键 |
+| 分区、分桶及保留 | 仅北京时间当天，无物理存储 |
+| 实现状态 | 已实现 |
+| 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| request_date | DATE | 否 | —（派生） | — | 按北京时间计算的请求日期 |
+| request_hour | DATETIME | 是 | —（派生） | — | 北京时间请求开始小时的整点，包含该整点，不含下一整点 |
+| cluster_name | VARCHAR(128) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
+| deployment_environment | VARCHAR(16) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
+| user_id | VARCHAR(512) | 是 | —（派生） | — | 客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求 |
+| customer_id | VARCHAR(128) | 是 | —（派生） | — | 客户 ID。未知时为 NULL，生成客户报表时需排除这些记录 |
+| provider_id | VARCHAR(128) | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的请求 |
+| api_key_id | VARCHAR(128) | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
+| service_id | VARCHAR(128) | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的请求 |
+| service_name | VARCHAR(512) | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | VARCHAR(512) | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | VARCHAR(512) | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
+| model | STRING | 否 | —（派生） | — | 优先使用响应模型，其次为请求模型，均未知时为空字符串 |
+| http_status | SMALLINT | 是 | —（派生） | — | 网关观察到的 HTTP 状态码，未知时为 NULL |
+| business_outcome | VARCHAR(32) | 是 | —（派生） | — | 响应结束状态，未收到结果时为 NULL |
+| response_streaming | BOOLEAN | 是 | —（派生） | — | 是否为流式响应，未知时为 NULL |
+| request_count | BIGINT | 否 | —（派生） | — | 无冲突观察数，包含没有有效用量或尚未观察到结果的请求 |
+
+## request_hourly_all
+
+**作用：** 合并 request_hourly 和 request_hourly_realtime，查询当天时按 request_date 筛选。
+
+合并 request_hourly 和 request_hourly_realtime，查询当天时按 request_date 筛选
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 逻辑视图，无物理数据副本 |
+| 写入者 | 查询时计算 |
+| 读取者 | 小时请求和错误趋势查询 |
+| 数据粒度 | 北京时间整点、归属、模型及响应状态 |
+| 唯一键 | 无独立唯一键 |
+| 分区、分桶及保留 | 已发布的小时及当天实时部分，无物理存储 |
+| 实现状态 | 已实现 |
+| 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| request_date | DATE | 否 | —（派生） | — | 按北京时间计算的请求日期 |
+| request_hour | DATETIME | 是 | —（派生） | — | 北京时间请求开始小时的整点，包含该整点，不含下一整点 |
+| cluster_name | STRING | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
+| deployment_environment | STRING | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
+| user_id | STRING | 是 | —（派生） | — | 客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求 |
+| customer_id | STRING | 是 | —（派生） | — | 客户 ID。未知时为 NULL，生成客户报表时需排除这些记录 |
+| provider_id | STRING | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的请求 |
+| api_key_id | STRING | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
+| service_id | STRING | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的请求 |
+| service_name | STRING | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | STRING | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | STRING | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
+| model | STRING | 否 | —（派生） | — | 优先使用响应模型，其次为请求模型，均未知时为空字符串 |
+| http_status | SMALLINT | 是 | —（派生） | — | 网关观察到的 HTTP 状态码，未知时为 NULL |
+| business_outcome | STRING | 是 | —（派生） | — | 响应结束状态，未收到结果时为 NULL |
+| response_streaming | BOOLEAN | 是 | —（派生） | — | 是否为流式响应，未知时为 NULL |
+| request_count | BIGINT | 否 | —（派生） | — | 无冲突观察数，包含没有有效用量或尚未观察到结果的请求 |
 
 ## usage_daily_mv
 
@@ -966,6 +1189,43 @@ flowchart TD
 | reasoning_known_requests | BIGINT | 否 | —（派生） | — | 分组内推理 token 数有值的有效请求数，包含上报值为 0 的请求 |
 | reported_total_known_requests | BIGINT | 否 | —（派生） | — | 分组内服务单独上报的总 token 数有值的有效请求数，包含上报值为 0 的请求 |
 
+## request_hourly_mv
+
+**作用：** 按请求开始小时、归属和响应状态统计无冲突请求数。
+
+按请求开始时间统计无冲突观察。缺少结果、状态码或 Token 用量仍计入请求数。
+
+| 属性 | 说明 |
+| --- | --- |
+| 类型 | 异步物化视图，手动分区刷新 |
+| 写入者 | usage-worker 每小时刷新 |
+| 读取者 | request_hourly |
+| 数据粒度 | 北京时间整点、归属、模型及响应状态 |
+| 唯一键 | 无独立唯一键 |
+| 分区、分桶及保留 | 按 request_date 日分区，按 customer_id、api_key_id、service_id 分 8 桶 |
+| 实现状态 | 已实现，生产验收待完成 |
+| 定义来源 | [003_usage_summaries.sql](../migrations/doris/metering/003_usage_summaries.sql) |
+
+| 字段 | 类型 | 可空 | 默认值 | 键属性 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| request_date | DATE | 否 | —（派生） | — | 按北京时间计算的请求日期 |
+| request_hour | DATETIME | 是 | —（派生） | — | 北京时间请求开始小时的整点，包含该整点，不含下一整点 |
+| cluster_name | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置中的集群名，业务请求无法覆盖 |
+| deployment_environment | VARCHAR(65533) | 否 | —（派生） | — | Observer 配置中的部署环境，取值为 prd、stg 或 dev |
+| user_id | VARCHAR(65533) | 是 | —（派生） | — | 客户端上报的用户 ID。未知时为 NULL，整体统计仍包含这些请求 |
+| customer_id | VARCHAR(65533) | 是 | —（派生） | — | 客户 ID。未知时为 NULL，生成客户报表时需排除这些记录 |
+| provider_id | VARCHAR(65533) | 是 | —（派生） | — | 供应商 ID。未知时为 NULL。供应商已知时，即使客户未知也计入该供应商的请求 |
+| api_key_id | VARCHAR(65533) | 是 | —（派生） | — | 稳定的 API Key ID。未知时为 NULL，生成 API Key 报表时需排除这些记录 |
+| service_id | VARCHAR(65533) | 是 | —（派生） | — | 服务 ID。未知时为 NULL。服务已知时，即使客户未知也计入该服务的请求 |
+| service_name | VARCHAR(65533) | 是 | —（派生） | — | 服务名称，与 ID 一起参与分组，未知时为 NULL |
+| customer_name | VARCHAR(65533) | 是 | —（派生） | — | 客户名称，与 ID 一起参与分组，未知时为 NULL |
+| provider_name | VARCHAR(65533) | 是 | —（派生） | — | 供应商名称，与 ID 一起参与分组，未知时为 NULL |
+| model | STRING | 否 | —（派生） | — | 优先使用响应模型，其次为请求模型，均未知时为空字符串 |
+| http_status | SMALLINT | 是 | —（派生） | — | 网关观察到的 HTTP 状态码，未知时为 NULL |
+| business_outcome | VARCHAR(65533) | 是 | —（派生） | — | 响应结束状态，未收到结果时为 NULL |
+| response_streaming | BOOLEAN | 是 | —（派生） | — | 是否为流式响应，未知时为 NULL |
+| request_count | BIGINT | 否 | —（派生） | — | 无冲突观察数，包含没有有效用量或尚未观察到结果的请求 |
+
 ## 初始化与文档再生成
 
 新库按 001_init.sql → 002_consumer_coordination.sql → 003_usage_summaries.sql → 004_observer_direct.sql 初始化，直接创建当前结构。
@@ -978,7 +1238,9 @@ flowchart TD
 
 - 启用请求正文字段采集时，执行 [007_request_body_column.sql](../migrations/doris/upgrades/007_request_body_column.sql)，确认列变更完成后执行 [008_request_body_event_details.sql](../migrations/doris/upgrades/008_request_body_event_details.sql)。
 
-- 新增小时统计时，暂停 Worker 并等待在途任务结束，在 009 基础上执行 [010_usage_hourly.sql](../migrations/doris/upgrades/010_usage_hourly.sql)，再更新 Worker 和 CronJob。
+- 新增小时统计时，暂停 Worker 并等待在途任务结束，在 009 基础上执行 [010_usage_hourly.sql](../migrations/doris/upgrades/010_usage_hourly.sql)，再执行 [011_request_hourly.sql](../migrations/doris/upgrades/011_request_hourly.sql) 并更新 Worker 和 CronJob。
+
+- 完成 011 后执行 [012_hourly_realtime.sql](../migrations/doris/upgrades/012_hourly_realtime.sql)，仅新增四个普通视图，无需重建物化视图。
 
 修改字段或注释后，在隔离空库执行全部初始化脚本，再读取该库元数据生成文档：
 

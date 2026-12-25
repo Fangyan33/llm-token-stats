@@ -46,9 +46,9 @@ class DorisSchemaTests(unittest.TestCase):
         tables = [r for r in self.relations.values() if r['kind'] == 'TABLE']
         views = [r for r in self.relations.values() if r['kind'] == 'VIEW']
         self.assertEqual((len(tables), sum(len(r['columns']) for r in tables)), (12, 145))
-        self.assertEqual((len(views), sum(len(r['columns']) for r in views)), (6, 242))
+        self.assertEqual((len(views), sum(len(r['columns']) for r in views)), (11, 348))
         materialized = [r for r in self.relations.values() if r['kind'] == 'MATERIALIZED VIEW']
-        self.assertEqual([r['name'] for r in materialized], ['usage_daily_mv', 'usage_monthly_mv', 'usage_hourly_mv'])
+        self.assertEqual([r['name'] for r in materialized], ['usage_daily_mv', 'usage_monthly_mv', 'usage_hourly_mv', 'request_hourly_mv'])
         for relation in self.relations.values():
             self.assertTrue(relation['purpose'].strip())
             self.assertTrue(all(col['comment'].strip() for col in relation['columns']))
@@ -76,7 +76,7 @@ class DorisSchemaTests(unittest.TestCase):
         expected = {'events_raw': 16, 'request_conflict_ids': 16, 'ingest_rejections': 8,
                     'summary_dirty_notifications': 4, 'consumer_batch_receipts': 4,
                     'consumer_partition_origins': 4, 'consumer_partition_gaps': 4,
-                    'usage_daily_mv': 8, 'usage_monthly_mv': 8, 'usage_hourly_mv': 8,
+                    'usage_daily_mv': 8, 'usage_monthly_mv': 8, 'usage_hourly_mv': 8, 'request_hourly_mv': 8,
                     'summary_mv_refresh_runs': 4, 'summary_mv_refresh_inputs': 4,
                     'summary_mv_refresh_state': 4, 'observer_ingest_rejections': 8, 'observer_batch_receipts': 4}
         actual = {}

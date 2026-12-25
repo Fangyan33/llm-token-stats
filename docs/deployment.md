@@ -366,9 +366,11 @@ kubectl apply -f "$DEPLOY_DIR/envoyfilter.disabled.yaml"
 
 功能尚未上线，协议、代码、配置和新开发库统一使用当前格式，不接纳旧格式消息，也不双写旧表。001 定义明细及诊断视图，002 定义消费协调与恢复事实，003 定义小时、日和月物化视图及刷新状态。旧结构库无法通过 CREATE IF NOT EXISTS 直接升级，使用隔离空库和独立 topic/group 重新初始化。
 
-已有 008 版本库升级日月汇总时，先暂停 usage-worker，等待刷新任务全部结束。确认待回算日期仍有原始分区并备份历史汇总，再执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)。脚本会删除并重建日月物化视图、清空刷新状态。随后执行 010 迁移。启动新版 usage-worker 后只能从保留的原始数据重新汇总。
+已有 008 版本库升级日月汇总时，先暂停 usage-worker，等待刷新任务全部结束。确认待回算日期仍有原始分区并备份历史汇总，再执行 [009_usage_summary_names.sql](../migrations/doris/upgrades/009_usage_summary_names.sql)。脚本会删除并重建日月物化视图、清空刷新状态。随后依次执行 010 和 011 迁移。启动新版 usage-worker 后只能从保留的原始数据重新汇总。
 
-已有 009 版本库暂停 Worker 并等待在途任务结束后，仅执行 [010_usage_hourly.sql](../migrations/doris/upgrades/010_usage_hourly.sql)。再部署新版 Worker 和每小时运行的 CronJob，保留既有日、月汇总。
+升级前暂停 usage-worker，等在途任务结束。009 版本库先执行 [010_usage_hourly.sql](../migrations/doris/upgrades/010_usage_hourly.sql)。已完成 010 的库执行 [011_request_hourly.sql](../migrations/doris/upgrades/011_request_hourly.sql)，再更新 Worker 和每小时运行的 CronJob。011 保留用量汇总和刷新状态，扩展请求诊断视图并创建请求小时汇总。
+
+已完成 011 的库执行 [012_hourly_realtime.sql](../migrations/doris/upgrades/012_hourly_realtime.sql) 增加实时与合并查询视图。012 无需暂停 Worker 或重建汇总。查询示例见[实时小时统计](../scripts/sql/query_hourly_realtime.sql)。
 
 Istio 的[可选认证过滤器](spec/api-key-auth.md#istio-可选认证)默认关闭。启用服务查询前，按[身份来源](spec/identity-lookup.md#身份来源)核对 Observer 与 Counter Service 的配置和凭据，并按返回的服务名称配置 Token 规则。
 

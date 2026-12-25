@@ -331,3 +331,55 @@ func TestServiceLookupEnabledWithCustomerLookupEmpty(t *testing.T) {
 		t.Fatalf("service lookup with customer placeholder rejected: %v", err)
 	}
 }
+
+func TestKafkaEnvironment(t *testing.T) {
+	for name, read := range map[string]func(string) (Config, error){"observer": ReadObserver, "consumer": ReadConsumer} {
+		t.Run(name, func(t *testing.T) {
+			path := "../../configs/" + name + ".local.json"
+			for _, key := range []string{"KAFKA_BOOTSTRAP_SERVERS", "KAFKA_TOPIC"} {
+				t.Setenv(key, "")
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(file, brokers, topic string) {
+				t.Helper()
+				c, err := read(file)
+				if err != nil || strings.Join(c.Kafka.Brokers, "|") != brokers || c.Kafka.Topic != topic {
+					t.Fatalf("brokers=%q topic=%q err=%v", c.Kafka.Brokers, c.Kafka.Topic, err)
+				}
+			}
+			check(path, "kafka:9092", "llm-metering-development")
+			t.Setenv("KAFKA_BOOTSTRAP_SERVERS", " a:9092 , b:9092 ")
+			check(path, "a:9092|b:9092", "llm-metering-development")
+			t.Setenv("KAFKA_TOPIC", "shared")
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg Config
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Kafka.Brokers, cfg.Kafka.Topic = []string{}, "invalid/topic"
+			raw, err = json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(file, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			check(file, "a:9092|b:9092", "shared")
+			for _, tc := range []struct{ brokers, topic string }{
+				{"", "shared"}, {"a:9092, ,b:9092", "shared"}, {"a:9092", ""}, {"a:9092", "bad/topic"},
+			} {
+				t.Setenv("KAFKA_BOOTSTRAP_SERVERS", tc.brokers)
+				t.Setenv("KAFKA_TOPIC", tc.topic)
+				if _, err := read(path); err == nil {
+					t.Fatalf("accepted invalid override %+v", tc)
+				}
+			}
+		})
+	}
+}

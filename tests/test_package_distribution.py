@@ -114,6 +114,23 @@ class DistributionTests(unittest.TestCase):
                       sts['spec']['template']['spec']['containers'][0]['envFrom'])
         self.assertTrue(any(r['kind'] == 'CronJob' for r in resources))
 
+    def test_standalone_kafka_environment(self):
+        for mode in ('envoy', 'istio'):
+            args = self.args('--mode', mode)
+            args.observer_output_mode = 'kafka'
+            containers = [r['spec']['template']['spec']['containers'][0]
+                          for r in bundle.applications(args, self.images())
+                          if r['kind'] in ('Deployment', 'StatefulSet')]
+            self.assertEqual({c['name'] for c in containers}, {'observer', 'consumer'})
+            for container in containers:
+                env = {e['name']: e for e in container['env']}
+                for key in ('KAFKA_BOOTSTRAP_SERVERS', 'KAFKA_TOPIC'):
+                    if mode == 'istio':
+                        self.assertNotIn(key, env)
+                    else:
+                        self.assertEqual(env[key]['valueFrom']['configMapKeyRef'], {
+                            'name': 'llm-token-stats-common', 'key': key, 'optional': True})
+
     def test_quota_redis_environment_matches_limiter_resources(self):
         for legacy in (False, True):
             for mode in ('doris', 'kafka'):

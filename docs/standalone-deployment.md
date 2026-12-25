@@ -54,7 +54,7 @@ kubectl apply -f 01_application/50-usage-worker.yaml
 kubectl -n metering rollout status statefulset/llm-token-stats-pool-default
 ```
 
-默认 Observer 本地 SQLite 落盘后直写 Doris。切换 Kafka 前先部署 options/kafka 的 10 至 40 清单并确认 Kafka 初始化完成、Consumer 就绪，再应用 50-observer.yaml 并重启使用该配置的所有池。不同池复用同一组 Redis、Doris 和 Observer 连接配置。新增池时使用唯一 --pool-name，依次部署新包 01_application 下的 10-rbac.yaml、30-upstreams.yaml、40-applications.yaml。推理池 StatefulSet 不申请 PVC，Observer 的 SQLite 使用每个 Pod 独立的 emptyDir，--observer-storage 仅用于 Istio 模式。容器重启保留文件，Pod 删除、重建或滚动升级会丢失尚未投递的记录。
+默认 Observer 本地 SQLite 落盘后直写 Doris。使用 Helm 时按[公共 Kafka 配置](../helm/standalone-common/README.md#共享-kafka-地址和-topic)设置地址和 Topic，在各池设置 `observer.config.output_mode: kafka`，跳过 50-observer.yaml。使用清单部署时，切换 Kafka 前先部署 options/kafka 的 10 至 40 清单并确认 Kafka 初始化完成、Consumer 就绪，再应用 50-observer.yaml 并重启使用该配置的所有池。不同池复用同一组 Redis、Doris 和 Observer 连接配置。新增池时使用唯一 --pool-name，依次部署新包 01_application 下的 10-rbac.yaml、30-upstreams.yaml、40-applications.yaml。推理池 StatefulSet 不申请 PVC，Observer 的 SQLite 使用每个 Pod 独立的 emptyDir，--observer-storage 仅用于 Istio 模式。容器重启保留文件，Pod 删除、重建或滚动升级会丢失尚未投递的记录。
 
 旧版带 volumeClaimTemplates 的 StatefulSet 无法原地移除该字段。建议先部署新池并切换流量，等待旧池请求结束、积压投递完成后再下线。需要沿用原名时，在维护窗口排空后重建 StatefulSet。旧 PVC 不会被新 Pod 使用，单独确认数据后再处理。
 

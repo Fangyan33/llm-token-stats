@@ -65,7 +65,7 @@ upstream:
 
 ### 每池 Observer 配置及升级
 
-每个 release 生成 `<release>-observer` ConfigMap，并挂载为 `/config/observer.json`。通过 `observer.config` 配置采集参数。监听地址固定为 127.0.0.1:9090，健康端口为 9091。身份查询令牌从可选的 `observer.lookups_secret` 读取。使用 Kafka 时先准备 Kafka 和 Consumer，设置 `observer.config.output_mode` 为 kafka，在 `observer.kafka` 填写 bootstrap_servers 和 topic。修改 Observer 配置后执行 Helm 升级，仅滚动该池的网关。
+每个 release 生成 `<release>-observer` ConfigMap，并挂载为 `/config/observer.json`。通过 `observer.config` 配置采集参数。监听地址固定为 127.0.0.1:9090，健康端口为 9091。身份查询令牌从可选的 `observer.lookups_secret` 读取。使用 Kafka 时先准备 Kafka 和 Consumer，设置 `observer.config.output_mode` 为 kafka，推荐在[公共 Chart](../standalone-common/README.md#共享-kafka-地址和-topic) 设置 `kafka.bootstrap_servers` 和 `kafka.topic`，供 Observer 与 Consumer 共用。公共配置未设置的字段回退到各自的 JSON，Observer 的回退值来自 `observer.kafka`。修改 Observer 配置后执行 Helm 升级，仅滚动该池的网关。
 
 从 0.3 升级先安装公共 Chart，迁移原有 Redis、Doris 连接信息，删除推理池 values 中的 `redis`、`observer.config_map`、`observer.doris_secret`。将旧 observer.json 中的 observer 和 kafka 段分别迁入 observer.config 和 observer.kafka，省略固定的 listen、health_listen、spool_dir 和 wasm_download。使用当前源码构建的 Observer 镜像并指定实际 tag，旧镜像无法读取公共 ConfigMap 注入的 `DORIS_FE_URL` 和 `DORIS_DATABASE`。两者优先于文件，未设置时沿用文件。逐池排空后使用完整的新 values 执行 `helm upgrade --reset-values`，避免复用旧字段。
 

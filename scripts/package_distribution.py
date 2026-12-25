@@ -259,6 +259,11 @@ def applications(args, images):
                 container['envFrom'].append({'secretRef': {'name': 'llm-token-stats-observer-doris'}})
         else:
             container['envFrom'] = [{'secretRef': {'name': 'llm-token-stats-consumer-credentials'}}]
+        if args.mode == 'envoy':
+            container.setdefault('env', []).extend(
+                {'name': key, 'valueFrom': {'configMapKeyRef': {
+                    'name': 'llm-token-stats-common', 'key': key, 'optional': True}}}
+                for key in ('KAFKA_BOOTSTRAP_SERVERS', 'KAFKA_TOPIC'))
         container.setdefault('env', []).extend([
             {'name': 'LOG_LEVEL', 'value': 'info'},
             {'name': 'TOKEN_QUOTA_REDIS_ADDR',

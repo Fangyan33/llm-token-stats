@@ -9,3 +9,8 @@ doris:
   database: metering
   # 部署时提供包含库名的完整 MySQL DSN
   dsn: ""
+
+# 留空时不注入对应环境变量，沿用 Observer 和 Consumer 各自的配置文件。
+kafka:
+  bootstrap_servers: []
+  topic: ""

@@ -14,6 +14,14 @@
         "password": {"type": "string"}
       }
     },
+    "kafka": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bootstrap_servers": {"type": "array", "items": {"type": "string", "pattern": "^[^,\\s]+$"}},
+        "topic": {"type": "string", "maxLength": 249, "pattern": "^[A-Za-z0-9._-]*$", "not": {"enum": [".", ".."]}}
+      }
+    },
     "doris": {
       "type": "object",
       "additionalProperties": false,

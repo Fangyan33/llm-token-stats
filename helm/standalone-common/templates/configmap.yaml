@@ -7,3 +7,11 @@ data:
   REDIS_ADDR: {{ printf "%s:%d" .Values.redis.host (int .Values.redis.port) | quote }}
   DORIS_FE_URL: {{ .Values.doris.fe_url | quote }}
   DORIS_DATABASE: {{ .Values.doris.database | quote }}
+  {{- with .Values.kafka }}
+  {{- with .bootstrap_servers }}
+  KAFKA_BOOTSTRAP_SERVERS: {{ join "," . | quote }}
+  {{- end }}
+  {{- with .topic }}
+  KAFKA_TOPIC: {{ . | quote }}
+  {{- end }}
+  {{- end }}

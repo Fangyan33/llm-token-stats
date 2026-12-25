@@ -59,6 +59,14 @@
           name: llm-token-stats-common
           key: {{ $key }}
     {{- end }}
+    {{- range $key := list "KAFKA_BOOTSTRAP_SERVERS" "KAFKA_TOPIC" }}
+    - name: {{ $key }}
+      valueFrom:
+        configMapKeyRef:
+          name: llm-token-stats-common
+          key: {{ $key }}
+          optional: true
+    {{- end }}
   {{- else }}
   env:
     {{- with $.Values.observer.config.service_lookup }}

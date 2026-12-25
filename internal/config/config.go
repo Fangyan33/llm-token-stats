@@ -226,6 +226,15 @@ func Read(path string) (Config, error) {
 	if err := strictjson.DecodeConfig(b, &c); err != nil {
 		return c, configdiag.Source(err, path)
 	}
+	if servers, ok := os.LookupEnv("KAFKA_BOOTSTRAP_SERVERS"); ok {
+		c.Kafka.Brokers = strings.Split(servers, ",")
+		for i, broker := range c.Kafka.Brokers {
+			c.Kafka.Brokers[i] = strings.TrimSpace(broker)
+		}
+	}
+	if topic, ok := os.LookupEnv("KAFKA_TOPIC"); ok {
+		c.Kafka.Topic = topic
+	}
 	r := &configdiag.Report{Source: path}
 	r.Merge(c.KafkaEndpoint())
 	if err := r.Err(); err != nil {
@@ -238,6 +247,12 @@ func (c Config) KafkaEndpoint() error {
 	r := &configdiag.Report{}
 	r.Check(kafkaTopicName.MatchString(c.Kafka.Topic) && c.Kafka.Topic != "." && c.Kafka.Topic != "..", "config_kafka", "kafka.topic", "invalid_topic", "1..249 ASCII letters, digits, '.', '_' or '-'; not '.' or '..'")
 	r.Check(len(c.Kafka.Brokers) > 0, "config_kafka", "kafka.bootstrap_servers", "empty_list", "at least one broker")
+	for _, broker := range c.Kafka.Brokers {
+		if strings.TrimSpace(broker) == "" {
+			r.Check(false, "config_kafka", "kafka.bootstrap_servers", "empty_broker", "nonempty broker addresses")
+			break
+		}
+	}
 	return r.Err()
 }
 

@@ -321,6 +321,28 @@ class ChartTests(unittest.TestCase):
         self.assertNotIn("synthetic", str(by_kind["ConfigMap"]))
         self.assertEqual(base64.b64decode(by_kind["Secret"]["data"]["REDIS_PASSWORD"]), b"synthetic")
 
+    def test_shared_kafka(self):
+        common = CHART.parent / "standalone-common"
+
+        def data(*settings):
+            docs = render("doris.dsn=synthetic", *settings, chart=common)
+            return next(d["data"] for d in docs if d["kind"] == "ConfigMap")
+
+        defaults = data()
+        servers = "kafka.bootstrap_servers={a:9092,b:9092}"
+        self.assertEqual(data(servers, "kafka.topic=shared"), {
+            **defaults, "KAFKA_BOOTSTRAP_SERVERS": "a:9092,b:9092", "KAFKA_TOPIC": "shared"})
+        self.assertNotIn("KAFKA_TOPIC", data(servers))
+        self.assertNotIn("KAFKA_BOOTSTRAP_SERVERS", data("kafka.topic=shared"))
+        render("doris.dsn=synthetic", "kafka.topic=bad/topic", chart=common, invalid=True)
+        docs = render("observer.config.output_mode=kafka")
+        pod = next(d["spec"]["template"]["spec"] for d in docs if d["kind"] == "StatefulSet")
+        observer = next(c for c in pod["containers"] if c["name"] == "observer")
+        env = {e["name"]: e for e in observer["env"]}
+        for key in ("KAFKA_BOOTSTRAP_SERVERS", "KAFKA_TOPIC"):
+            self.assertEqual(env[key]["valueFrom"]["configMapKeyRef"], {
+                "name": "llm-token-stats-common", "key": key, "optional": True})
+
     def test_observer(self):
         for release, mode in (("qwen", "kafka"), ("deepseek", "doris")):
             docs = render("observer.config.output_mode=" + mode, release=release)

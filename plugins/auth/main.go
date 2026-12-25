@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
+	"github.com/Fangyan33/llm-token-stats/pkg/wasmrejection"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
 )
@@ -13,12 +14,16 @@ func main() { proxywasm.SetVMContext(&vm{}) }
 
 type vm struct {
 	types.DefaultVMContext
-	service string
-	port    int // Only used in local metrics.
+	pool     upstreamservice.Pool
+	upstream string
+	service  string
+	port     int // Only used in local metrics.
 }
 
 func (v *vm) OnVMStart(size int) types.OnVMStartStatus {
-	cluster := upstreamservice.PoolCluster(size, proxywasm.GetVMConfiguration)
+	var cluster string
+	v.pool, cluster = upstreamservice.ReadPool(size, proxywasm.GetVMConfiguration)
+	v.upstream = cluster
 	v.service, v.port, _ = upstreamservice.ParseUpstreamCluster(cluster, "cluster.local")
 	return types.OnVMStartStatusOK
 }
@@ -29,10 +34,11 @@ func (v *vm) NewPluginContext(id uint32) types.PluginContext {
 
 type root struct {
 	types.DefaultPluginContext
-	id      uint32
-	vm      *vm
-	cfg     config
-	pending map[uint32]*stream
+	reporter wasmrejection.Reporter
+	id       uint32
+	vm       *vm
+	cfg      config
+	pending  map[uint32]*stream
 	stats
 }
 
@@ -58,6 +64,8 @@ func (r *root) OnPluginStart(int) (status types.OnPluginStartStatus) {
 		proxywasm.LogError("auth timer unavailable, bypassing")
 		return
 	}
+	r.reporter.Root, r.reporter.Cluster = r.id, string(c.RejectionCluster)
+	r.reporter.Pool, r.reporter.Upstream = r.vm.pool, r.vm.upstream
 	r.cfg = c
 	r.initStats()
 	return
@@ -213,6 +221,7 @@ func (s *stream) response(_ int, size int, _ int) {
 		return
 	}
 	s.finish(d.reason)
+	s.r.reporter.Report(s.id, deny.status)
 }
 
 func (s *stream) inject(tier string) error {

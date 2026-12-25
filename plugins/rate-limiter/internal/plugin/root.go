@@ -8,6 +8,7 @@ import (
 	"github.com/Fangyan33/llm-token-stats/pkg/credentials"
 	"github.com/Fangyan33/llm-token-stats/pkg/requesthost"
 	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
+	"github.com/Fangyan33/llm-token-stats/pkg/wasmrejection"
 	"github.com/Fangyan33/llm-token-stats/plugins/rate-limiter/internal/config"
 
 	proxywasm "github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
@@ -16,17 +17,19 @@ import (
 
 type vmContext struct {
 	types.DefaultVMContext
+	pool        upstreamservice.Pool
 	poolCluster string
 }
 
 // A standalone VM uses its fixed entry Service regardless of the route cluster.
 func (v *vmContext) OnVMStart(size int) types.OnVMStartStatus {
-	v.poolCluster = upstreamservice.PoolCluster(size, proxywasm.GetVMConfiguration)
+	v.pool, v.poolCluster = upstreamservice.ReadPool(size, proxywasm.GetVMConfiguration)
 	return types.OnVMStartStatusOK
 }
 
 type rootContext struct {
 	types.DefaultPluginContext
+	reporter         wasmrejection.Reporter
 	vm               *vmContext
 	cfg              config.Config
 	counterService   config.CounterServiceConfig
@@ -104,6 +107,10 @@ func (r *rootContext) LoadConfiguration(data []byte) error {
 	cfg, err := config.Parse(data)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
+	}
+	r.reporter.Root, r.reporter.Cluster = r.contextID, string(cfg.RejectionCluster)
+	if r.vm != nil {
+		r.reporter.Pool, r.reporter.Upstream = r.vm.pool, r.vm.poolCluster
 	}
 	r.cfg = cfg
 	r.counterService = cfg.DistributedLimit.CounterService
@@ -424,6 +431,7 @@ func (h *httpContext) reject() (action types.Action) {
 		safeLogCriticalf("send local response: %v", err)
 		return types.ActionContinue
 	}
+	h.root.reporter.Report(h.contextID, uint32(h.root.cfg.ErrorResponse.StatusCode))
 	return types.ActionPause
 }
 

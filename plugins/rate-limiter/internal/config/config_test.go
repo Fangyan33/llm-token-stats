@@ -33,3 +33,10 @@ func TestInvalidAndRemovedConfiguration(t *testing.T) {
 		require.Error(t, err, data)
 	}
 }
+
+func TestBadRejectionConfigKeepsLimiter(t *testing.T) {
+	cfg, err := config.Parse([]byte(enabled + "rejection_observer_cluster: {}\n"))
+	require.NoError(t, err)
+	require.True(t, cfg.DistributedLimit.Enabled)
+	require.Empty(t, cfg.RejectionCluster)
+}

@@ -131,6 +131,23 @@ class DistributionTests(unittest.TestCase):
                         self.assertEqual(env[key]['valueFrom']['configMapKeyRef'], {
                             'name': 'llm-token-stats-common', 'key': key, 'optional': True})
 
+    def test_istio_rejection_events(self):
+        args = self.args('--namespace', 'collection', '--istio-rejection-events')
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for folder in ('00_nstruction', '01_application', '03_envoyfilter'):
+                (out / folder).mkdir()
+            wasm = out / 'test.wasm'
+            wasm.write_bytes(b'synthetic')
+            with patch.object(bundle, 'RATE_LIMITER_WASM', wasm):
+                bundle.render_rate_limiter(args, {}, {'counter-service': 'llm-token-stats-counter-service:test'}, out)
+            limiter = decode_yaml((out / '03_envoyfilter/rate-limiter-plugin-envoyfilter.yaml').read_text())
+            self.assertEqual(limiter['spec']['priority'], -5)
+            config = next(p['patch']['value']['typed_config']['config']['configuration']['value']
+                          for p in limiter['spec']['configPatches'] if p['applyTo'] == 'EXTENSION_CONFIG')
+            self.assertEqual(decode_yaml(config)['rejection_observer_cluster'],
+                             'outbound|9090||llm-token-stats-observer.collection.svc.cluster.local')
+
     def test_quota_redis_environment_matches_limiter_resources(self):
         for legacy in (False, True):
             for mode in ('doris', 'kafka'):

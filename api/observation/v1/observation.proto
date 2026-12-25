@@ -3,7 +3,26 @@ package metering.v1;
 option go_package = "github.com/Fangyan33/llm-token-stats/gen/observation/v1;observationv1";
 
 service ObservationService {
+  rpc ReportRejection(Rejection) returns (RejectionAck);
   rpc Observe(stream ObservationBatch) returns (stream ObservationAckBatch);
+}
+
+// 一次本地拒绝只上报一个消息。禁止携带凭据、用户头、查询参数或正文。
+message Rejection {
+  int64 started_ms = 1;
+  int64 finished_ms = 2;
+  uint32 http_status = 3;
+  reserved 4 to 7;
+  string authority = 8;
+  string x_request_id = 9;
+  string upstream_cluster = 10;
+  string gateway_instance_id = 11;
+  string route_name = 12;
+  string pool_service_id = 13;
+  string pool_provider_id = 14;
+  string pool_provider_name = 15;
+}
+message RejectionAck {
 }
 
 // 一个长期传输流承载多个独立观察；捕获键仅在该传输流内有效。

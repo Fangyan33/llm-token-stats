@@ -430,6 +430,8 @@ def render_rate_limiter(args, labels, images, output):
                    '--image', images['counter-service'], '--wasm', str(RATE_LIMITER_WASM)]
         for key, value in labels.items():
             command.extend(['--gateway-label', f'{key}={value}'])
+        if not standalone and args.istio_rejection_events:
+            command.extend(['--rejection-observer-cluster', gateway_configuration(args)['observer_cluster']])
         if args.rate_limiter_legacy_source_names:
             command.append('--legacy-source-names')
         subprocess.run(command, cwd=ROOT, check=True)
@@ -650,6 +652,8 @@ def parser():
     p.add_argument('--rate-limiter-namespace', type=dns_name, help='限流服务命名空间，默认使用 --namespace')
     p.add_argument('--rate-limiter-legacy-source-names', action='store_true',
                    help='升级曾直接应用旧源码模板的部署时沿用原对象名称')
+    p.add_argument('--istio-rejection-events', action='store_true',
+                   help='为 Istio 限流插件开启拒绝事件，并将其放在普通采集前')
     p.add_argument('--gateway-namespace', type=dns_name, default='istio-system')
     p.add_argument('--envoyfilter-name', type=filter_name, default=DEFAULT_FILTER_NAME)
     p.add_argument('--accepted-request-host', action='append', metavar='HOST',

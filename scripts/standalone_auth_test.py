@@ -46,6 +46,8 @@ class Mock(BaseHTTPRequestHandler):
         if name == "auth-service":
             status, data, delay = self.server.answer
             time.sleep(delay)
+        elif name == "counter-service":
+            data = getattr(self.server, "answers", {}).get(self.path, data)
         elif name == "models":
             data = body
         elif name == "epp-pick":
@@ -86,6 +88,7 @@ class StandaloneAuth(unittest.TestCase):
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
             servers[role] = server
+        self.counter = servers["counter-service"]
         self.auth = servers["auth-service"]
         self.picker = servers["epp-pick"]
         auth_settings = f"auth.host=127.0.0.1,auth.port={self.auth.server_port}"
@@ -142,7 +145,7 @@ class StandaloneAuth(unittest.TestCase):
                 "load_assignment": {"cluster_name": LIMITER_CLUSTER, "endpoints": [{"lb_endpoints": [{"endpoint": {
                     "address": {"socket_address": {"address": "127.0.0.1", "port_value": servers["models"].server_port}}}}]}]}})
             filters = []
-            for name in ("auth-wasm.yaml", "gateway-observer.yaml", "rate-limiter-wasm.yaml"):
+            for name in ("auth-wasm.yaml", "rate-limiter-wasm.yaml", "gateway-observer.yaml"):
                 extension = yaml.safe_load(files[name])["resources"][0]
                 plugin = extension["typed_config"]["config"]
                 del plugin["vm_config"]["configuration"]
@@ -336,6 +339,9 @@ class StandaloneAuth(unittest.TestCase):
 
         server = grpc.server(ThreadPoolExecutor(max_workers=8))
         server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("metering.v1.ObservationService", {
+            "ReportRejection": grpc.unary_unary_rpc_method_handler(
+                lambda event, ctx: received.put(event) or pb.RejectionAck(),
+                request_deserializer=pb.Rejection.FromString, response_serializer=pb.RejectionAck.SerializeToString),
             "Observe": grpc.stream_stream_rpc_method_handler(observe, request_deserializer=pb.ObservationBatch.FromString,
                                                               response_serializer=pb.ObservationAckBatch.SerializeToString)
         }),))
@@ -349,6 +355,42 @@ class StandaloneAuth(unittest.TestCase):
             self.send((200, json.dumps(answer).encode(), 0), 200, "high", DIGEST)
             self.assertEqual(received.get(timeout=5), (LIMITER_CLUSTER, *pool,
                              customer.get("customer_id", ""), customer.get("customer_name", "")))
+
+        for stage, reason, code in (("auth", "missing_api_key", 401), ("auth", "service_not_allowed", 403),
+                                    ("token_quota", "missing_user_id", 400), ("token_quota", "quota_exhausted", 429),
+                                    ("concurrency", "limit_exceeded", 429)):
+            with self.subTest(stage=stage, reason=reason):
+                self.events.clear()
+                self.auth.answer = (200, json.dumps(dict(allowed=stage != "auth",
+                    reason=reason if stage == "auth" else "authorized")).encode(), 0)
+                self.counter.answers = {}
+                if stage == "token_quota":
+                    self.counter.answers["/token-quotas/check"] = json.dumps(dict(
+                        decision=reason, retry_after_seconds=3 if code == 429 else 0)).encode()
+                if stage == "concurrency":
+                    self.counter.answers["/acquire"] = b'{"allowed":false,"reason":"limit_exceeded"}'
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                conn.request("POST", PATH + "?secret=hidden", b"private-body", {
+                    "Host": "deepseek.ai.test", "authorization": "Bearer " + KEY, "x-sfe-user-id": "UserA"})
+                with conn.getresponse() as res:
+                    self.assertEqual(res.status, code)
+                    if reason == "quota_exhausted":
+                        self.assertEqual(res.getheader("retry-after"), "3")
+                    res.read()
+                conn.close()
+                self.assertFalse(any(e[0] == "models" for e in self.events))
+                event = received.get(timeout=3)
+                self.assertEqual(event.http_status, code)
+                self.assertEqual(event.authority, "deepseek.ai.test")
+                self.assertEqual(event.upstream_cluster, LIMITER_CLUSTER)
+                self.assertFalse(any(x in event.SerializeToString() for x in
+                                     (KEY.encode(), b"UserA", b"hidden", b"private-body", PATH.encode(), b"POST", reason.encode())))
+        # Calls outlive the local reply. Exercise more than one worker budget.
+        for _ in range(35):
+            self.send((200, b'{"allowed":false,"reason":"invalid_api_key"}', 0), 401)
+            self.assertEqual(received.get(timeout=3).http_status, 401)
+        with self.assertRaises(queue.Empty):
+            received.get(timeout=.3)
 
     def test_auth_contract(self):
         self.start()

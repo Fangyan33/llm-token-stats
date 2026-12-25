@@ -1,6 +1,6 @@
 //go:build tinygo
 
-package main
+package wasmenv
 
 import (
 	"strings"
@@ -16,7 +16,7 @@ func loggingEnvironSizes(count, size *uint32) uint32
 //go:wasmimport wasi_snapshot_preview1 environ_get
 func loggingEnvironGet(pointers *uint32, buffer *byte) uint32
 
-func hostEnvironment(key string) (string, bool) {
+func Lookup(key string) (string, bool) {
 	prefix := key + "="
 	var count, size uint32
 	if loggingEnvironSizes(&count, &size) != 0 {

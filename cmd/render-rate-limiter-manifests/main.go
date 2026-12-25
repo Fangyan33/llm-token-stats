@@ -103,6 +103,7 @@ func rename(node *yaml.Node, namespace, image string, legacy bool) {
 }
 
 type renderOptions struct {
+	rejectionCluster string
 	gatewayNamespace string
 	gatewayLabels    labelsFlag
 	legacy           bool
@@ -138,6 +139,22 @@ func render(data []byte, namespace, image, digest string, options renderOptions)
 					}
 				}
 			case "EnvoyFilter":
+				if cluster := options.rejectionCluster; cluster != "" {
+					if !regexp.MustCompile(`^[a-zA-Z0-9_.|-]{1,512}$`).MatchString(cluster) {
+						return nil, fmt.Errorf("invalid rejection observer cluster")
+					}
+					spec := field(root, "spec")
+					set(spec, "priority", "-5")
+					for _, patch := range field(spec, "configPatches").Content {
+						if field(patch, "applyTo").Value != "EXTENSION_CONFIG" {
+							continue
+						}
+						value := field(field(patch, "patch"), "value")
+						cfg := field(field(field(value, "typed_config"), "config"), "configuration")
+						data := field(cfg, "value")
+						data.Value = fmt.Sprintf("rejection_observer_cluster: %q\n%s", cluster, data.Value)
+					}
+				}
 				if options.gatewayNamespace != "" {
 					set(metadata, "namespace", options.gatewayNamespace)
 				}
@@ -251,6 +268,7 @@ func main() {
 	namespace := flag.String("namespace", "metering", "自有资源默认 namespace")
 	image := flag.String("image", "llm-token-stats-counter-service:latest", "Counter Service 镜像")
 	options := renderOptions{gatewayLabels: make(labelsFlag)}
+	flag.StringVar(&options.rejectionCluster, "rejection-observer-cluster", "", "拒绝事件使用的 Observer HTTP/2 集群，启用时限流优先级改为 -5")
 	flag.StringVar(&options.gatewayNamespace, "gateway-namespace", "", "目标网关命名空间")
 	flag.Var(options.gatewayLabels, "gateway-label", "目标网关 selector，格式 KEY=VALUE，可重复")
 	flag.BoolVar(&options.legacy, "legacy-source-names", false, "沿用旧源码模板的对象名称")

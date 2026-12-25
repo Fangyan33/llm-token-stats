@@ -56,6 +56,7 @@ def fresh_subscription(resource):
 
 def checks(h):
     ns = h.namespace
+    rejection_events = getattr(h.args, "quota_management_only", False)
     selector = {'istio': ns}
     observer = h.get('-n', ns, 'get', 'envoyfilter', h.filter_name)
     observer = {key: observer[key] for key in ('apiVersion', 'kind', 'metadata', 'spec')}
@@ -80,6 +81,8 @@ def checks(h):
             run(['go', '-C', str(ROOT), 'run', '-buildvcs=false',
                  './cmd/render-rate-limiter-manifests', '--namespace', ns,
                  '--gateway-namespace', ns, '--gateway-label', f'istio={ns}',
+                 *(['--rejection-observer-cluster', f'outbound|9090||{OBSERVER}.{ns}.svc.cluster.local']
+                   if rejection_events else []),
                  '--image', image, '--wasm', str(wasm), '--output', path], timeout=120)
             resources = {}
             for suffix in ('redis', 'counter-service-deployment', 'plugin-envoyfilter'):
@@ -137,6 +140,7 @@ def checks(h):
         identifier = str(uuid.uuid4())
         before = upstream_hits()
         with h.forwarding(pod):
+            start_ms = time.time_ns() // 1_000_000
             started = time.monotonic()
             try:
                 status, _, headers = h.request('/v1/chat/completions',
@@ -153,7 +157,21 @@ def checks(h):
         require(bool(headers.get('x-test-body-sha256')) == (status == 200), '业务上游标记与预期不符')
         upstream_requests = upstream_hits() - before
         require(upstream_requests == int(expected == 200), f'模型上游请求数不符：{upstream_requests}')
-        if observed:
+        if observed and rejection_events and expected in (400, 429):
+            def rejected():
+                rows = h.sql("SELECT observation_id, event_type, http_status, usage_status, input_tokens, "
+                             "output_tokens, usage_eligible, user_id FROM metering.events_raw "
+                             f"WHERE gateway_instance_id='{ns}/{pod}' AND request_started_at_ms >= {start_ms} "
+                             "ORDER BY event_type;").strip().splitlines()
+                return [row.split('\t', 1) for row in rows] if len(rows) >= 2 else None
+            actual = wait_for('Doris 拒绝请求和响应配对', rejected, 60)
+            require(len(actual) == 2 and actual[0][0] == actual[1][0] and
+                    actual[0][1] == 'request_started\tNULL\tnot_applicable\tNULL\tNULL\t0\tNULL' and
+                    actual[1][1] == f'usage_observed\t{expected}\tunknown\tNULL\tNULL\t0\tNULL',
+                    '拒绝请求和响应未配对或字段不符')
+            require(h.sql(f"SELECT COUNT(*) FROM metering.events_raw WHERE logical_request_id='{identifier}';").strip() == '0',
+                    '限流拒绝重复生成普通采集事件')
+        elif observed:
             def row():
                 value = h.sql('SELECT http_status,usage_status,input_tokens,output_tokens,usage_eligible '
                               'FROM metering.events_raw WHERE event_type="usage_observed" '
@@ -174,6 +192,8 @@ def checks(h):
             expected.append(observer_name)
         if limiter_name:
             expected.append(limiter_name)
+        if rejection_events and observer_name and limiter_name:
+            expected[1:3] = [limiter_name, observer_name]
         expected.append('envoy.filters.http.router')
         for pod in pods:
             def ordered():

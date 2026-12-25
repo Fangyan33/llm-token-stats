@@ -7,6 +7,7 @@ import (
 
 	"github.com/Fangyan33/llm-token-stats/pkg/configdiag"
 	"github.com/Fangyan33/llm-token-stats/pkg/logsafe"
+	"github.com/Fangyan33/llm-token-stats/pkg/wasmenv"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
 )
@@ -32,7 +33,7 @@ type wasmLogger struct {
 }
 
 func logLevelEnvironment() string {
-	value, ok := hostEnvironment("LOG_LEVEL")
+	value, ok := wasmenv.Lookup("LOG_LEVEL")
 	if !ok {
 		return "invalid"
 	}

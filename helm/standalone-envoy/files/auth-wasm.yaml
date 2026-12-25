@@ -24,6 +24,10 @@ resources:
           code:
             local:
               filename: /opt/wasm/auth-plugin.wasm
+          environment_variables:
+            host_env_keys:
+              - GATEWAY_POD_NAMESPACE
+              - GATEWAY_POD_NAME
         configuration:
           "@type": type.googleapis.com/google.protobuf.Struct
           value:
@@ -32,6 +36,9 @@ resources:
             authority: {{ printf "%s:%s" (default "127.0.0.1" .Values.auth.host) (include "pool.authPort" .) | quote }}
             timeout_ms: {{ .Values.auth.timeout_ms }}
             log_level: {{ .Values.auth.log_level }}
+{{- if .Values.observer.rejection_events_enabled }}
+            rejection_observer_cluster: observer
+{{- end }}
             api_key_header:
               - x-sfe-api-key
               - Authorization

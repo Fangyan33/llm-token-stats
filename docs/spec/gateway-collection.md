@@ -186,7 +186,7 @@ Observer 先将定稿事件提交到副本独占的 SQLite 持久队列。Kafka 
 
 完整可执行 DDL 见 [Doris migration](../../migrations/doris/metering/001_init.sql)。Consumer 校验规范事件后，一次解析并写入类型化列；`event_json` 只供冲突核验，不保存正文。
 
-`event_id` 是事件级逻辑键，`observation_id` 是请求级逻辑键；一笔请求最多有 `request_started` 与 `usage_observed` 两个事件。
+`event_id` 是事件级逻辑键，`observation_id` 是请求级逻辑键；每笔请求最多有 `request_started` 与 `usage_observed` 两个事件，本地拒绝也遵循这一规则。
 
 `events_raw` 使用 Doris Unique Key `(request_date, observation_id, event_id, payload_hash)`。
 
@@ -404,3 +404,22 @@ Wasm 在响应正文回调入口采集 `BodyChunk.observed_elapsed_us`，同一�
 `request_body_capture_enabled` 默认 false。Observer 使用 o200k_base / text_tools_v1，只记录到 request_started 的 usage.input_tokens，成功为 estimated，失败为 null/unknown；usage_observed 仍只接受 reported/unknown，不使用请求估算补齐。
 
 Consumer 原值写入现有 Doris token 列，统计视图只使用响应事件。配置、顺序及上线步骤见[请求输入 token 估算](request-collection.md)。
+
+## 网关本地拒绝事件
+
+Auth 和 Rate Limiter 只在策略明确拒绝且宿主成功接收本地响应后调用 `ObservationService.ReportRejection`。请求结束时间取本地响应提交时间，不保证客户端收到响应。上游返回的同码响应仍走普通采集。鉴权服务自身的非 200、限流超时、放行、无效决策、发送本地响应失败均不生成拒绝事件。
+
+两个插件复用 Observer 的 HTTP/2 集群，通过有超时的异步 HTTP 调用发送一元 gRPC 消息。每个插件每个 Worker 最多 32 个在途调用，超时 200 ms。超限和失败丢弃，不重试，不等待响应。网关丢弃计数为 `gateway_rejections_dropped`。Observer 校验后提交至现有有界队列，复用 SQLite 和 Doris 直写或 Kafka 链路。ACK 只表示已提交给本地输出组件，队列满或存储故障仍可能漏采。
+
+Observer 收到一次拒绝上报后，使用相同的 `observation_id` 和请求开始时间生成 `request_started`（`:start`）和 `usage_observed`（`:usage`）。请求行的 `http_status` 为 NULL，`usage_status=not_applicable`。拒绝信息仅写入响应行的 `http_status`，包括认证 401/403、Token 配额 400/429 和并发策略配置的拒绝状态码。沿用既有时间、服务、网关实例和请求关联信息，不上报拒绝阶段、原因、请求路径、HTTP 方法、凭据、用户身份或正文。无服务端用量时 Token 为 NULL，`usage_status=unknown`、`usage_eligible=false`，不扣减配额。仅凭状态码无法区分网关和模型服务返回的同码响应。
+
+独立 Envoy Chart 默认打开 `observer.rejection_events_enabled`，关闭时两个插件都不设置 `rejection_observer_cluster`。此开关不会打开认证。Istio 默认不配置旁路。需要时在 Auth 配置中设置 `rejection_observer_cluster`，并给限流清单渲染器传入 `--rejection-observer-cluster 'outbound|9090||llm-token-stats-observer.metering.svc.cluster.local'`，两处均替换为实际集群。通过 scripts/package_distribution.py 打包时可用 `--mode istio --istio-rejection-events` 自动配置限流上报目标。限流渲染器同时把优先级调为 -5。手工部署也须核实顺序为 Auth（-10）、限流（-5）、采集（0），防止同一拒绝又被普通采集记录。未启用时保留原顺序。
+
+无需修改 Doris 表、视图或 Consumer。先升级 Observer，再升级网关。下例统计所有来源的 401 响应。
+
+```sql
+SELECT COUNT(*) AS requests
+FROM metering.event_details
+WHERE event_type = 'usage_observed' AND http_status = 401
+  AND request_date = CURRENT_DATE();
+```

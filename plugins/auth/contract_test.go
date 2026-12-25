@@ -74,3 +74,10 @@ func TestDecisions(t *testing.T) {
 		}
 	}
 }
+
+func TestBadRejectionConfigKeepsAuth(t *testing.T) {
+	c, ok := parseConfig([]byte(`{"enabled":true,"auth_service_cluster":"auth-service","api_key_header":["Authorization"],"rejection_observer_cluster":{}}`))
+	if !ok || !c.Enabled || c.RejectionCluster != "" {
+		t.Fatal("reporting affected auth")
+	}
+}

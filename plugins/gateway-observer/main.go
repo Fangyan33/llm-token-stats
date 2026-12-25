@@ -19,6 +19,7 @@ import (
 	"github.com/Fangyan33/llm-token-stats/pkg/requestmeta"
 	"github.com/Fangyan33/llm-token-stats/pkg/routeinfo"
 	"github.com/Fangyan33/llm-token-stats/pkg/upstreamservice"
+	"github.com/Fangyan33/llm-token-stats/pkg/wasmenv"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
 	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
 )
@@ -732,8 +733,8 @@ func idValid(s string) bool { return len(s) > 0 && len(s) <= 128 && utf8.ValidSt
 // accept a complete Downward API identity from the VM environment allowlist.
 func resolveGatewayIdentity(namespace, name string) string {
 	if namespace == "" && name == "" {
-		namespace, _ = hostEnvironment("GATEWAY_POD_NAMESPACE")
-		name, _ = hostEnvironment("GATEWAY_POD_NAME")
+		namespace, _ = wasmenv.Lookup("GATEWAY_POD_NAMESPACE")
+		name, _ = wasmenv.Lookup("GATEWAY_POD_NAME")
 	}
 	return gatewayInstanceID(namespace, name)
 }

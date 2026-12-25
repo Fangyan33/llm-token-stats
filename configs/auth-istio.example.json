@@ -1,6 +1,7 @@
 {
   "enabled": false,
   "istio": true,
+  "rejection_observer_cluster": "",
   "auth_service_cluster": "outbound|8080||llm-token-stats-auth-service.gateway.svc.cluster.local",
   "authority": "llm-token-stats-auth-service.gateway.svc.cluster.local",
   "timeout_ms": 100,

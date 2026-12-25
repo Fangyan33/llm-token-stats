@@ -35,6 +35,18 @@ class ChartTests(unittest.TestCase):
         render("provider_name=" + "测"*171, invalid=True)
         render("service.port=8150", invalid=True)
 
+    def test_rejection_events(self):
+        for enabled in (True, False):
+            opts = [] if enabled else ["observer.rejection_events_enabled=false"]
+            docs = render("auth.enabled=true", *opts)
+            files = next(d["data"] for d in docs if "auth-wasm.yaml" in d.get("data", {}))
+            for key in ("auth-wasm.yaml", "rate-limiter-wasm.yaml"):
+                config = yaml.safe_load(files[key])["resources"][0]["typed_config"]["config"]
+                settings = config["configuration"]["value"]
+                if isinstance(settings, str):
+                    settings = yaml.safe_load(settings)
+                self.assertEqual(settings.get("rejection_observer_cluster"), "observer" if enabled else None)
+
     def test_stream_usage(self):
         key = "inject_stream_usage_enabled"
         for value in (None, "false", "true"):

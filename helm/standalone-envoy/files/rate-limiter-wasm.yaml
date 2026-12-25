@@ -27,11 +27,16 @@ resources:
           environment_variables:
             host_env_keys:
               - LOG_LEVEL
+              - GATEWAY_POD_NAMESPACE
+              - GATEWAY_POD_NAME
         configuration:
           "@type": type.googleapis.com/google.protobuf.StringValue
           value: |
             accepted_request_hosts:
               - "*"
+{{- if .Values.observer.rejection_events_enabled }}
+            rejection_observer_cluster: observer
+{{- end }}
             api_key_header:
               - x-sfe-api-key
               - Authorization

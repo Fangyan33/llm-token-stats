@@ -12,16 +12,28 @@ import (
 	"github.com/Fangyan33/llm-token-stats/pkg/wasmconfig"
 )
 
+// Invalid telemetry configuration must not disable authentication.
+type optionalCluster string
+
+func (c *optionalCluster) UnmarshalJSON(b []byte) error {
+	var name string
+	if json.Unmarshal(b, &name) == nil {
+		*c = optionalCluster(name)
+	}
+	return nil
+}
+
 type config struct {
-	Istio                bool     `json:"istio"`
-	Enabled              bool     `json:"enabled"`
-	Cluster              string   `json:"auth_service_cluster"`
-	Authority            string   `json:"authority"`
-	Timeout              uint32   `json:"timeout_ms"`
-	Keys                 []string `json:"api_key_header"`
-	Users                []string `json:"user_id_header"`
-	PriorityQueueEnabled bool     `json:"priority_queue_enabled"`
-	Level                string   `json:"log_level"`
+	RejectionCluster     optionalCluster `json:"rejection_observer_cluster"`
+	Istio                bool            `json:"istio"`
+	Enabled              bool            `json:"enabled"`
+	Cluster              string          `json:"auth_service_cluster"`
+	Authority            string          `json:"authority"`
+	Timeout              uint32          `json:"timeout_ms"`
+	Keys                 []string        `json:"api_key_header"`
+	Users                []string        `json:"user_id_header"`
+	PriorityQueueEnabled bool            `json:"priority_queue_enabled"`
+	Level                string          `json:"log_level"`
 }
 
 func parseConfig(raw []byte) (config, bool) {

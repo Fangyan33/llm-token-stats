@@ -1008,7 +1008,7 @@ def main(argv=None, *, action=None):
         for name in sorted(k8s_integration.discover_tests(ROOT)):
             print('  ' + name)
         return 0
-    if not re.fullmatch(r'[a-zA-Z0-9_-]+', args.kind_cluster) or args.context != 'kind-' + args.kind_cluster:
+    if not re.fullmatch(r'[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*', args.kind_cluster) or args.context != 'kind-' + args.kind_cluster:
         parser.error('本用例只操作指定 kind 集群，--context 必须为 kind-<kind-cluster>')
     try:
         harness = Harness(args)

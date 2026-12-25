@@ -287,6 +287,7 @@
         "kafka"
       ],
       "properties": {
+        "rejection_events_enabled": {"type": "boolean", "default": true},
         "inject_stream_usage_enabled": {"type": "boolean", "default": false},
         "image": {
           "$ref": "#/definitions/image"

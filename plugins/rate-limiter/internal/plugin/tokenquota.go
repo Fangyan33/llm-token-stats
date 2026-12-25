@@ -122,6 +122,7 @@ func (h *httpContext) onTokenResponse(_, size, _ int) {
 					}
 					if send(code, headers, []byte(message), -1) == nil {
 						h.clearPendingToken()
+						h.root.reporter.Report(h.contextID, code)
 						return
 					}
 				}

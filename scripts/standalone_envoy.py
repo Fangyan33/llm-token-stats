@@ -80,6 +80,7 @@ def auth_port(args):
 def envoy_files(args, name, observer):
     limiter = {key: observer[key] for key in ('accepted_request_hosts', 'api_key_header', 'user_id_header')}
     limiter.update(
+        rejection_observer_cluster=observer['observer_cluster'] if observer['enabled'] else '',
         token_quota={'enabled': True, 'cluster': COUNTER, 'timeout_ms': 5000},
         distributed_limit={'enabled': True, 'backend': 'counter_service', 'counter_service': {
             'cluster': COUNTER, 'timeout_ms': 5000, 'lease_ttl_ms': 30000,
@@ -107,7 +108,8 @@ def envoy_files(args, name, observer):
     if args.auth_host or args.enable_auth:
         host, port = args.auth_host or '127.0.0.1', auth_port(args)
         auth = {key: observer[key] for key in ('api_key_header', 'user_id_header')}
-        auth.update(enabled=True, auth_service_cluster='auth-service', timeout_ms=100,
+        auth.update(rejection_observer_cluster=limiter['rejection_observer_cluster'],
+                    enabled=True, auth_service_cluster='auth-service', timeout_ms=100,
                     authority=f'{host}:{port}')
         item, files['auth-wasm.yaml'] = extension(
             'auth-wasm', 'auth-root', 'auth-plugin.wasm',

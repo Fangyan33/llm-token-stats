@@ -21,7 +21,18 @@ const (
 	defaultCounterServiceLeaseTTLMS  = 30000
 )
 
+// Invalid telemetry configuration must not disable enforcement.
+type optionalCluster string
+
+func (c *optionalCluster) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode && n.Tag == "!!str" {
+		*c = optionalCluster(n.Value)
+	}
+	return nil
+}
+
 type Config struct {
+	RejectionCluster     optionalCluster        `yaml:"rejection_observer_cluster"`
 	APIKeyHeader         APIKeyHeaders          `yaml:"api_key_header"`
 	UserIDHeader         UserIDHeaders          `yaml:"user_id_header"`
 	TokenQuota           TokenQuotaConfig       `yaml:"token_quota"`

@@ -25,13 +25,13 @@
 
 ## 如何确定服务和客户归属
 
-当前已删除 application_id。Wasm 按 `api_key_header` 有序候选提取临时 api_key（Authorization 剥离 Bearer 前缀，其他头取原值；缺省或空配置不提取），并发送入口 authority；Observer 使用配置的 cluster_name/deployment_environment，分别通过服务和客户查询接口取得归属。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Doris 直写或 Kafka 链路写入 Doris 独立列及 event_json。占位或失败侧的查询结果为 null，独立计算的密钥摘要仍保留，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。 [归属接口规格](spec/identity-lookup.md)定义 HTTP 对接和名称保存边界。
+当前已删除 application_id。Wasm 按 `api_key_header` 有序候选提取临时 api_key（Authorization 剥离 Bearer 前缀，其他头取原值；缺省或空配置不提取），并发送入口 authority；Observer 使用配置的 cluster_name/deployment_environment，分别确定服务和客户归属。
 
 两个接口均可通过 HTTP 或 HTTPS 发送 POST 请求，请求体使用 JSON，认证头为 x-remote-data。未配置 URI 时，服务取自 Wasm 配置或 Istio 路由（local），客户取自可信认证结果（auth）。无来源时保留 NULL。
 
 Observer 从配置读取部署环境（prd、stg 或 dev），在资源限额内异步查询 ID 和名称。service_name、provider_name、customer_name 在两种投递模式下都会写入 Doris 的独立列和 event_json。
 
-如果某个接口未配置或查询失败，对应的 ID、名称和版本为 null，历史记录不再补写。系统保留原始 usage，业务凭据不会写入事件、数据库或日志。 [归属接口规格](spec/identity-lookup.md)定义 HTTP 对接和名称保存边界。
+已配置查询但无可用结果或缓存时，该侧归属的 ID、名称和版本为 null。合法 API Key 的摘要仍保留，历史记录不回填。系统保留原始 usage，业务凭据不会写入事件、数据库或日志。 [归属接口规格](spec/identity-lookup.md)定义 HTTP 对接和名称保存边界。
 
 ## 如何关联同一次请求
 
@@ -79,7 +79,7 @@ README 的服务镜像构建与 `make k8s-test` 使用同一规则；Kubernetes 
 
 ### 发行包包含哪些内容
 
-`make package` 在本地打包，不访问集群，也不绑定 Pod。可以通过 `PACKAGE_DIR` 指定输出目录。
+`make package` 默认生成[独立 Envoy 包](standalone-deployment.md)。下表介绍 `make package DEPLOY_MODE=istio` 生成的 Istio 包。命令在本地打包，不访问集群，也不绑定 Pod。可以通过 `PACKAGE_DIR` 指定输出目录。
 
 | 内容 | 默认行为 |
 | --- | --- |
@@ -271,7 +271,7 @@ make generate
 
 请求从 `:authority` 规范化，先拒绝非 ASCII 字符，再转小写并去端口和末尾点，不读取转发头。规则最多 1024 项，且整体 Wasm 配置仍须满足 64 KiB 上限；加载时转小写、去末尾点；端口、URL、IP、其他通配符和规范化后重复项均为无效配置。缺省或空名单不采集；非法配置停用插件采集，继续放行业务。
 
-`make package` 和 Release 发布脚本会在省略 Host 参数时显式写入 `["*"]`；生成的配置因此匹配全部合法 DNS Host。直接提供给 Wasm 的配置仍按上述缺省、空名单规则处理。
+`make package DEPLOY_MODE=istio` 和 Release 发布脚本会在省略 Host 参数时显式写入 `["*"]`；生成的配置因此匹配全部合法 DNS Host。直接提供给 Wasm 的配置仍按上述缺省、空名单规则处理。
 
 Host 无效或不匹配时，在提取凭据、建立观察流、处理响应之前直接透传，分别记录 `metering_requests_ignored_invalid_host_total`、`metering_requests_ignored_host_total`，无域名标签。
 
@@ -338,7 +338,7 @@ Istio 1.13.5 默认提供这两项元数据，身份读取无需额外修改 Pod
 
 标识不包含 Pod UID，同名 Pod 重建后标识不变；跨集群分析需结合 `cluster_name`。命名空间按 DNS label 校验（最多 63 字节），Pod 名称按 Kubernetes DNS subdomain 校验（总长最多 253 字节，不另限每段 63 字节）；身份缺失、非法或组合后超过现有协议的 128 字节上限时停止该插件采集，增加 `metering_gateway_identity_unavailable_total`，业务继续放行；不截断名称、不回退到固定值，也不读取客户端请求头。
 
-独立渲染默认通过代理 `metadata.NAMESPACE` 与工作负载启动标签共同匹配，以便将根配置命名空间中的资源限制在目标命名空间。`make package` 生成的 EnvoyFilter 按工作负载标签匹配，位于根配置命名空间时也会匹配其他命名空间的同标签网关。
+独立渲染默认通过代理 `metadata.NAMESPACE` 与工作负载启动标签共同匹配，以便将根配置命名空间中的资源限制在目标命名空间。`make package DEPLOY_MODE=istio` 生成的 EnvoyFilter 按工作负载标签匹配，位于根配置命名空间时也会匹配其他命名空间的同标签网关。
 
 资源默认名称为 `llm-token-stats-envoyfilter-wasm`，不自动追加摘要；同一命名空间多网关需要独立配置时，渲染和打包须通过 `--envoyfilter-name` 显式指定不同名称。
 

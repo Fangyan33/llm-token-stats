@@ -8,14 +8,16 @@
 - [请求头、正文和输入估算](request-collection.md)
 - [服务与客户归属查询](identity-lookup.md)
 - [TTFT 与 TPOT](request-performance.md)
-- [日/月用量汇总](daily-monthly-summary-design.md)
-- [按用户的 token 配额](user-token-quota.md)
+- [小时、日、月用量汇总与小时请求统计](daily-monthly-summary-design.md)
+- [Token 用量限流与配额](user-token-quota.md)
+- [独立 Envoy 推理服务池](standalone-inference-pool.md)，支持文件型 EDS、池级 EPP 和 Helm 优先级排队
+
+## 部分实现
+
+- [API Key 认证与服务授权](api-key-auth.md)已提供认证 Wasm、测试模拟器、外部服务接入和 Istio 过滤器渲染。基于 Redis 的授权管理和管理 API 仍在设计中。
 
 ## 拟实现或待评审
 
-- [独立 Envoy 推理服务池](standalone-inference-pool.md)
-- [按用户的 token 配额](user-token-quota.md)
-- [独立 API Key Auth](api-key-auth.md)
 - [计量、计费、账单与对账平台](token-metering-platform.md)
 - [可选的用量明细归档](archive-optional-design.md)
 

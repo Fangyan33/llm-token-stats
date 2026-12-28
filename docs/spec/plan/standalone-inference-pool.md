@@ -1,6 +1,6 @@
 # 独立 Envoy 推理服务池实现计划
 
-第一步入口为 `make package DEPLOY_MODE=envoy` 和 `make k8s-test-standalone`。第二步基础调度通过 `PACKAGE_ARGS='--enable-epp'` 打开，优先级排队待实现。功能边界见[推理服务池规格](../standalone-inference-pool.md)。两步均在 Kubernetes 1.22.17 上独立验收，无需 Istio、推理相关 CRD 或外部 xDS 服务。保留原有 Istio 部署、镜像和测试入口。
+第一步入口为 `make package DEPLOY_MODE=envoy` 和 `make k8s-test-standalone`。第二步基础调度通过 `PACKAGE_ARGS='--enable-epp'` 打开，优先级排队由 Helm 的 `routing.priority_queue.enabled` 控制，默认关闭。功能边界见[推理服务池规格](../standalone-inference-pool.md)。两步均在 Kubernetes 1.22.17 上独立验收，无需 Istio、推理相关 CRD 或外部 xDS 服务。保留原有 Istio 部署、镜像和测试入口。
 
 | 步骤 | 交付结果 | 实例选择 |
 |---|---|---|
@@ -11,9 +11,9 @@
 
 ### 部署与身份
 
-1. 在 `scripts/` 增加独立渲染入口，按池生成入口 Service、网关 StatefulSet、配置、凭据引用、每个 Pod 独立的 SQLite emptyDir 和成员 ConfigMap。项目资源使用 `llm-token-stats-` 前缀。独立制品单独打包，固定 Envoy 候选版本 1.40.2。此步不生成 EPP 资源、ext_proc 过滤器、EPP Cluster或相关就绪依赖。
+1. 在 `scripts/` 增加独立渲染入口，按池生成入口 Service、网关 StatefulSet、配置、凭据引用、每个 Pod 独立的 SQLite emptyDir 和成员 ConfigMap。项目资源使用 `llm-token-stats-` 前缀。独立制品单独打包，固定 Envoy 版本 1.40.2。此步不生成 EPP 资源、ext_proc 过滤器、EPP Cluster或相关就绪依赖。
 2. 每个网关 Pod 部署 Envoy、Observer、Counter Service 和 Discovery。用 Downward API 提供 Pod 名称和命名空间，渲染 Envoy 节点身份。为两个本机服务分别配置 HTTP 或 gRPC Cluster。各池共用 Redis 和 Doris，凭据来自 Secret。保留 Observer 本地 SQLite、直写 Doris 和可选 Kafka 输出。
-3. 复用 `plugins/rate-limiter/`、`plugins/gateway-observer/`，先限流再旁路采集，最后由 Envoy Router 转发。验证本地 Wasm、文件型 ECDS、默认透传及运行异常放行。插件加载错误不能阻塞监听器就绪。保留有界等待、续约释放、共享 gRPC 流和正文分片约束。无需等待新增认证功能。
+3. 复用 `plugins/rate-limiter/`、`plugins/gateway-observer/`，先限流再旁路采集，最后由 Envoy Router 转发。验证本地 Wasm、文件型 ECDS、默认透传及运行异常放行。插件加载错误不能阻塞监听器就绪。保留有界等待、续约释放、共享 gRPC 流和正文分片约束。启用认证后，`plugins/auth/` 在限流前执行。
 4. Envoy 使用 `models` 访问模型，用 `observer` 连接本地采集服务。两个 Wasm 从 VM 配置的 `service_name`、`service_port` 获取入口身份，启动时转换成既有 outbound 格式，保持配额和采集归属稳定。Istio 继续按请求读取 `cluster_name`。
 
 ### 文件型 EDS
@@ -34,13 +34,13 @@
 
 ## 第二步　集成池级 EPP
 
-1. 按池增加 EPP Deployment 和内部 Service，首版单副本 Recreate。所有网关通过 ext_proc 访问同一活跃 EPP。保留第一步的 EDS Cluster。关闭 EPP 时恢复第一步完整配置，不保留调用或启动依赖。
+1. 原生清单通过 `--enable-epp` 增加单副本 Recreate 的 EPP Deployment 和内部 Service，关闭时移除调用依赖。Helm 常驻单副本 EPP，采用滚动更新，默认路由不调用 EPP。
 2. EPP 配置 dataLayer.discovery.endpoints.pluginRef 指向 file-discovery，开启 watchFile。Discovery 使用池专属只读账号，EPP 容器不挂载 Kubernetes 凭据。
-3. 回环选址监听器的请求和响应使用 FULL_DUPLEX_STREAMED。主监听器仅对已知长度且不超过 8 MiB 的指定推理请求缓冲正文，通过 Lua httpCall 提交副本，超时 2 秒。模型响应不经 EPP。清除外部指定的目标，校验 EPP 选出的池内实例，Envoy 直接连接目标。正常选址和 EDS 回退共用入口身份，路由重选不能重复限流或采集。EPP 不可达或超时时只对尚未下发的请求回退，禁止重放在途请求。池内硬性权限和上下文限制在回退时仍须成立。
-4. 接入上下文长度过滤、实例运行数、等待队列和 KV Cache 负载打分。后续依照[优先级方案](../standalone-inference-pool.md#标签选择器模式下的-flow-control-优先级)接入可信等级、qos-contract 和 Flow Control。认证等级依赖单独的认证能力。优先级排队默认关闭，先验证主动拒绝和内部故障处理。语义选模按需接入，限制在已授权模型内。
+3. 回环选址监听器的请求和响应使用 FULL_DUPLEX_STREAMED。主监听器仅对已知长度且不超过 8 MiB 的指定推理请求缓冲正文，通过 Lua httpCall 提交副本，基础超时 2 秒，Helm 启用排队后再加上最大等待时间。模型响应不经 EPP。清除外部指定的目标，校验 EPP 选出的池内实例，Envoy 直接连接目标。正常选址和 EDS 回退共用入口身份，路由重选不能重复限流或采集。EPP 不可达或超时时只对尚未下发的请求回退，禁止重放在途请求。池内硬性权限和上下文限制在回退时仍须成立。
+4. 接入上下文长度过滤、实例运行数、等待队列和 KV Cache 负载打分。Helm 依照[优先级方案](../standalone-inference-pool.md#标签选择器模式下的-flow-control-优先级)接入可信等级、qos-contract 和 Flow Control。等级由认证 Wasm 或可信入口提供。优先级排队默认关闭，先验证主动拒绝和内部故障处理。语义选模按需接入，限制在已授权模型内。
 
 ### 第二步验收
 
 - 重跑第一步用例。分别在正常选址和强制回退下验证同一选择器、Ready 和摘除效果，覆盖 EPP 缓存启动、网关扩缩容和 EPP 重启。确认同一请求仅占一次额度、生成一组事件且至多转发一次。
-- 构造不同上下文和实例负载，以模型实际接收记录核对选址。跨网关制造排队，验证高等级优先、同等级按 Key 轮询、排队续约、客户端取消及无在途驱逐。分别测试队列满、等待超时、显式错误与通信故障。
+- 构造不同上下文和实例负载，以模型实际接收记录核对选址。跨网关制造排队，根据 [EPP 出队日志](../../verification/standalone-epp-queue.md)验证高等级优先、同等级按 Key 轮询、排队续约、客户端取消及无在途驱逐。分别测试队列满、等待超时、显式错误与通信故障。
 - 对照两步的吞吐、首 Token 延迟、排队时间和各容器 RSS。验证按池关闭 EPP 后仍能通过第一步路径转发，其他池不受影响。每次 E2E 留存诊断并清理本次创建的命名空间。

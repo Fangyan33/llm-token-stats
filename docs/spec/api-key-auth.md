@@ -1,6 +1,6 @@
 # API Key 认证与服务授权
 
-独立 Envoy 已实现认证 Wasm 和测试模拟器。Auth Service 默认作为同 Pod 的 sidecar，支持外部服务，Istio 可单独渲染认证过滤器并连接已有 Auth Service。管理 API 和 Redis 仍为设计。开发步骤见[实现计划](plan/api-key-auth.md)。
+独立 Envoy 已实现认证 Wasm 和测试模拟器。认证默认关闭，启用后若未指定外部地址，默认在同 Pod 启动模拟器，支持外部服务，Istio 可单独渲染认证过滤器并连接已有 Auth Service。管理 API 和 Redis 仍为设计。开发步骤见[实现计划](plan/api-key-auth.md)。
 
 本规格取代早期平台方案中的独立凭证管理与 `ext_authz` 接入设想。认证 Wasm 直接调用 Auth Service，无需配置 Istio CUSTOM 或修改 MeshConfig。已有部署的其他过滤器和本地合成 fixture 不由本设计移除。
 
@@ -133,7 +133,7 @@ Wasm 异步发送 HTTP JSON，请求期间只暂停当前业务流。示例摘�
 
 ### 优先级排队
 
-外部服务在授权通过时可附带字符串 `inference_tier`，取值为 `high`、`middle`、`low`，区分大小写。响应只支持 `allowed`、`reason` 和可选的 `inference_tier`，含未知字段的响应按协议异常放行。
+外部服务在授权通过时可附带字符串 `inference_tier`，取值为 `high`、`middle`、`low`，区分大小写。响应必填 `allowed` 和 `reason`，可选 `inference_tier`、`customer_id` 和 `customer_name`，含未知字段的响应按协议异常放行。
 
 ```json
 {"allowed":true,"reason":"authorized","inference_tier":"high"}

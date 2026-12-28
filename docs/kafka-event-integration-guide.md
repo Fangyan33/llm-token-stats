@@ -4,8 +4,6 @@
 
 升级 Kafka 链路时先升级 Consumer，再升级 Observer。旧版 Consumer 会将带有 `api_key_id` 且客户查询未成功的事件判为非法。历史事件不回填，同一密钥的旧接口 ID 和新摘要会分组统计。
 
-本页描述唯一有效事件模型：应用维度已删除，归属由 Observer 的服务/客户接口解析。两个归属接口支持配置 HTTP/HTTPS POST JSON 调用及 x-remote-data 认证；URI 为空时使用未实现占位。Observer 固定 prd/stg/dev 环境，在有界异步任务中取得 ID 和名称快照；service_name、provider_name、customer_name 经 Doris 直写或 Kafka 链路写入 Doris 独立列及 event_json。占位或失败侧的查询结果为 null，独立计算的密钥摘要仍保留，不回源补写历史；原始 usage 保留，业务 token 不进入事件、数据库或日志。
-
 生产 Broker、认证权限和 G0–G5 仍需在目标环境验收。
 
 ## 如何读取服务和客户信息
@@ -14,7 +12,7 @@
 
 未配置 URI 时，服务取自 Wasm 配置或 Istio 路由（local），客户取自可信认证结果（auth）。无来源时保留 NULL。Observer 从配置读取部署环境（prd、stg 或 dev），在资源限额内异步查询 ID 和名称。
 
-service_name、provider_name、customer_name 在两种投递模式下都会写入 Doris 的独立列和 event_json。如果某个接口未配置或查询失败，对应的 ID、名称和版本为 null，历史记录不再补写。
+service_name、provider_name、customer_name 在两种投递模式下都会写入 Doris 的独立列和 event_json。已配置查询但无可用结果或缓存时，该侧归属的 ID、名称和版本为 null。合法 API Key 的摘要仍保留，历史记录不回填。
 
 系统保留原始 usage，业务凭据不会写入事件、数据库或日志。
 

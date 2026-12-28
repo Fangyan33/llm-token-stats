@@ -27,9 +27,9 @@
 
 | 命令 | 范围 |
 | --- | --- |
-| `make test` | 采集契约校验、所有 Python 测试、Go 主模块及两个 Wasm 模块的 `go test -race ./...`。带 integration 标签的测试另跑。 |
+| `make test` | 采集契约校验、`tests/` 下的 Python 单测、Go 主模块及三个 Wasm 模块的 `go test -race ./...`。带 integration 标签的测试另跑。 |
 | `make test-rate-limiter` | 开发时快速复查 Counter Service、限流清单渲染和限流插件。代码改完仍跑完整基础测试。 |
-| `make wasm` | 构建两个 Wasm 并检查 ABI。已执行 `make package` 或 `make k8s-test` 时可复用其检查。 |
+| `make wasm` | 构建采集、限流、认证三个 Wasm 并检查 ABI。已执行 `make package` 或 `make k8s-test` 时可复用其检查。 |
 
 单元用例随代码变化，可直接列出当前工作区的名称。Python 命令只发现用例，Go 命令会编译测试程序。
 

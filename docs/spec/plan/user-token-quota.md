@@ -39,7 +39,7 @@
 
 两插件在请求头回调读取 Envoy 的 `cluster_name`，冻结原值。限流插件用它调用 token check，同一次流的并发 acquire 复用该值。采集插件把它写入 Start。
 
-两个 Wasm 各自读取，因此任一个插件故障时另一个仍能工作。沿用鉴权、采集、限流、router 的顺序，在真实 Istio 的加权路由中验证两次读取命中同一分支。既有请求头 Host 门控继续决定是否处理该流。
+两个 Wasm 各自读取，因此任一个插件故障时另一个仍能工作。Istio 默认按认证、采集、限流、router 的顺序执行。启用限流拒绝事件时，限流移到采集之前。独立 Envoy 始终先限流再采集。在真实 Istio 的加权路由中验证两次读取命中同一分支。既有请求头 Host 门控继续决定是否处理该流。
 
 两个 Wasm 均按 `api_key_header` 有序候选读取 Envoy 合并后的请求头属性，并复用[共享提取函数](../../../pkg/credentials/headers.go)。Authorization 调用 Bearer 解析器去前缀，其他头直接校验原值；缺失或空配置不提取。候选缺失、重复或非法时尝试下一候选。保留解析出的密钥原始字节。所有候选均缺失、重复、非法或超长时跳过 token 检查和结算。把[并发限流的 SHA-256 实现](../../../internal/counterservice/models/config_write.go)提取到 `pkg/credentials`，由两个 Wasm 和原 `HashAPIKey` 包装调用。token check 请求只包含摘要，既有并发 acquire 继续使用原序列化格式。
 

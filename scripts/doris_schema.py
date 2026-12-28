@@ -275,11 +275,11 @@ def document(relations, live):
            '- **请求数**按 `observation_id` 去重。一次观察可能同时产生 `request_started` 和 `usage_observed`，按事件行数统计会重复计数。`logical_request_id` 来自客户端，允许缺失或重复。`x_request_id` 是网关看到的 X-Request-Id。',
            '- **用量**以响应为准。`NULL` 表示未知，`0` 表示已知为零。输入总量已包含缓存用量，输出总量已包含推理用量。请求开始时的输入估算仅供诊断，小时、日、月用量汇总使用 `usage_effective`。',
            '- **采集范围**由 Wasm 的 `accepted_request_hosts` 决定。Host 无效或未匹配时不产生事件。Observer 和 Consumer 不再按服务或 Host 筛选，已有诊断记录保持原样。',
-           '- **归属**由 Observer 通过 HTTP/HTTPS 查询，环境限于 prd、stg、dev。服务、供应商和客户的 ID 及名称按请求保存，历史数据不回填。未配置 URI 或查询无可用结果时，对应字段为 `NULL`。',
+           '- **归属**按请求保存，历史数据不回填。服务和客户可分别配置 HTTP/HTTPS 查询。未配置对应 URI 时，服务取本地入口身份（`local`），客户取可信认证结果（`auth`）。已配置查询但无可用结果时，该侧归属字段为 `NULL`。',
            '- **缓存**默认保留成功结果 30 分钟。遇到瞬时故障时最多再用 15 分钟，状态仍为 `mapped`。明确的错误会使旧值失效。观察取消时保留已返回的结果。其余查询到原截止时间再检查旧值，无法复用时记为 `lookup_timeout`。迟到结果不会改写事件。',
            '- **时间**按北京时间划分业务日期。`*_at_ms` 是 Unix 毫秒时间戳，无需加 8 小时。`*_elapsed_us` 从网关收到请求头开始计时，单位为微秒。视图计算的 `ttft_ms` 和 `tpot_ms` 以毫秒为单位。`DATETIME(3)` 记录北京时间的审计时间。',
            '- **消费进度**只能在同一 topic 的同一分区内比较。区间包含 first 和 last，不含 next。Doris 依靠 Unique Key 去重。表间关联由应用维护，未声明外键。协调表不提供数据库锁或 Kafka 与 Doris 之间的分布式事务。',
-           '- **汇总**由 `usage-worker` 在次日刷新。它也负责任务恢复和按自然月清理。统计 HTTP API 尚未实现，生产环境仍需单独验收。', '',
+           '- **汇总**由 `usage-worker` 每小时刷新请求和用量的小时统计，每日刷新日、月用量并修正历史小时统计。它也负责任务恢复和按自然月清理。统计 HTTP API 尚未实现，生产环境仍需单独验收。', '',
            '## 表与视图总览', '', '| 名称 | 类型 | 作用 | 实现状态 |', '| --- | --- | --- | --- |']
     for name, relation in relations.items():
         out.append('| [' + name + '](#' + name + ') | ' + ('实体表' if relation['kind'] == 'TABLE' else ('异步物化视图' if relation['kind'] == 'MATERIALIZED VIEW' else '逻辑视图')) + ' | ' + cell(relation['purpose']) + ' | ' + NOTES[name][4] + ' |')

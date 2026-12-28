@@ -406,10 +406,13 @@ def validate_repository():
     # database projections; route diagnostics must never re-enter this key.
     identity_sql = "CAST(JSON_ARRAY(" + ", ".join(IDENTITY_FIELDS) + ") AS STRING)"
     store = (ROOT / "internal/doris/store.go").read_text(encoding="utf-8")
-    migration = ddl + (ROOT / "migrations/doris/metering/003_usage_summaries.sql").read_text(encoding="utf-8")
-    require(identity_sql in store and migration.count("COUNT(DISTINCT " + identity_sql + ")") == 2,
+    summaries = (ROOT / "migrations/doris/metering/003_usage_summaries.sql").read_text(encoding="utf-8")
+    require(identity_sql in store
+            and ddl.count("COUNT(DISTINCT " + identity_sql + ")") == 1
+            and summaries.count("MULTI_DISTINCT_COUNT(" + identity_sql + ")") == 1,
             "identity_comparison_field_drift")
-    require("COUNT(DISTINCT identity_hash)" not in migration, "legacy_identity_hash_comparison")
+    require("COUNT(DISTINCT identity_hash)" not in ddl + summaries
+            and "MULTI_DISTINCT_COUNT(identity_hash)" not in ddl + summaries, "legacy_identity_hash_comparison")
     print(f"PASS: protocol constraints, config/table parity, Doris fields, {len(fixtures)} event fixtures.")
 
 def main():

@@ -29,7 +29,7 @@ kafka:
   topic: llm-metering-events
 ```
 
-公共 ConfigMap 将地址列表用英文逗号连接为 `KAFKA_BOOTSTRAP_SERVERS`，将 Topic 写入 `KAFKA_TOPIC`。两个字段独立生效。地址列表为空或 Topic 为空时，Chart 省略对应键，组件沿用各自 JSON 中的值。直接设置环境变量时，Observer 和 Consumer 会在校验前覆盖对应字段，并去除每个地址两端的空白。Kafka 模式下，显式设置空字符串、空地址项或非法 Topic 会导致配置校验失败。
+公共 ConfigMap 将地址列表用英文逗号连接为 `KAFKA_BOOTSTRAP_SERVERS`，将 Topic 写入 `KAFKA_TOPIC`。使用 Helm 部署 Kafka 推理池时须同时提供这两个字段。空值会让 Chart 省略对应键，导致推理池 Observer 启动校验失败。Consumer 仍可从自身 JSON 读取缺失的字段。直接设置环境变量时，Observer 和 Consumer 会在校验前覆盖对应字段，并去除每个地址两端的空白。Kafka 模式下，显式设置空字符串、空地址项或非法 Topic 会导致配置校验失败。
 
 公共配置影响同一命名空间内所有引用它的 Kafka 推理池和 Consumer。先准备好目标 Topic 和 Consumer，再为需要使用 Kafka 的池设置 `observer.config.output_mode: kafka`。使用外部 Kafka 时，发行包自带的初始化 Job 无法为外部集群创建 Topic。
 

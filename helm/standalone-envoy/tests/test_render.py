@@ -405,6 +405,9 @@ class ChartTests(unittest.TestCase):
             self.assertEqual(env[key]["valueFrom"]["configMapKeyRef"], {
                 "name": "llm-token-stats-common", "key": key, "optional": True})
 
+    def test_reject_pool_kafka(self):
+        render("observer.config.output_mode=kafka", "observer.kafka.topic=local", invalid=True)
+
     def test_observer(self):
         for release, mode in (("qwen", "kafka"), ("deepseek", "doris")):
             docs = render("observer.config.output_mode=" + mode, release=release)
@@ -412,7 +415,7 @@ class ChartTests(unittest.TestCase):
             cfg = json.loads(cm["data"]["observer.json"])
             self.assertEqual(cfg["observer"]["listen"], "127.0.0.1:9090")
             self.assertEqual(cfg["doris"], {"dsn_env": "DORIS_DSN"})
-            self.assertEqual("kafka" in cfg, mode == "kafka")
+            self.assertNotIn("kafka", cfg)
 
     def test_discovery_resources(self):
         defaults = {"requests": {"cpu": "50m", "memory": "64Mi"},

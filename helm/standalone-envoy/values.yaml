@@ -118,10 +118,6 @@ observer:
     spool_max_bytes: 17179869184
     queue_max_records: 16384
     queue_max_bytes: 67108864
-  kafka:
-    bootstrap_servers:
-      - llm-token-stats-kafka:9092
-    topic: llm-metering-events
   lookups_secret: llm-token-stats-observer-lookups
   resources:
     requests:

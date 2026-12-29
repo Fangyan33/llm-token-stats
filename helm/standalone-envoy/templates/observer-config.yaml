@@ -3,9 +3,6 @@
 {{- $_ := set $observer "health_listen" ":9091" -}}
 {{- $_ := set $observer "spool_dir" "/var/lib/llm-token-stats/observer" -}}
 {{- $config := dict "observer" $observer "doris" (dict "dsn_env" "DORIS_DSN") -}}
-{{- if eq $observer.output_mode "kafka" -}}
-{{- $_ := set $config "kafka" .Values.observer.kafka -}}
-{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

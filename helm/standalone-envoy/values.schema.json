@@ -150,6 +150,13 @@
     "auth"
   ],
   "properties": {
+    "access_log": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"}
+      }
+    },
     "replica_count": {
       "type": "integer",
       "minimum": 1,

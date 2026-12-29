@@ -8,6 +8,9 @@ image:
 service_id: ""
 provider_id: ""
 provider_name: ""
+# 入口 HTTP 请求的 JSON 访问日志，输出到 Envoy 标准输出。
+access_log:
+  enabled: false
 istio:
   enabled: true
   # 空列表默认使用 <release>.<namespace>.paic.com.cn
@@ -59,7 +62,7 @@ observer:
   api_key_header:
     - x-sfe-api-key
     - Authorization
-  # 以下两个列表仅用于 Observer 采集。
+  # Observer 和入口访问日志按顺序选择第一个有效的逻辑请求 ID。
   logical_request_id_headers:
     - x-sfe-request-id
   extra_request_headers:

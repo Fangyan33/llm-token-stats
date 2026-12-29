@@ -109,6 +109,10 @@ upstream:
 
 Observer 将 SQLite 写入每个 Pod 自己的 emptyDir，不创建 PVC。容器重启时保留，Pod 删除或滚动更新会清空本地数据。升级前请排空未投递记录。旧版带 PVC 的 StatefulSet 需要重建，旧 PVC 请在确认数据后另行处理。由旧 Chart 的单容器 Deployment 迁移时，先准备好公共配置和 Secret，建议通过新 release 验证并切流。
 
+## 入口访问日志
+
+将推理池的 `access_log.enabled` 设为 `true` 并升级 Chart 后，Envoy 在 8080 入口请求结束时向标准输出写入 JSON 日志。默认关闭。日志包含 `logic-request-id`、`x-request-id`、开始时间、方法、响应码、耗时、上游地址和响应标志。`logic-request-id` 对应 Doris 的 `logical_request_id`，按 `observer.logical_request_id_headers` 顺序取第一个有效值，缺失时为 `null`。`x-request-id` 独立记录。
+
 ## 认证服务
 
 默认关闭。使用 `make package` 生成的 Chart 和镜像，设置 `auth.enabled=true` 后，每个 Envoy Pod 增加一个认证容器。Auth Wasm 在限流和采集之前调用 `127.0.0.1:8082` 的 [POST /authorize](../../docs/spec/api-key-auth.md)。入口身份为命名空间和 release 名，例如 `ai/deepseek`。
@@ -225,7 +229,7 @@ helm template deepseek . -n ai -f ../../pool-values.yaml -f examples/priority_qu
 
 `observer.user_id_header` 和 `observer.api_key_header` 由 Auth、Rate Limiter 和 Observer 共用。修改任一列表会同时改变三个插件的身份来源，列表顺序决定读取优先级。只填写请求头名称。默认从 `x-sfe-user-id` 读取 UID，按 `x-sfe-api-key`、`Authorization` 的顺序读取 API Key。
 
-`observer.logical_request_id_headers` 和 `observer.extra_request_headers` 仅用于 Observer 采集。不要在额外采集的请求头中加入凭据。
+`observer.logical_request_id_headers` 供 Observer 和入口访问日志共用，`observer.extra_request_headers` 仅用于 Observer 采集。不要在额外采集的请求头中加入凭据。
 
 正文采集默认关闭。要保存指定字段，在池的 values 文件中同时开启采集并配置选择器，例如：
 

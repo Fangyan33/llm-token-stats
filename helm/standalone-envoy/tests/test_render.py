@@ -408,6 +408,30 @@ class ChartTests(unittest.TestCase):
     def test_reject_pool_kafka(self):
         render("observer.config.output_mode=kafka", "observer.kafka.topic=local", invalid=True)
 
+    def test_gateway_access_log(self):
+        for settings in ((), ("access_log.enabled=true",)):
+            docs = render(*settings)
+            data = next(d["data"] for d in docs if d["metadata"]["name"] == "deepseek"
+                        and d["kind"] == "ConfigMap")
+            listeners = yaml.safe_load(data["envoy.yaml"])["static_resources"]["listeners"]
+            logs = {listener["name"]: listener["filter_chains"][0]["filters"][0]["typed_config"]["access_log"]
+                    for listener in listeners
+                    if "access_log" in listener["filter_chains"][0]["filters"][0]["typed_config"]}
+            self.assertEqual(set(logs), {"gateway"} if settings else set())
+            if settings:
+                fields = logs["gateway"][0]["typed_config"]["log_format"]["json_format"]
+                self.assertNotIn("x-sfe-request-id", fields)
+                self.assertEqual(fields["logic-request-id"], "%DYNAMIC_METADATA(llm_gateway:logical_request_id)%")
+                self.assertEqual(fields["x-request-id"], "%REQ(X-REQUEST-ID)%")
+
+    def test_access_log_request_id_priority(self):
+        docs = render("access_log.enabled=true", "observer.logical_request_id_headers={X-Trace,x-client-id}")
+        config = next(d["data"]["envoy.yaml"] for d in docs if d["kind"] == "ConfigMap"
+                      and "envoy.yaml" in d["data"])
+        self.assertLess(config.index('"x-trace"'), config.index('"x-client-id"'))
+        self.assertNotIn("x-sfe-request-id", config)
+        render("access_log.enabled=true", "observer.logical_request_id_headers[0]=Authorization", invalid=True)
+
     def test_observer(self):
         for release, mode in (("qwen", "kafka"), ("deepseek", "doris")):
             docs = render("observer.config.output_mode=" + mode, release=release)

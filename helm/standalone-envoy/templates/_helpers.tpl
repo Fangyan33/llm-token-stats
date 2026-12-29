@@ -20,3 +20,8 @@
 {{- end -}}
 {{- $port -}}
 {{- end -}}
+
+{{- define "pool.identityHeaders" -}}
+user_id_header: {{ .Values.observer.user_id_header | mustToJson }}
+api_key_header: {{ .Values.observer.api_key_header | mustToJson }}
+{{- end -}}

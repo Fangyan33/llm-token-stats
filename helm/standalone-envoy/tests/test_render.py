@@ -47,6 +47,56 @@ class ChartTests(unittest.TestCase):
                     settings = yaml.safe_load(settings)
                 self.assertEqual(settings.get("rejection_observer_cluster"), "observer" if enabled else None)
 
+    def test_shared_identity_headers(self):
+        for args, users, keys in [
+            ([], ["x-sfe-user-id"], ["x-sfe-api-key", "Authorization"]),
+            (["observer.user_id_header={x-user,x-alt-user}",
+              "observer.api_key_header={Authorization,x-key}"],
+             ["x-user", "x-alt-user"], ["Authorization", "x-key"]),
+        ]:
+            docs = render("auth.enabled=true", *args)
+            files = next(d["data"] for d in docs if "auth-wasm.yaml" in d.get("data", {}))
+            for name in ("auth-wasm.yaml", "rate-limiter-wasm.yaml", "gateway-observer.yaml"):
+                with self.subTest(plugin=name, args=args):
+                    config = yaml.safe_load(files[name])["resources"][0]["typed_config"]["config"]
+                    settings = config["configuration"]["value"]
+                    if isinstance(settings, str):
+                        settings = yaml.safe_load(settings)
+                    self.assertEqual(settings["user_id_header"], users)
+                    self.assertEqual(settings["api_key_header"], keys)
+
+    def test_observer_capture(self):
+        def capture(*args):
+            files = [doc.get("data", {}) for doc in render(*args)]
+            wasm = next(data["gateway-observer.yaml"] for data in files if "gateway-observer.yaml" in data)
+            config = yaml.safe_load(wasm)["resources"][0]["typed_config"]["config"]
+            observer = next(data["observer.json"] for data in files if "observer.json" in data)
+            return config["configuration"]["value"], json.loads(observer)["observer"]
+
+        plugin, observer = capture()
+        self.assertEqual(plugin["logical_request_id_headers"], ["x-sfe-request-id"])
+        self.assertEqual(plugin["extra_request_headers"], ["Content-Length"])
+        self.assertIs(plugin["request_body_capture_enabled"], False)
+        self.assertEqual(observer["request_body_selectors"], [])
+
+        plugin, observer = capture(
+            "observer.logical_request_id_headers[0]=x-trace",
+            "observer.extra_request_headers[0]=x-region",
+            "observer.request_body_capture_enabled=true",
+            "observer.config.request_body_selectors[0].alias=first_role",
+            "observer.config.request_body_selectors[0].path=/messages/0/role",
+            "observer.config.request_body_value_max_bytes=512")
+        self.assertEqual(plugin["logical_request_id_headers"], ["x-trace"])
+        self.assertEqual(plugin["extra_request_headers"], ["x-region"])
+        self.assertIs(plugin["request_body_capture_enabled"], True)
+        self.assertEqual(observer["request_body_selectors"], [
+            {"alias": "first_role", "path": "/messages/0/role"}])
+        self.assertEqual(observer["request_body_value_max_bytes"], 512)
+        for setting in ("user_id_header=x-user", "request_body_capture_enabled=invalid",
+                        "config.request_body_selectors[0].alias=missing_path",
+                        "config.request_body_value_max_bytes=32769"):
+            render("observer." + setting, invalid=True)
+
     def test_stream_usage(self):
         key = "inject_stream_usage_enabled"
         for value in (None, "false", "true"):

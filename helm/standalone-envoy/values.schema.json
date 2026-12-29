@@ -1,6 +1,10 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "headerNames": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
     "lookup": {
       "type": "object",
       "additionalProperties": false,
@@ -299,6 +303,11 @@
       ],
       "properties": {
         "rejection_events_enabled": {"type": "boolean", "default": true},
+        "logical_request_id_headers": {"$ref": "#/definitions/headerNames"},
+        "user_id_header": {"$ref": "#/definitions/headerNames"},
+        "extra_request_headers": {"$ref": "#/definitions/headerNames"},
+        "api_key_header": {"$ref": "#/definitions/headerNames"},
+        "request_body_capture_enabled": {"type": "boolean", "default": false},
         "inject_stream_usage_enabled": {"type": "boolean", "default": false},
         "image": {
           "$ref": "#/definitions/image"
@@ -328,8 +337,20 @@
             "lookup_max_concurrency": {"type": "integer"},
             "receive_queue_batches": {"type": "integer"},
             "receive_queue_bytes": {"type": "integer"},
-            "request_body_selectors": {"type": "array"},
-            "request_body_value_max_bytes": {"type": "integer"},
+            "request_body_selectors": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["alias", "path"],
+                "properties": {
+                  "alias": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+                  "path": {"type": "string", "pattern": "^/([^~/]|~[01]|/)*$", "maxLength": 1024}
+                }
+              }
+            },
+            "request_body_value_max_bytes": {"type": "integer", "minimum": 1, "maximum": 32768},
             "request_body_max_bytes": {"type": "integer"},
             "request_tokenizer_workers": {"type": "integer"},
             "request_tokenizer_queue_requests": {"type": "integer"},

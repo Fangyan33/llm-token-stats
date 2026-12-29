@@ -53,6 +53,19 @@ upstream: {}
 # 每个推理池独立生成 observer.json，连接信息由 standalone-common 提供
 observer:
   rejection_events_enabled: true
+  # Auth、Rate Limiter 和 Observer 共用，按优先顺序填写请求头名称，不填写实际值。
+  user_id_header:
+    - x-sfe-user-id
+  api_key_header:
+    - x-sfe-api-key
+    - Authorization
+  # 以下两个列表仅用于 Observer 采集。
+  logical_request_id_headers:
+    - x-sfe-request-id
+  extra_request_headers:
+    - Content-Length
+  # 启用后由 Observer 按 config.request_body_selectors 提取字段。
+  request_body_capture_enabled: false
   # 流式聊天请求缺少 stream_options.include_usage 时补入 true。
   inject_stream_usage_enabled: false
   image:
@@ -89,7 +102,10 @@ observer:
     lookup_max_concurrency: 64
     receive_queue_batches: 4096
     receive_queue_bytes: 134217728
+    # 使用 JSON Pointer 选择可保存的非敏感字段。空列表不保存选中字段。
     request_body_selectors: []
+    #   - alias: temperature
+    #     path: /temperature
     request_body_value_max_bytes: 1024
     request_body_max_bytes: 33554432
     request_tokenizer_workers: 0

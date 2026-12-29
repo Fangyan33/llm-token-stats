@@ -221,6 +221,28 @@ python3 tests/test_render.py
 helm template deepseek . -n ai -f ../../pool-values.yaml -f examples/priority_queue.yaml
 ```
 
+## 请求头与正文采集
+
+`observer.user_id_header` 和 `observer.api_key_header` 由 Auth、Rate Limiter 和 Observer 共用。修改任一列表会同时改变三个插件的身份来源，列表顺序决定读取优先级。只填写请求头名称。默认从 `x-sfe-user-id` 读取 UID，按 `x-sfe-api-key`、`Authorization` 的顺序读取 API Key。
+
+`observer.logical_request_id_headers` 和 `observer.extra_request_headers` 仅用于 Observer 采集。不要在额外采集的请求头中加入凭据。
+
+正文采集默认关闭。要保存指定字段，在池的 values 文件中同时开启采集并配置选择器，例如：
+
+```yaml
+observer:
+  request_body_capture_enabled: true
+  config:
+    request_body_selectors:
+      - alias: temperature
+        path: /temperature
+      - alias: first_role
+        path: /messages/0/role
+    request_body_value_max_bytes: 1024
+```
+
+开启后，网关向 Observer 旁路发送请求正文。Observer 按 JSON Pointer 提取字段，以唯一的 `alias` 作为 `request_started.request_body` 的键。默认空列表不保存选中字段，仍可解析模型名并估算输入 Token。最多配置 64 项，每个值默认最多保存 1024 字节。只选择非敏感字段，避免选择包含正文或密钥的对象和数组。详见[请求采集规格](../../docs/spec/request-collection.md)。
+
 ## 流式请求用量注入
 
 该功能默认关闭。使用包含新版 gateway-observer Wasm 的 Envoy 镜像，在 values 中开启以下选项。

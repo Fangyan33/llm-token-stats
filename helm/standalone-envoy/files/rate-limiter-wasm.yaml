@@ -37,11 +37,7 @@ resources:
 {{- if .Values.observer.rejection_events_enabled }}
             rejection_observer_cluster: observer
 {{- end }}
-            api_key_header:
-              - x-sfe-api-key
-              - Authorization
-            user_id_header:
-              - x-sfe-user-id
+{{- include "pool.identityHeaders" . | nindent 12 }}
             token_quota:
               enabled: true
               cluster: counter-service

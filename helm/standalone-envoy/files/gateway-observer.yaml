@@ -55,12 +55,9 @@ resources:
             ack_max_bytes: 32768
             accepted_request_hosts:
               - "*"
-            logical_request_id_headers:
-              - x-sfe-request-id
-            user_id_header:
-              - x-sfe-user-id
-            extra_request_headers:
-              - Content-Length
+            logical_request_id_headers: {{ .Values.observer.logical_request_id_headers | mustToJson }}
+{{- include "pool.identityHeaders" . | nindent 12 }}
+            extra_request_headers: {{ .Values.observer.extra_request_headers | mustToJson }}
             pod_max_observations: 131072
             pod_inflight_bytes: 268435456
             pod_inflight_messages: 524288
@@ -68,10 +65,7 @@ resources:
             transport_batch_max_bytes: 32768
             transport_batch_max_frames: 128
             metrics_enabled: false
-            request_body_capture_enabled: false
+            request_body_capture_enabled: {{ .Values.observer.request_body_capture_enabled }}
             {{- if .Values.observer.inject_stream_usage_enabled }}
             inject_stream_usage_enabled: true
             {{- end }}
-            api_key_header:
-              - x-sfe-api-key
-              - Authorization

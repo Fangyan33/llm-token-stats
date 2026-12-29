@@ -364,6 +364,22 @@ class ChartTests(unittest.TestCase):
             self.assertEqual(cfg["doris"], {"dsn_env": "DORIS_DSN"})
             self.assertEqual("kafka" in cfg, mode == "kafka")
 
+    def test_discovery_resources(self):
+        defaults = {"requests": {"cpu": "50m", "memory": "64Mi"},
+                    "limits": {"cpu": "500m", "memory": "256Mi"}}
+        custom = {"requests": {"cpu": "100m", "memory": "128Mi"},
+                  "limits": {"cpu": "750m", "memory": "512Mi"}}
+        overrides = [f"discovery.resources.{group}.{key}={value}"
+                     for group, resources in custom.items() for key, value in resources.items()]
+        for settings, expected in [([], defaults), (overrides, custom)]:
+            pods = [doc["spec"]["template"]["spec"] for doc in render(*settings)
+                    if doc["kind"] in ("StatefulSet", "Deployment")]
+            self.assertEqual(len(pods), 2)
+            for pod in pods:
+                for group, name in [("initContainers", "init-eds"), ("containers", "discovery")]:
+                    container = next(c for c in pod[group] if c["name"] == name)
+                    self.assertEqual(container["resources"], expected)
+
     def test_discovery(self):
         pod = "upstream.members.pods[0]."
         external = "upstream.members.external[0]."

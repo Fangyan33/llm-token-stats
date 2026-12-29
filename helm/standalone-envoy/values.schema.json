@@ -134,6 +134,7 @@
     "service_id", "provider_id", "provider_name",
     "istio",
     "upstream",
+    "discovery",
     "epp",
     "observer",
     "counter_service",
@@ -258,6 +259,16 @@
               }
             }
           }
+        }
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resources"],
+      "properties": {
+        "resources": {
+          "type": "object"
         }
       }
     },

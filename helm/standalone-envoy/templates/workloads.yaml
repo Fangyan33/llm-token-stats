@@ -86,6 +86,8 @@ spec:
           image: {{ printf "%s:%s" $v.image.repository $v.image.tag | quote }}
           imagePullPolicy: {{ $v.image.pull_policy }}
           command: ["/usr/local/bin/discovery", "init"]
+          resources:
+            {{- toYaml $v.discovery.resources | nindent 12 }}
           env:
             - name: PICKER
               value: {{ $epp | quote }}
@@ -175,6 +177,8 @@ spec:
           image: {{ printf "%s:%s" $v.image.repository $v.image.tag | quote }}
           imagePullPolicy: {{ $v.image.pull_policy }}
           command: ["/usr/local/bin/discovery"]
+          resources:
+            {{- toYaml $v.discovery.resources | nindent 12 }}
           securityContext:
             runAsUser: 65532
             allowPrivilegeEscalation: false

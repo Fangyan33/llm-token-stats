@@ -2,6 +2,8 @@
 
 每个 release 部署独立发行包 `01_application/40-applications.yaml` 中的整套推理池。入口 Service、ConfigMap 和 StatefulSet 使用 release 名，网关 Headless Service 带 `-headless` 后缀，成员 ConfigMap 带 `-upstreams` 后缀。每个 Pod 运行 Envoy、Observer、Counter Service 和 Discovery，默认两个副本。每个池常驻一个带 `-epp` 后缀的 EPP 副本。所有对象均在 release 命名空间内。
 
+通过 `discovery.resources` 统一设置网关和 EPP Pod 中 `discovery` 与 `init-eds` 容器的资源。每个容器默认请求 50m CPU 和 64Mi 内存，上限为 500m CPU 和 256Mi 内存。
+
 ## 安装
 
 使用 Helm 3。先按[公共 Chart 手册](../standalone-common/README.md)在目标命名空间安装一次共享资源，再为每个推理池安装本 Chart。Helm 部署无需应用发行包的 01_application 清单。

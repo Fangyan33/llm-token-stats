@@ -283,7 +283,7 @@ class Suite:
         return ports
 
     def setup(self):
-        if not self.args.loading_only:
+        if not self.args.loading_only and not self.args.management_only:
             check(shutil.which("nghttp"), "完整 E2E 需要 nghttp 验证 HTTP/2 串流")
         self.api_server = self.k("config", "view", "--minify", "-o",
                                  "jsonpath={.clusters[0].cluster.server}").strip()
@@ -603,6 +603,10 @@ class Suite:
             missing = self.api("/conn-quota", independent, "PUT")
             check(missing["status"] == 400 and missing["body"] ==
                   {"error": "配置错误，需要先设置无API Key的共享配置"}, missing)
+            for periods, limit in (([], 10), (None, 11)):
+                response = self.api("/conn-quota", {**shared, "periods": periods, "max_concurrent": limit}, "PUT")
+                check(response["status"] == 200, response)
+                check(self.api(query)["body"]["periods"] == [{"max_concurrent": limit}], "空时段未按全天上限写入")
             valid = [{"start": "22:00", "end": "02:00", "max_concurrent": 0},
                      {"start": "02:00", "end": "05:00", "max_concurrent": 3}]
             check(self.api("/conn-quota", {**shared, "periods": valid}, "PUT")["status"] == 200, valid)

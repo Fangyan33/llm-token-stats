@@ -11,6 +11,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestConfigWritePeriodsAndMaxConcurrent(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		status       int
+		stored       string
+	}{
+		{"empty", `"max_concurrent":10,"periods":[]`, 200, `[{"max_concurrent":"10"}]`},
+		{"null", `"max_concurrent":10,"periods":null`, 200, `[{"max_concurrent":"10"}]`},
+		{"zero", `"max_concurrent":0,"periods":[]`, 200, `[{"max_concurrent":"0"}]`},
+		{"schedule", `"periods":[{"start":"09:00","end":"18:00","max_concurrent":2}]`, 200, `[{"start":"09:00","end":"18:00","max_concurrent":"2"}]`},
+		{"both", `"max_concurrent":10,"periods":[{"start":"09:00","end":"18:00","max_concurrent":2}]`, 400, ""},
+		{"empty without limit", `"periods":[]`, 400, ""},
+		{"null without limit", `"periods":null`, 400, ""},
+		{"null limit", `"max_concurrent":null,"periods":[{"max_concurrent":2}]`, 400, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acquire, _, mr := setupTestHandler(t)
+			configs := NewConfigHandler(acquire.redisClient)
+			body := `{"service":"ai/inference","port":8000,"enabled":true,"api_key_hash":"` + models.HashAPIKey("") + `",` + tc.fields + `}`
+			result := serviceRequest(configs, http.MethodPut, "/conn-quota", body)
+			require.Equal(t, tc.status, result.Code, result.Body.String())
+			key := testConfigKey("ai/inference", "")
+			if tc.status == 200 {
+				require.JSONEq(t, tc.stored, mr.HGet(key, "periods"))
+			} else {
+				require.False(t, mr.Exists(key))
+			}
+		})
+	}
+}
+
 func TestConfigWriteValidationDoesNotMutateRedis(t *testing.T) {
 	acquire, _, mr := setupTestHandler(t)
 	configs := NewConfigHandler(acquire.redisClient)

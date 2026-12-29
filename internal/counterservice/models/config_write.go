@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// ConfigWriteRequest preserves optional-field presence independently of values.
+// ConfigWriteRequest treats omitted, null and empty periods alike.
 type ConfigWriteRequest struct {
 	Service       string   `json:"service"`
 	Port          int      `json:"port"`
@@ -51,7 +51,7 @@ func validateConfigFields(data []byte, allowed ...string) error {
 			return fmt.Errorf("unknown field %q", name)
 		}
 		seen[normalized] = true
-		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		if normalized != "periods" && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return fmt.Errorf("%s must not be null", name)
 		}
 	}
@@ -70,7 +70,7 @@ func (r *ConfigWriteRequest) Config() (RateLimitConfig, error) {
 	if r.APIKeyHash == nil || !credentials.ValidAPIKeyHash(*r.APIKeyHash) {
 		return RateLimitConfig{}, fmt.Errorf("api_key_hash is required and must be 64 lowercase hexadecimal characters")
 	}
-	if (r.MaxConcurrent == nil) == (r.Periods == nil) {
+	if (r.MaxConcurrent != nil) == (len(r.Periods) > 0) {
 		return RateLimitConfig{}, fmt.Errorf("provide exactly one of max_concurrent and periods")
 	}
 	periods := r.Periods

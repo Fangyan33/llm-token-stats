@@ -149,7 +149,7 @@ auth:
 
 ## 选址策略
 
-从旧版升级到 0.8.0 首次需要滚动更新网关，已有 EPP 也需要更新。之后只改策略或评分权重时，Envoy 和 EPP 都保留原 Pod。使用同一版 Chart 和原有部署参数，例如切换到[等待请求数选址](examples/waiting_requests.yaml)：
+从旧版升级到 0.8.0 首次需要滚动更新网关，已有 EPP 也需要更新。之后只改策略或评分权重时，Envoy 和 EPP 都保留原 Pod（会话亲和的启用/停用例外，见下文）。使用同一版 Chart 和原有部署参数，例如切换到[等待请求数选址](examples/waiting_requests.yaml)：
 
 ```bash
 helm upgrade deepseek helm/standalone-envoy -n ai --reuse-values --set routing.strategy=waiting_requests
@@ -199,6 +199,32 @@ routing:
       middle: 0
       low: -10
 ```
+
+### 基于 Session ID 的会话亲和
+
+默认关闭，不改变现有选址策略。需要 llm-d-router EPP v1.1.0（Chart 默认镜像）。与现有可选权重一致，仅在 `routing.strategy: weighted` 且 `routing.weights.session_affinity` 存在时启用；省略该权重即停用，其他策略忽略该权重。可与优先级排队并用。
+
+在满足下述可信入口要求后，添加 [session_affinity.yaml](examples/session_affinity.yaml) 中的配置：
+
+```yaml
+routing:
+  strategy: weighted
+  context_length:
+    label: llm-d.ai/context-length-range
+  session_affinity:
+    header: x-session-id
+  weights:
+    session_affinity: 1
+    running_requests: 4
+    context_length: 8
+```
+
+- 仅使用 `session-affinity-scorer`，不增加硬过滤器。已绑定的实例获得额外评分，其他候选实例仍可由负载评分胜出；`routing.weights.session_affinity` 为 1–100 的整数，示例为 1。亲和权重相对过大时会让负载评分难以改变选址结果。
+- EPP 使用 `session_id` 算法，第一次请求按原策略选择实例，EPP 进程内建立会话映射；键未绑定、过期或原实例不存在时可回退原策略。并发首次请求、触发故障回退、被已有过滤条件排除、EPP 重启与滚动更新时不能保证命中原实例；不保证实际模型请求完成或命中 KV Cache。映射不跨 EPP 副本共享，不是强一致哈希或身份授权机制。
+- 闲置映射的过期时间固定为 300 秒，清理周期固定为 10 秒。EPP 不提供本 Chart 可配置的映射数量上限，应在入口限制会话创建速率和并发。
+- `header` 为专用小写请求头（例如 `x-session-id` 或 `x-app-session-key`，最多 64 字节），不得复用凭据、身份、请求日志或其他调度头。Envoy 仅将单值、1–128 字节且由字母、数字、下划线、点或连字符组成的键复制到本机 picker 请求，随后按原有路径调用 EPP；请求缺失、重复或非法键均按原策略处理。启用后该专用内部选址键会从实际模型请求移除，包括原生回退路径；如果模型（如 SGLang）需要业务会话头，请为亲和另选独立的内部键，其他业务请求头保持原行为。关闭后不消费配置头。不会向 EPP 增加 API Key 或身份请求头，不返回会话 Token。
+- **可信入口要求：** 设置会话亲和权重前，请确认可信入口与网络隔离已落实；Chart 不自动实现此认证或隔离。无论是否启用内置 auth，都必须由受信任、身份认证后的入口删除外部请求中的所有同名头，再按已认证租户（必要时再按用户）与授权业务会话生成稳定的、不透明且不同租户不可互撞的键（例如使用服务端密钥 HMAC-SHA256 对无歧义编码的身份范围和会话 ID 生成十六进制摘要）。禁止客户端直连推理池或 EPP，使用网络访问控制限制入口和 EPP 的可达范围；不要传原始 API Key、认证 Session Cookie、用户 PII 或客户提供的未验证 Session ID。内置 Auth 不替你签发此会话键，且可能故障放行。该功能只影响选址，不提供租户/数据隔离，不能防止错误复用 KV。
+- 启用、停用或改名会更新 Envoy 和 EPP 的 Pod 模板；仅修改已启用的亲和权重可走 EPP 配置重载。升级时会话映射可能丢失，且两份配置异步投递。由没有该配置的旧 Chart 升级时，使用完整 values 文件并采用 `helm upgrade --reset-values`。
 
 ## 排队和故障处理
 

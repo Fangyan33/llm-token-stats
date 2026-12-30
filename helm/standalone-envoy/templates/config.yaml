@@ -2,6 +2,7 @@
 {{- $value := index $.Values $key }}
 {{- if or (empty (trim $value)) (gt (len $value) $limit) }}{{ fail (printf "%s 必须非空且不超过 %d 字节" $key $limit) }}{{ end }}
 {{- end }}
+{{- include "pool.validateSessionAffinity" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

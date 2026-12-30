@@ -1,0 +1,11 @@
+# 仅用于已建立可信入口及租户隔离会话键注入的部署。
+routing:
+  strategy: weighted
+  context_length:
+    label: llm-d.ai/context-length-range
+  session_affinity:
+    header: x-session-id
+  weights:
+    session_affinity: 1
+    running_requests: 4
+    context_length: 8

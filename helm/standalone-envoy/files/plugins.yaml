@@ -1,6 +1,8 @@
 {{- $r := .Values.routing -}}
 {{- $q := $r.priority_queue -}}
+{{- $s := $r.session_affinity | default dict -}}
 {{- $mix := eq $r.strategy "weighted" -}}
+{{- $session := and $mix (hasKey $r.weights "session_affinity") -}}
 {{- $context := or $mix (eq $r.strategy "context_length") -}}
 {{- $running := or $mix (eq $r.strategy "running_requests") -}}
 {{- $kv := or (eq $r.strategy "kv_cache") (and $mix (hasKey $r.weights "kv_cache")) -}}
@@ -76,6 +78,16 @@ plugins:
   - type: running-requests-size-scorer
   - type: queue-scorer
   - type: kv-cache-utilization-scorer
+  {{- if $session }}
+  - type: session-affinity-scorer
+    parameters:
+      strategy: session_id
+      sessionIdConfig:
+        sources:
+          - header: {{ default "x-session-id" $s.header | quote }}
+        evictionTtlSeconds: 300
+        evictionSweepSeconds: 10
+  {{- end }}
   - type: metrics-data-source
     parameters:
       scheme: http
@@ -89,6 +101,10 @@ schedulingProfiles:
       {{- if $context }}
       - pluginRef: context-length-aware
         weight: {{ ternary $r.weights.context_length 1 $mix }}
+      {{- end }}
+      {{- if $session }}
+      - pluginRef: session-affinity-scorer
+        weight: {{ $r.weights.session_affinity }}
       {{- end }}
       {{- if $running }}
       - pluginRef: running-requests-size-scorer

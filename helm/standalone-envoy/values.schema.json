@@ -440,6 +440,9 @@
             "context_length"
           ],
           "properties": {
+            "session_affinity": {
+              "$ref": "#/definitions/weight"
+            },
             "kv_cache": {
               "$ref": "#/definitions/weight"
             },
@@ -451,6 +454,18 @@
             },
             "context_length": {
               "$ref": "#/definitions/weight"
+            }
+          }
+        },
+        "session_affinity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["header"],
+          "properties": {
+            "header": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^x-([a-z0-9]+-)*session-(id|key)$"
             }
           }
         },

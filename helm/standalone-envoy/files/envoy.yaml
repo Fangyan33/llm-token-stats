@@ -120,6 +120,21 @@ static_resources:
                             local policy = h:metadata()
                             local tier = headers:get("x-inference-tier") or "middle"
                             local identity = headers:get("x-llm-d-inference-fairness-id") or "anonymous"
+{{- $s := .Values.routing.session_affinity | default dict }}
+{{- $session := and (eq .Values.routing.strategy "weighted") (hasKey .Values.routing.weights "session_affinity") }}
+{{- if $session }}
+                            -- The trusted ingress owns this dedicated routing key.
+                            -- Multiple values, empty, oversized, or malformed keys are ignored.
+                            local session_header = {{ default "x-session-id" $s.header | mustToRawJson }}
+                            local session_id
+                            if headers:getNumValues(session_header) == 1 then
+                              local value = headers:get(session_header)
+                              if value and #value <= 128 and value:match("^[A-Za-z0-9_.%-]+$") then
+                                session_id = value
+                              end
+                            end
+                            headers:remove(session_header)
+{{- end }}
                             local remove = {}
                             for key, _ in pairs(headers) do
                               if key:match("^x%-gateway%-") or key:match("^x%-llm%-d%-") or
@@ -157,6 +172,11 @@ static_resources:
                               [":method"]="POST", [":path"]=path, [":authority"]="scheduler",
                               ["content-type"]="application/json"
                             }
+{{- if $session }}
+                            if session_id then
+                              request[session_header] = session_id
+                            end
+{{- end }}
                             if queue then
                               request["x-inference-tier"] = tier
                               request["x-llm-d-inference-fairness-id"] = identity

@@ -207,6 +207,89 @@ class ChartTests(unittest.TestCase):
                         self.assertEqual([c["name"] for c in qos["classes"]], ["high", "middle", "low"])
         self.assertNotEqual(templates[True], templates[False])
 
+    def test_session_affinity(self):
+        def get_settings(*args):
+            resources = {(d["kind"], d["metadata"]["name"]): d for d in render(*args)}
+            envoy = resources["ConfigMap", "deepseek"]["data"]
+            cfg = yaml.safe_load(resources["ConfigMap", "deepseek-epp"]["data"]["plugins.yaml"])
+            route = yaml.safe_load(envoy["routes.yaml"])["resources"][0]["virtual_hosts"][0]["routes"][0]
+            filters = yaml.safe_load(envoy["envoy.yaml"])["static_resources"]["listeners"][0]
+            filters = filters["filter_chains"][0]["filters"][0]["typed_config"]["http_filters"]
+            script = filters[-2]["typed_config"]["default_source_code"]["inline_string"]
+            templates = {kind: resource["spec"]["template"] for (kind, _), resource in resources.items()
+                         if kind in ("StatefulSet", "Deployment")}
+            return cfg, route, script, templates
+
+        disabled, _, lua, before = get_settings("routing.strategy=weighted")
+        self.assertFalse(any(p["type"].startswith("session-affinity") for p in disabled["plugins"]))
+        self.assertNotIn("session_header", lua)
+        header = "routing.session_affinity.header"
+        weight = "routing.weights.session_affinity"
+        self.assertEqual(before, get_settings("routing.strategy=weighted",
+                                             header + "=x-app-session-key")[3])
+        for strategy in ("least_request", "round_robin", "running_requests", "waiting_requests",
+                         "kv_cache", "context_length"):
+            for queue in ("true", "false"):
+                with self.subTest(ignored_strategy=strategy, queue=queue):
+                    args = ("routing.strategy=" + strategy, "routing.priority_queue.enabled=" + queue)
+                    self.assertEqual(get_settings(*args), get_settings(*args, weight + "=12",
+                                                                       header + "=x-app-session-key"))
+
+        for queue in ("true", "false"):
+            with self.subTest(queue=queue):
+                cfg, route, lua, _ = get_settings("routing.strategy=weighted",
+                    "routing.priority_queue.enabled=" + queue, header + "=x-app-session-key",
+                    weight + "=12", "routing.weights.kv_cache=5")
+                plugin = "session-affinity-scorer"
+                self.assertEqual([p for p in cfg["plugins"] if p["type"].startswith("session-affinity")], [{
+                    "type": plugin, "parameters": {"strategy": "session_id",
+                        "sessionIdConfig": {"sources": [{"header": "x-app-session-key"}],
+                            "evictionTtlSeconds": 300, "evictionSweepSeconds": 10}}}])
+                profile = cfg["schedulingProfiles"][0]["plugins"]
+                self.assertEqual(profile, [
+                    {"pluginRef": "context-length-aware", "weight": 8},
+                    {"pluginRef": plugin, "weight": 12},
+                    {"pluginRef": "running-requests-size-scorer", "weight": 4},
+                    {"pluginRef": "kv-cache-utilization-scorer", "weight": 5},
+                    {"pluginRef": "max-score-picker"},
+                ])
+                policy = route["metadata"]["filter_metadata"]["envoy.filters.http.lua"]
+                self.assertTrue(policy["schedule"])
+                self.assertTrue(policy["override"])
+                self.assertEqual(policy["queue"], queue == "true")
+                self.assertIn('local session_header = "x-app-session-key"', lua)
+                self.assertIn("headers:remove(session_header)", lua)
+                self.assertIn("request[session_header] = session_id", lua)
+
+        def updated(*args):
+            return get_settings("routing.strategy=weighted", *args)[3]
+
+        initial = updated(weight + "=1")
+        self.assertNotEqual(before["StatefulSet"], initial["StatefulSet"])
+        self.assertNotEqual(before["Deployment"], initial["Deployment"])
+        self.assertEqual(initial, updated(weight + "=16"))
+        other = updated(weight + "=1", header + "=x-app-session-id")
+        self.assertNotEqual(initial["StatefulSet"], other["StatefulSet"])
+        self.assertNotEqual(initial["Deployment"], other["Deployment"])
+
+    def test_session_affinity_invalid(self):
+        prefix = "routing.session_affinity."
+        weight = "routing.weights.session_affinity"
+        for value in ("0", "-1", "101", "1.5", "bad"):
+            render("routing.strategy=weighted", weight + "=" + value, invalid=True)
+        common = ("routing.strategy=weighted", weight + "=1")
+        for setting in ("enabled=true", "trusted_ingress=true", "mode=filter", "mode=scorer",
+                        "header=authorization", "header=x-api-key",
+                        "header=x-auth-session-id", "header=x-envoy-session-id",
+                        "header=x-llm-d-session-id", "header=x-gateway-session-key",
+                        "header=X-SESSION-ID", "header=x-session-id" + "a" * 64,
+                        "ttl_seconds=300", "sweep_seconds=10", "weight=1"):
+            with self.subTest(setting=setting):
+                render(*common, prefix + setting, invalid=True)
+        for identity in ("api_key_header", "user_id_header", "logical_request_id_headers",
+                         "extra_request_headers"):
+            render(*common, f"observer.{identity}[0]=X-Session-Id", invalid=True)
+
     def test_update_boundaries(self):
         def templates(*args):
             docs = render("auth.enabled=true", "routing.strategy=weighted",

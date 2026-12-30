@@ -163,7 +163,11 @@ routing:
   strategy: least_request
   context_length:
     label: llm-d.ai/context-length-range
+  session_affinity:
+    # 仅使用可信认证入口生成、租户隔离且不含凭据的专用会话键。
+    header: x-session-id
   weights:
+    # session_affinity: 1  # 仅 weighted 使用，省略时不启用会话亲和
     running_requests: 4
     # waiting_requests: 6  # 仅 weighted 使用，省略时不参与评分
     context_length: 8

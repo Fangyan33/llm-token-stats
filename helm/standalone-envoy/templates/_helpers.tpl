@@ -25,3 +25,17 @@
 user_id_header: {{ .Values.observer.user_id_header | mustToJson }}
 api_key_header: {{ .Values.observer.api_key_header | mustToJson }}
 {{- end -}}
+
+{{- define "pool.validateSessionAffinity" -}}
+{{- if and (eq .Values.routing.strategy "weighted") (hasKey .Values.routing.weights "session_affinity") -}}
+  {{- $s := .Values.routing.session_affinity | default dict -}}
+  {{- $header := default "x-session-id" $s.header -}}
+  {{- $reserved := concat .Values.observer.api_key_header .Values.observer.user_id_header .Values.observer.logical_request_id_headers .Values.observer.extra_request_headers -}}
+  {{- range $name := $reserved -}}
+    {{- if eq (lower $name) $header }}{{ fail "routing.session_affinity.header 必须是独立的非凭据、非身份或采集请求头" }}{{ end -}}
+  {{- end -}}
+  {{- range $prefix := list "x-envoy-" "x-gateway-" "x-llm-d-" "x-prefiller-" "x-kv-cache-" "x-auth-" -}}
+    {{- if hasPrefix $prefix $header }}{{ fail "routing.session_affinity.header 不能使用保留的请求头前缀" }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}

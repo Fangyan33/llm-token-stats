@@ -178,6 +178,7 @@ class ChartTests(unittest.TestCase):
                         template = resources[kind, name]["spec"]["template"]
                         self.assertEqual(template, templates.setdefault(key, template))
                     self.assertIn("--watch-config-file", template["spec"]["containers"][0]["args"])
+                    self.assertIn("--v=4", template["spec"]["containers"][0]["args"])
                     for name, port in (("observer", 9090), ("counter-service", 8081)):
                         endpoint = clusters[name]["load_assignment"]["endpoints"][0]["lb_endpoints"][0]
                         self.assertEqual(endpoint["endpoint"]["address"]["socket_address"],
@@ -197,6 +198,8 @@ class ChartTests(unittest.TestCase):
                     self.assertEqual("flowControl" in cfg, queue)
                     self.assertEqual("qos-contract" in plugins, queue)
                     if queue:
+                        detector = next(p for p in cfg["plugins"] if p["type"] == "utilization-detector")
+                        self.assertEqual(detector["parameters"]["metricsStalenessThreshold"], "1500ms")
                         bands = cfg["flowControl"]["priorityBands"]
                         self.assertEqual([b["priority"] for b in bands], [100, 0, -10])
                         qos = next(p["parameters"] for p in cfg["plugins"] if p["type"] == "qos-contract")

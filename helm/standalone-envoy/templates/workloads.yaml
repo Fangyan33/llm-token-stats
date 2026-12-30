@@ -125,6 +125,7 @@ spec:
           args:
             - --config-file=/config/plugins.yaml
             - --watch-config-file
+            - --v={{ $v.epp.log_level }}
             - --grpc-port=9002
             - --grpc-health-port=9003
             - --secure-serving=false

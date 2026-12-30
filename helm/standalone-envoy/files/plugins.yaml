@@ -47,6 +47,8 @@ plugins:
   - type: utilization-detector
     parameters:
       queueDepthThreshold: {{ $q.queue_depth_threshold }}
+      # 容许三个 500ms 采集周期
+      metricsStalenessThreshold: 1500ms
       kvCacheUtilThreshold: {{ $q.kv_cache_threshold }}
   - type: round-robin-fairness-policy
   - type: fcfs-ordering-policy

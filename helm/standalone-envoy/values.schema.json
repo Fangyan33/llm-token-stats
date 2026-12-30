@@ -297,6 +297,7 @@
         "resources"
       ],
       "properties": {
+        "log_level": {"type": "integer", "minimum": 0, "maximum": 5},
         "image": {
           "$ref": "#/definitions/image"
         },

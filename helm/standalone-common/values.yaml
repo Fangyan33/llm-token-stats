@@ -1,6 +1,8 @@
 redis:
   host: rate-limiter-redis
   port: 6379
+  # Redis ACL 用户名，留空使用默认用户
+  username: ""
   # 无密码时留空
   password: ""
 

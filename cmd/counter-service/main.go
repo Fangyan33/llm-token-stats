@@ -43,6 +43,7 @@ func main() {
 
 	client := redis.NewLazyClient(redis.Config{
 		Addr:      redisAddr,
+		Username:  os.Getenv("REDIS_USERNAME"),
 		Password:  redisPassword,
 		DB:        0,
 		KeyPrefix: keyPrefix,

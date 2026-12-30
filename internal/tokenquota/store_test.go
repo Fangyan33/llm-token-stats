@@ -155,3 +155,22 @@ func TestWrongTypesAndNoOldLedger(t *testing.T) {
 	memory.Del(s.ruleKey(id))
 	require.True(t, errors.Is(s.Reset(ctx, rule.Service, rule.APIKeyHash, ""), ErrNotFound))
 }
+
+func TestOpenFromEnvRedisAuth(t *testing.T) {
+	for _, username := range []string{"", "gateway"} {
+		t.Run("username="+username, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			if username == "" {
+				server.RequireAuth("synthetic")
+			} else {
+				server.RequireUserAuth(username, "synthetic")
+			}
+			t.Setenv("TOKEN_QUOTA_REDIS_ADDR", server.Addr())
+			t.Setenv("REDIS_USERNAME", username)
+			t.Setenv("REDIS_PASSWORD", "synthetic")
+			store, closeStore := OpenFromEnv()
+			t.Cleanup(closeStore)
+			require.NoError(t, store.client.Ping(t.Context()).Err())
+		})
+	}
+}

@@ -94,6 +94,12 @@
         configMapKeyRef:
           name: llm-token-stats-common
           key: REDIS_ADDR
+    - name: REDIS_USERNAME
+      valueFrom:
+        secretKeyRef:
+          name: llm-token-stats-common-credentials
+          key: REDIS_USERNAME
+          optional: true
     - name: REDIS_PASSWORD
       valueFrom:
         secretKeyRef:

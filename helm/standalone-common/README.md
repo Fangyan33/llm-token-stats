@@ -2,7 +2,7 @@
 
 每个命名空间安装一次。先部署 Redis、Doris 并初始化表，参考[独立部署手册](../../docs/standalone-deployment.md)。本 Chart 管理客户端连接信息及 Discovery 权限。Redis 服务端使用的密码须与下方提供的密码一致。
 
-在仓库根目录执行。凭据文件只包含值，不带末尾换行。无密码 Redis 可省略 redis.password。DSN 是包含库名的完整 MySQL DSN，库名必须与 doris.database 相同，SQL 和 Stream Load 共用其中的凭据。默认 Stream Load 地址是单机版 BE，外部部署可指定 FE HTTP 地址。
+在仓库根目录执行。凭据文件只包含值，不带末尾换行。无密码 Redis 可省略 `redis.password`。DSN 是包含库名的完整 MySQL DSN，库名必须与 doris.database 相同，SQL 和 Stream Load 共用其中的凭据。默认 Stream Load 地址是单机版 BE，外部部署可指定 FE HTTP 地址。
 
 ```sh
 helm upgrade --install common helm/standalone-common -n ai --create-namespace \
@@ -13,9 +13,17 @@ helm upgrade --install common helm/standalone-common -n ai --create-namespace \
 ```
 
 - 固定使用 ServiceAccount、Role、RoleBinding `llm-token-stats-discovery`，允许 list/watch 本命名空间所有 Pod 和 ConfigMap。仅 Discovery 挂载令牌，按名称监听自己池的成员配置。
-- ConfigMap `llm-token-stats-common` 保存 Redis 地址、Doris HTTP 地址和库名。Secret `llm-token-stats-common-credentials` 保存 Redis 密码和 Doris DSN。Helm release 记录也包含部署时传入的凭据。
+- ConfigMap `llm-token-stats-common` 保存 Redis 地址、Doris HTTP 地址和库名。Secret `llm-token-stats-common-credentials` 保存 Redis 用户名、密码和 Doris DSN。Helm release 记录也包含部署时传入的凭据。
 - 安装后按[推理池手册](../standalone-envoy/README.md)创建各池。更新公共配置或凭据后逐池排空待投递记录并执行 `kubectl -n ai rollout restart statefulset/deepseek` 和 `kubectl -n ai rollout status statefulset/deepseek`。EPP 无需重启。
 - 所有依赖此 Chart 的池卸载后，才可执行 `helm uninstall common -n ai`。
+
+## Redis ACL 用户名
+
+使用自定义 ACL 用户时，在上述命令中加入 `--set-string redis.username=llm-gateway`，并通过 `redis.password` 提供该用户的密码。省略用户名或设为 `""` 时使用 Redis 默认用户。Chart 只配置客户端，需提前在 Redis 创建账号并授权。
+
+首次启用时，先升级公共 Chart，再逐池使用新版推理池 Chart 和包含此功能的 Counter Service、Observer 镜像。两个容器都从公共 Secret 读取 `REDIS_USERNAME` 和 `REDIS_PASSWORD`，兼容缺少用户名键的旧 Secret。
+
+Kafka 模式下，发行包中的 Consumer 单独部署。启用 Token 配额补扣时，使用新版 Consumer 镜像，并在其 Deployment 中将 `TOKEN_QUOTA_REDIS_ADDR` 指向同一 Redis，将 `REDIS_USERNAME` 和 `REDIS_PASSWORD` 通过 `secretKeyRef` 引用公共 Secret 的同名键。
 
 ## 共享 Kafka 地址和 Topic
 

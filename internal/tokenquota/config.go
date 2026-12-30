@@ -15,6 +15,12 @@ func OpenFromEnv() (*Store, func()) {
 	if prefix == "" {
 		prefix = "rl:"
 	}
-	client := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("REDIS_PASSWORD"), ContextTimeoutEnabled: true, MaxRetries: -1})
+	client := redis.NewClient(&redis.Options{
+		Addr:                  addr,
+		Username:              os.Getenv("REDIS_USERNAME"),
+		Password:              os.Getenv("REDIS_PASSWORD"),
+		ContextTimeoutEnabled: true,
+		MaxRetries:            -1,
+	})
 	return NewStore(client, prefix), func() { _ = client.Close() }
 }

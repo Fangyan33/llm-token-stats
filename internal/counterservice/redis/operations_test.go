@@ -213,3 +213,13 @@ func TestRelease_Idempotent(t *testing.T) {
 	assert.False(t, r2.Released)
 	assert.Equal(t, "lease_not_found", r2.Reason)
 }
+
+func TestNewClientACLUsername(t *testing.T) {
+	server := miniredis.RunT(t)
+	server.RequireUserAuth("gateway", "synthetic")
+	client, err := redis.NewClient(redis.Config{
+		Addr: server.Addr(), Username: "gateway", Password: "synthetic",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+}

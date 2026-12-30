@@ -364,6 +364,9 @@ class ChartTests(unittest.TestCase):
         for container, key in zip(gateway["containers"][1:], ("TOKEN_QUOTA_REDIS_ADDR", "REDIS_ADDR")):
             self.assertIn({"name": key, "valueFrom": {"configMapKeyRef": {
                 "name": "llm-token-stats-common", "key": "REDIS_ADDR"}}}, container["env"])
+            self.assertIn({"name": "REDIS_USERNAME", "valueFrom": {"secretKeyRef": {
+                "name": "llm-token-stats-common-credentials", "key": "REDIS_USERNAME",
+                "optional": True}}}, container["env"])
         epp = resources["Deployment", "deepseek-epp"]["spec"]["template"]["spec"]
         self.assertEqual(epp["serviceAccountName"], gateway["serviceAccountName"])
         self.assertEqual(epp["containers"][1]["name"], "discovery")
@@ -371,7 +374,10 @@ class ChartTests(unittest.TestCase):
     def test_common(self):
         common = CHART.parent / "standalone-common"
         render(chart=common, invalid=True)
-        docs = render("redis.host=shared", "redis.port=6380", "redis.password=synthetic",
+        defaults = render("doris.dsn=synthetic", chart=common)
+        secret = next(d["data"] for d in defaults if d["kind"] == "Secret")
+        self.assertEqual(secret["REDIS_USERNAME"], "")
+        docs = render("redis.username=synthetic-user", "redis.host=shared", "redis.port=6380", "redis.password=synthetic",
                       "doris.dsn=test@tcp(db:9030)/metering", chart=common)
         by_kind = {d["kind"]: d for d in docs}
         self.assertEqual(len(docs), 5)
@@ -381,6 +387,7 @@ class ChartTests(unittest.TestCase):
                          by_kind["ServiceAccount"]["metadata"]["name"])
         self.assertEqual(by_kind["ConfigMap"]["data"]["REDIS_ADDR"], "shared:6380")
         self.assertNotIn("synthetic", str(by_kind["ConfigMap"]))
+        self.assertEqual(base64.b64decode(by_kind["Secret"]["data"]["REDIS_USERNAME"]), b"synthetic-user")
         self.assertEqual(base64.b64decode(by_kind["Secret"]["data"]["REDIS_PASSWORD"]), b"synthetic")
 
     def test_shared_kafka(self):

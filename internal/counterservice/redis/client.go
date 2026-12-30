@@ -19,6 +19,7 @@ var (
 // Config Redis 连接配置
 type Config struct {
 	Addr         string        `json:"addr" yaml:"addr"`
+	Username     string        `json:"username" yaml:"username"`
 	Password     string        `json:"password" yaml:"password"`
 	DB           int           `json:"db" yaml:"db"`
 	PoolSize     int           `json:"pool_size" yaml:"pool_size"`
@@ -54,6 +55,7 @@ func NewClient(cfg Config) (*Client, error) {
 func NewLazyClient(cfg Config) *Client {
 	opts := &redis.Options{
 		Addr:                  cfg.Addr,
+		Username:              cfg.Username,
 		Password:              cfg.Password,
 		DB:                    cfg.DB,
 		PoolSize:              cfg.PoolSize,

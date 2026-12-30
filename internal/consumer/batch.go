@@ -107,8 +107,8 @@ func FreezeIngest(ctx context.Context, rs []IngestRecord, source string, c confi
 			b.Rejected = append(b.Rejected, row)
 			continue
 		}
-		// The quota envelope travels through the spool and Kafka. Doris receives
-		// the existing statistical event and computes its hash from that event.
+		// Legacy spool and Kafka events may carry quota details. Exclude them
+		// from both the Doris payload and its hash.
 		statistical := *e
 		statistical.QuotaCharge = nil
 		canonical, _ := events.Canonical(&statistical)

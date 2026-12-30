@@ -335,7 +335,7 @@ curl --fail-with-body -X POST http://localhost:8080/token-quota/reset \
   -d '{"service":"default/vllm-mock","api_key_hash":"e6f0002fd8921ae800f47c1f3ec7e4d3f66e04b2d509946d002247efba747b8a"}'
 ```
 
-两种操作成功均返回 `200 {"status":"ok"}`。重置保留规则、扣减去重记录和 Doris 统计。已入账事件重放时不会再次扣减，重置前发出但尚未入账的请求仍会扣减。重置与扣减同时发生时，以 Redis 实际执行顺序为准。
+两种操作成功均返回 `200 {"status":"ok"}`。重置保留规则、扣减去重记录和 Doris 统计。统计事件重放不影响额度。重置前发出的请求仍可能在重置后由 Observer 实时扣减。重置与扣减同时发生时，以 Redis 实际执行顺序为准。
 
 #### DELETE /token-quota 删除规则
 
@@ -361,7 +361,7 @@ curl --fail-with-body -X DELETE 'http://localhost:8080/token-quota?service=defau
 
 `token_quota.enabled` 默认关闭。升级时先更新 Counter Service 和结算组件，再更新网关插件，最后显式开启 Token 检查。并发调用协议保持不变，管理脚本须使用新路径和摘要字段。旧账本数据不会迁移到 `rl:tq:v2:{tq}:`。
 
-沿用现有 Doris schema。给 Observer 设置 `TOKEN_QUOTA_REDIS_ADDR`，通过 Secret 注入 `REDIS_PASSWORD`。Counter Service 和 Observer 应连接同一 Redis，使用相同的 `REDIS_KEY_PREFIX`（默认 `rl:`）和 `KUBERNETES_CLUSTER_DOMAIN`（默认 `cluster.local`）。Kafka 模式下，Consumer 也要配置相同的 Redis 环境变量，以便在 Doris 批次确认后补扣。补扣失败由写入端的 `metering_quota_makeup_failures_total` 计数。
+沿用现有 Doris schema。给 Observer 设置 `TOKEN_QUOTA_REDIS_ADDR`，通过 Secret 注入 `REDIS_PASSWORD`。Counter Service 和 Observer 应连接同一 Redis，使用相同的 `REDIS_KEY_PREFIX`（默认 `rl:`）和 `KUBERNETES_CLUSTER_DOMAIN`（默认 `cluster.local`）。Kafka Consumer 无需 Redis 配置。Observer 通过 `metering_quota_realtime_queue_dropped_total` 记录队列丢弃，通过 `metering_quota_realtime_debit_failures_total` 记录结算失败。
 
 空 Redis 可直接创建规则。旧的账本就绪标记会被忽略，无需删除。
 
@@ -398,6 +398,6 @@ user_id_header:
 | 无有效 Key、目标无法识别、未命中规则或有余额 | 继续执行并发检查 |
 | 宿主读取异常、依赖故障、超时、非 200 或无效决策 | 跳过本次 Token 检查，继续执行并发检查 |
 
-Observer 按模型服务上报的输入和输出 Token 之和结算，两项都必须有效，0 有效。缺项或用量冲突时跳过扣减，请求估算值不参与结算。结算和补扣使用最新规则，按原请求开始时间定位窗口。规则不存在、已禁用或没有覆盖请求开始时间时不扣。实时扣减和 Doris 写入后的补扣共用 Redis 去重记录。
+Observer 按模型服务上报的输入和输出 Token 之和结算，两项都必须有效，0 有效。缺项或用量冲突时跳过扣减，请求估算值不参与结算。实时结算使用最新规则，按原请求开始时间定位窗口。规则不存在、已禁用或没有覆盖请求开始时间时不扣。Redis 按观察 ID 去重。Doris 入库和历史事件重放不会触发结算，实时扣减失败可能导致已用额度偏低。
 
 更多细节见[结算与恢复](spec/user-token-quota.md#结算与恢复)和[双策略验收场景](spec/plan/user-token-quota.md#并发兼容验收)。

@@ -438,6 +438,8 @@ Kubernetes 各组还会检查本轮依赖 Pod 就绪且未重启，并比对既�
 
 ## 双插件共存
 
+两种投递模式均检查 Observer 实时扣减。Kafka 模式下 Consumer 无需 Redis 凭据。运行 `go test -race ./internal/observation ./internal/quotaingest ./internal/consumer ./internal/producer` 检查单次提交、失败指标及历史消息兼容性。
+
 双插件测试在 IPv4 单栈 kind 环境对 Counter Service 使用 `V4_ONLY`，避免上游 DNS 返回的无效 AAAA 地址。测试网关使用 `ndots:4`，优先按完整名称解析 `service.namespace.svc.cluster.local`。若缺身份请求持续返回 200，先核对 Envoy 管理接口 `clusters` 中 `rate-limiter-counter-service` 的实际地址与 Service ClusterIP，再检查远程 Wasm 下载和配额决策。
 
 共存脚本在热应用前为配置和 HTTP 过滤器分配同一个新 ECDS 订阅名，避免恢复旧订阅。排查热更新时，应同时核对订阅名、Pod 重启次数和上一实例的日志。详见[双插件对照记录](verification/stream-usage-injection.md#订阅与策略隔离后的完整回归)。

@@ -9,7 +9,7 @@ import (
 )
 
 func (o *observation) freezeQuotaUsage() {
-	if o.quotaIdentity == nil || o.quotaIdentity.Service == "" || o.quotaCharge != nil {
+	if o.quotaIdentity == nil || o.quotaIdentity.Service == "" {
 		return
 	}
 	usage := o.p.Usage
@@ -26,7 +26,8 @@ func (o *observation) freezeQuotaUsage() {
 	}
 	c := *o.quotaIdentity
 	c.Input, c.Output = input, output
-	o.quotaCharge = &c
+	// Consume the identity once, even when the realtime queue is full.
+	o.quotaIdentity = nil
 	select {
 	case o.s.QuotaQueue <- quota.Submission{ID: o.e.ObservationID, StartedMS: o.e.RequestStartedAtMs, Charge: c}:
 	default:

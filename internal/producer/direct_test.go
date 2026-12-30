@@ -167,7 +167,7 @@ func (quotaReceiptStore) Evidence(context.Context, []string) ([]consumer.Evidenc
 	return nil, errors.New("confirmed batch must not query Doris again")
 }
 
-func TestDirectQuotaCallbackWaitsForExistingReceipt(t *testing.T) {
+func TestDirectLegacyQuotaEventWaitsForReceipt(t *testing.T) {
 	p := testSpool(t, t.TempDir())
 	p.cfg.SpoolMaxBytes = 1 << 20
 	p.mode = "doris"
@@ -178,11 +178,6 @@ func TestDirectQuotaCallbackWaitsForExistingReceipt(t *testing.T) {
 	}
 	p.directResults = make(chan *directBatch)
 	p.directSettled = make(chan struct{})
-	confirmed := make(chan *events.Event, 1)
-	p.onDorisConfirmed = func(batch []*events.Event) {
-		confirmed <- batch[0]
-	}
-
 	record := directFixture(t, time.Now())
 	var event events.Event
 	if err := json.Unmarshal(record.Value, &event); err != nil {
@@ -212,19 +207,11 @@ func TestDirectQuotaCallbackWaitsForExistingReceipt(t *testing.T) {
 		t.Fatal("receipt was not checked")
 	}
 	select {
-	case <-confirmed:
-		t.Fatal("quota callback ran before the receipt was confirmed")
+	case <-p.directResults:
+		t.Fatal("spool reclaimed before receipt confirmation")
 	default:
 	}
 	close(store.release)
-	select {
-	case got := <-confirmed:
-		if got.ObservationID != event.ObservationID || got.QuotaCharge == nil || got.QuotaCharge.UserID != "test-user" {
-			t.Fatalf("unexpected callback event: %v", got)
-		}
-	case <-ctx.Done():
-		t.Fatal("confirmed batch did not invoke the quota callback")
-	}
 	select {
 	case <-p.directResults:
 	case <-ctx.Done():

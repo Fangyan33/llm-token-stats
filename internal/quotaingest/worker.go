@@ -2,15 +2,16 @@ package quotaingest
 
 import (
 	"context"
-	"github.com/Fangyan33/llm-token-stats/internal/events"
-	"github.com/Fangyan33/llm-token-stats/internal/health"
-	"github.com/Fangyan33/llm-token-stats/internal/tokenquota"
 	"time"
 
+	"github.com/Fangyan33/llm-token-stats/internal/health"
 	"github.com/Fangyan33/llm-token-stats/internal/logging"
+	"github.com/Fangyan33/llm-token-stats/internal/tokenquota"
 )
 
-func RunRealtime(ctx context.Context, s *tokenquota.Store, jobs <-chan tokenquota.Submission) {
+func RunRealtime(ctx context.Context, s *tokenquota.Store, jobs <-chan tokenquota.Submission, state *health.State) {
+	const failure = "quota_realtime_debit_failures"
+	state.AddCount(failure, 0)
 	for {
 		select {
 		case <-ctx.Done():
@@ -20,42 +21,8 @@ func RunRealtime(ctx context.Context, s *tokenquota.Store, jobs <-chan tokenquot
 			status, err := s.Settle(request, job)
 			cancel()
 			if err != nil || (status != "no_rule" && status != "applied" && status != "already_applied") {
+				state.Count(failure)
 				logging.Failure("quota_realtime_debit_failed", "quota_realtime", err, "result", status)
-			}
-		}
-	}
-}
-
-const makeupFailure = "quota_makeup_failures"
-
-// ConfirmedBatch copies only the quota envelope into the bounded in-memory queue.
-func ConfirmedBatch(state *health.State, jobs chan<- tokenquota.Submission) func([]*events.Event) {
-	state.AddCount(makeupFailure, 0)
-	return func(batch []*events.Event) {
-		for _, event := range batch {
-			if event.QuotaCharge == nil {
-				continue
-			}
-			select {
-			case jobs <- tokenquota.Submission{ID: event.ObservationID, StartedMS: event.RequestStartedAtMs, Charge: *event.QuotaCharge}:
-			default:
-				state.Count(makeupFailure)
-			}
-		}
-	}
-}
-
-func RunMakeup(ctx context.Context, s *tokenquota.Store, jobs <-chan tokenquota.Submission, state *health.State) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case job := <-jobs:
-			request, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-			status, err := s.Settle(request, job)
-			cancel()
-			if err != nil || (status != "no_rule" && status != "applied" && status != "already_applied") {
-				state.Count(makeupFailure)
 			}
 		}
 	}

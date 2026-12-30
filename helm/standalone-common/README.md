@@ -23,7 +23,7 @@ helm upgrade --install common helm/standalone-common -n ai --create-namespace \
 
 首次启用时，先升级公共 Chart，再逐池使用新版推理池 Chart 和包含此功能的 Counter Service、Observer 镜像。两个容器都从公共 Secret 读取 `REDIS_USERNAME` 和 `REDIS_PASSWORD`，兼容缺少用户名键的旧 Secret。
 
-Kafka 模式下，发行包中的 Consumer 单独部署。启用 Token 配额补扣时，使用新版 Consumer 镜像，并在其 Deployment 中将 `TOKEN_QUOTA_REDIS_ADDR` 指向同一 Redis，将 `REDIS_USERNAME` 和 `REDIS_PASSWORD` 通过 `secretKeyRef` 引用公共 Secret 的同名键。
+Kafka 模式下，发行包中的 Consumer 单独部署，无需 Redis 配置。启用 Token 配额时，Observer 和 Counter Service 连接同一 Redis。升级时先更新 Consumer，再更新 Observer。
 
 ## 共享 Kafka 地址和 Topic
 

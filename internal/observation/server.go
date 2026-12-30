@@ -115,7 +115,6 @@ func (s *Server) newID() (string, error) {
 
 type observation struct {
 	quotaIdentity     *q.Charge
-	quotaCharge       *q.Charge
 	s                 *Server
 	capture           uint64
 	e                 *events.Event
@@ -343,7 +342,6 @@ func (o *observation) finalize() {
 	}
 	p.Finalize()
 	o.freezeQuotaUsage()
-	e.QuotaCharge = o.quotaCharge
 	if reason != "finalized" {
 		// ACK reasons and Kafka anomaly codes are separate closed enums.
 		if reason == "resource_limit" {

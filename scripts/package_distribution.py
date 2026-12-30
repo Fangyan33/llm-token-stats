@@ -264,13 +264,14 @@ def applications(args, images):
                 {'name': key, 'valueFrom': {'configMapKeyRef': {
                     'name': 'llm-token-stats-common', 'key': key, 'optional': True}}}
                 for key in ('KAFKA_BOOTSTRAP_SERVERS', 'KAFKA_TOPIC'))
-        container.setdefault('env', []).extend([
-            {'name': 'LOG_LEVEL', 'value': 'info'},
-            {'name': 'TOKEN_QUOTA_REDIS_ADDR',
-             'value': f'{redis_service}.{limiter_namespace}.svc.cluster.local:6379'},
-            {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
-                'name': redis_secret, 'key': 'redis-password', 'optional': True}}},
-        ])
+        container.setdefault('env', []).append({'name': 'LOG_LEVEL', 'value': 'info'})
+        if name == 'observer':
+            container['env'].extend([
+                {'name': 'TOKEN_QUOTA_REDIS_ADDR',
+                 'value': f'{redis_service}.{limiter_namespace}.svc.cluster.local:6379'},
+                {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
+                    'name': redis_secret, 'key': 'redis-password', 'optional': True}}},
+            ])
         template = pod_spec([container], volumes=[{'name': 'config', 'configMap': {'name': app}}])
         template['metadata']['labels'] = {'app': app}
         resources.append(resource('Deployment', app, args.namespace, spec={

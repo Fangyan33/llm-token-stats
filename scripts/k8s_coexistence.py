@@ -416,7 +416,7 @@ def checks(h):
     require(rule == {**quota_identity, 'enabled': True, 'periods': [{'max_tokens': 14}]}, rule)
     require(quota_management('POST', '/reset', {**quota_identity, 'user_id': 'alice'}) == {'status': 'ok'},
             '用户用量重置失败')
-    require(applied('alice', 0), '已入账的用量在重置后被补扣恢复')
+    require(applied('alice', 0), '重置后已用量应保持为零')
     reset_cases = [traffic(pods[0], 200, observed=True, user='alice')]
     wait_for('重置后新请求继续入账', applied, 60)
     reset_cases.append(traffic(pods[1], 429, observed=True, user='alice'))
@@ -490,13 +490,6 @@ def quota_management_checks(h, observer, limiter, scale, rollout, traffic,
     ns = h.namespace
     results['scope'] = 'quota-management-only'
     scale('deployment/' + GATEWAY, 0, GATEWAY)
-    env = [{'name': 'TOKEN_QUOTA_REDIS_ADDR', 'value': REDIS + ':6379'},
-           {'name': 'REDIS_PASSWORD', 'valueFrom': {'secretKeyRef': {
-               'name': REDIS + '-secret', 'key': 'redis-password'}}}]
-    if h.args.observer_output_mode == 'kafka':
-        h.kubectl('-n', ns, 'patch', 'deployment', 'llm-token-stats-consumer', '-p', json.dumps({
-            'spec': {'template': {'spec': {'containers': [{'name': 'consumer', 'env': env}]}}}}))
-        rollout('deployment/llm-token-stats-consumer')
     identity = {'service': f'{ns}/{FIXTURE}', 'api_key_hash': hashlib.sha256(h.credential.encode()).hexdigest()}
     query = '?' + urllib.parse.urlencode(identity)
 

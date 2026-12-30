@@ -162,6 +162,10 @@ class DistributionTests(unittest.TestCase):
                     for workload in workloads:
                         container = workload['spec']['template']['spec']['containers'][0]
                         env = {entry['name']: entry for entry in container['env']}
+                        if container['name'] == 'consumer':
+                            self.assertNotIn('TOKEN_QUOTA_REDIS_ADDR', env)
+                            self.assertNotIn('REDIS_PASSWORD', env)
+                            continue
                         service = 'redis-service' if legacy else 'rate-limiter-redis'
                         secret = 'redis-secret' if legacy else 'rate-limiter-redis-secret'
                         self.assertEqual(env['TOKEN_QUOTA_REDIS_ADDR']['value'],

@@ -108,12 +108,7 @@ func run() error {
 	}
 	ledger, closeLedger := tokenquota.OpenFromEnv()
 	defer closeLedger()
-	var makeup chan tokenquota.Submission
-	if ledger != nil {
-		makeup = make(chan tokenquota.Submission, 256)
-		go quotaingest.RunMakeup(ctx, ledger, makeup, h)
-	}
-	p, err := producer.NewObserver(context.WithoutCancel(ctx), c, h, func() { logging.Error("producer_shutdown_timeout", nil); logging.Shutdown(); os.Exit(2) }, store, quotaingest.ConfirmedBatch(h, makeup))
+	p, err := producer.NewObserver(context.WithoutCancel(ctx), c, h, func() { logging.Error("producer_shutdown_timeout", nil); logging.Shutdown(); os.Exit(2) }, store)
 	if err != nil {
 		return logging.WithCause("producer_initialization_failed", err)
 	}
@@ -130,7 +125,7 @@ func run() error {
 		queue := make(chan tokenquota.Submission, 256)
 		observer.QuotaQueue = queue
 		for range 2 {
-			go quotaingest.RunRealtime(ctx, ledger, queue)
+			go quotaingest.RunRealtime(ctx, ledger, queue, h)
 		}
 	}
 	pb.RegisterObservationServiceServer(server, observer)

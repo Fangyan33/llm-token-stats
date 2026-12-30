@@ -60,6 +60,8 @@
   ],
   "properties": {
     "quota_charge": {
+      "deprecated": true,
+      "description": "仅兼容历史投递事件。新事件省略此字段，重放时不参与结算。",
       "type": "object",
       "additionalProperties": false,
       "required": [

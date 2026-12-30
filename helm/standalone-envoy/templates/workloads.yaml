@@ -102,6 +102,17 @@ spec:
         {{- toYaml $v.image_pull_secrets | nindent 8 }}
       nodeSelector:
         {{- toYaml $v.node_selector | nindent 8 }}
+      {{- if and (not $epp) $v.envoy_anti_affinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: {{ $v.envoy_anti_affinity.weight }}
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- toYaml $labels | nindent 20 }}
+      {{- end }}
       tolerations:
         {{- toYaml $v.tolerations | nindent 8 }}
       containers:

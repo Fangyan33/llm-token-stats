@@ -145,6 +145,7 @@
     "routing",
     "resources",
     "node_selector",
+    "envoy_anti_affinity",
     "tolerations",
     "image_pull_secrets",
     "auth"
@@ -517,6 +518,15 @@
     },
     "node_selector": {
       "type": "object"
+    },
+    "envoy_anti_affinity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "weight"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "weight": {"type": "integer", "minimum": 1, "maximum": 100}
+      }
     },
     "tolerations": {
       "type": "array"

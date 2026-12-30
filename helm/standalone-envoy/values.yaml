@@ -176,4 +176,8 @@ routing:
 resources: {}
 image_pull_secrets: []
 node_selector: {}
+# 同一推理池的 Envoy 副本优先分散到不同节点，节点不足时允许同节点部署。
+envoy_anti_affinity:
+  enabled: true
+  weight: 100
 tolerations: []

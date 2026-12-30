@@ -448,6 +448,31 @@ class ChartTests(unittest.TestCase):
             self.assertEqual(cfg["doris"], {"dsn_env": "DORIS_DSN"})
             self.assertNotIn("kafka", cfg)
 
+    def test_envoy_anti_affinity(self):
+        for args, weight in [([], 100), (["envoy_anti_affinity.weight=1"], 1),
+                             (["envoy_anti_affinity.enabled=false"], None)]:
+            docs = render(*args, release="pool-a")
+            pods = {d["kind"]: d["spec"]["template"]["spec"] for d in docs
+                    if d["kind"] in ("StatefulSet", "Deployment")}
+            self.assertNotIn("affinity", pods["Deployment"])
+            if weight is None:
+                self.assertNotIn("affinity", pods["StatefulSet"])
+                continue
+            term = {
+                "topologyKey": "kubernetes.io/hostname",
+                "labelSelector": {"matchLabels": {
+                    "app.kubernetes.io/instance": "pool-a",
+                    "app.kubernetes.io/component": "envoy",
+                }},
+            }
+            self.assertEqual(pods["StatefulSet"]["affinity"], {
+                "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+                    {"weight": weight, "podAffinityTerm": term}
+                ]}
+            })
+        for weight in (0, 101):
+            render(f"envoy_anti_affinity.weight={weight}", invalid=True)
+
     def test_discovery_resources(self):
         defaults = {"requests": {"cpu": "50m", "memory": "64Mi"},
                     "limits": {"cpu": "500m", "memory": "256Mi"}}

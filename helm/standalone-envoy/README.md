@@ -4,6 +4,8 @@
 
 通过 `discovery.resources` 统一设置网关和 EPP Pod 中 `discovery` 与 `init-eds` 容器的资源。每个容器默认请求 50m CPU 和 64Mi 内存，上限为 500m CPU 和 256Mi 内存。
 
+默认开启节点软反亲和，调度器按 `kubernetes.io/hostname` 将同一推理池的 Envoy 副本尽量分散到不同节点。可用节点不足时允许多个副本共用节点。`envoy_anti_affinity.weight` 默认为 100，取值范围为 1–100。设置 `envoy_anti_affinity.enabled=false` 可关闭该规则。
+
 ## 安装
 
 使用 Helm 3。先按[公共 Chart 手册](../standalone-common/README.md)在目标命名空间安装一次共享资源，再为每个推理池安装本 Chart。Helm 部署无需应用发行包的 01_application 清单。

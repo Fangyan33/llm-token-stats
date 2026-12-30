@@ -473,6 +473,35 @@ class ChartTests(unittest.TestCase):
         for weight in (0, 101):
             render(f"envoy_anti_affinity.weight={weight}", invalid=True)
 
+    def test_container_resources(self):
+        paths = {
+            "envoy": "resources",
+            "auth-service": "auth.resources",
+            "observer": "observer.resources",
+            "counter-service": "counter_service.resources",
+            "epp": "epp.resources",
+            "discovery": "discovery.resources",
+        }
+        settings = ["auth.enabled=true"]
+        expected = {}
+        for index, (name, path) in enumerate(paths.items(), start=1):
+            expected[name] = {
+                "requests": {"cpu": f"{index * 50}m", "memory": f"{index * 64}Mi"},
+                "limits": {"cpu": f"{index * 100}m", "memory": f"{index * 128}Mi"},
+            }
+            for group, quantities in expected[name].items():
+                for key, value in quantities.items():
+                    settings.append(f"{path}.{group}.{key}={value}")
+
+        seen = set()
+        for doc in render(*settings):
+            if doc["kind"] in ("StatefulSet", "Deployment"):
+                for container in doc["spec"]["template"]["spec"]["containers"]:
+                    name = container["name"]
+                    self.assertEqual(container["resources"], expected[name], name)
+                    seen.add(name)
+        self.assertEqual(seen, set(paths))
+
     def test_discovery_resources(self):
         defaults = {"requests": {"cpu": "50m", "memory": "64Mi"},
                     "limits": {"cpu": "500m", "memory": "256Mi"}}

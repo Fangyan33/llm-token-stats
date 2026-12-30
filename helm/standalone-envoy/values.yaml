@@ -27,7 +27,9 @@ auth:
     repository: llm-token-stats-auth-simulator
     tag: "1ca672dacbfe"
     pull_policy: IfNotPresent
-  resources: {}
+  resources:
+    requests: {}
+    limits: {}
   timeout_ms: 100
   log_level: info
 # 省略 members 时，默认选择带 sfe-inference-pool=<release 名> 标签的 Pod，端口为 8000。
@@ -134,7 +136,9 @@ counter_service:
     repository: llm-token-stats-counter-service
     tag: "e1a3cad7f2e9"
     pull_policy: IfNotPresent
-  resources: {}
+  resources:
+    requests: {}
+    limits: {}
 discovery:
   resources:
     requests:
@@ -148,7 +152,9 @@ epp:
     repository: ghcr.io/llm-d/llm-d-router-endpoint-picker
     tag: "v1.1.0"
     pull_policy: IfNotPresent
-  resources: {}
+  resources:
+    requests: {}
+    limits: {}
 
 routing:
   # least_request（与独立发行包一致） / round_robin / running_requests / waiting_requests / kv_cache / context_length / weighted
@@ -173,7 +179,12 @@ routing:
       middle: 0
       low: -10
 
-resources: {}
+# Envoy 主容器。各组件均可独立配置 requests 和 limits，空对象表示由集群决定。
+# 示例：requests: {cpu: 250m, memory: 256Mi}
+#       limits: {cpu: "1", memory: 1Gi}
+resources:
+  requests: {}
+  limits: {}
 image_pull_secrets: []
 node_selector: {}
 # 同一推理池的 Envoy 副本优先分散到不同节点，节点不足时允许同节点部署。

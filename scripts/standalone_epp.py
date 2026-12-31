@@ -59,6 +59,7 @@ def plugins():
     configured = [{'type': name} for name, _ in scores]
     configured[0]['parameters'] = {'label': 'llm-d.ai/context-length-range', 'enableFiltering': True}
     configured.extend([
+        {'type': 'utilization-detector', 'parameters': {'metricsStalenessThreshold': '1500ms'}},
         {'type': 'metrics-data-source', 'parameters': {'scheme': 'http', 'path': '/metrics'}},
         {'type': 'core-metrics-extractor'}, {'type': 'max-score-picker'}])
     configured.append({'type': 'file-discovery', 'parameters': {'path': '/eds/endpoints.yaml', 'watchFile': True}})

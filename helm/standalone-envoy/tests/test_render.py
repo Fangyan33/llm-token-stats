@@ -197,9 +197,12 @@ class ChartTests(unittest.TestCase):
                     self.assertEqual(cfg["schedulingProfiles"], [dict(name="default", plugins=expected)])
                     self.assertEqual("flowControl" in cfg, queue)
                     self.assertEqual("qos-contract" in plugins, queue)
+                    detectors = [p["parameters"] for p in cfg["plugins"] if p["type"] == "utilization-detector"]
+                    expected_detector = {"metricsStalenessThreshold": "1500ms"}
                     if queue:
-                        detector = next(p for p in cfg["plugins"] if p["type"] == "utilization-detector")
-                        self.assertEqual(detector["parameters"]["metricsStalenessThreshold"], "1500ms")
+                        expected_detector.update(queueDepthThreshold=5, kvCacheUtilThreshold=0.8)
+                    self.assertEqual(detectors, [expected_detector])
+                    if queue:
                         bands = cfg["flowControl"]["priorityBands"]
                         self.assertEqual([b["priority"] for b in bands], [100, 0, -10])
                         qos = next(p["parameters"] for p in cfg["plugins"] if p["type"] == "qos-contract")

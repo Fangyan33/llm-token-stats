@@ -196,6 +196,8 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(decode_yaml(models['data']['upstreams.yaml'])['pods'][0]['selector'], labels)
         plugins = decode_yaml(config['data']['plugins.yaml'])
         self.assertNotIn('flowControl', plugins)
+        detectors = [p['parameters'] for p in plugins['plugins'] if p['type'] == 'utilization-detector']
+        self.assertEqual(detectors, [{'metricsStalenessThreshold': '1500ms'}])
         self.assertEqual(plugins['dataLayer']['discovery']['endpoints']['pluginRef'], 'file-discovery')
         self.assertEqual([x['pluginRef'] for x in plugins['schedulingProfiles'][0]['plugins']],
                          ['context-length-aware', 'running-requests-size-scorer', 'queue-scorer',

@@ -155,7 +155,7 @@ auth:
 helm upgrade deepseek helm/standalone-envoy -n ai --reuse-values --set routing.strategy=waiting_requests
 ```
 
-Envoy 通过文件 RDS 加载 `routes.yaml`，两个原生负载均衡集群共享同一份模型 EDS。关闭排队且使用原生策略时跳过调度正文读取和 EPP 调用。每个 EPP 副本仍每 500 ms 从每个模型实例的 `/metrics` 抓取一次指标。启用优先级队列时，饱和度检测器的指标过期阈值为 1500 ms。EPP 预加载上下文、运行请求数、等待请求数、KV Cache 插件和最高分选择器，通过 `--watch-config-file` 重载固定名称的 `default` 调度配置。
+Envoy 通过文件 RDS 加载 `routes.yaml`，两个原生负载均衡集群共享同一份模型 EDS。关闭排队且使用原生策略时跳过调度正文读取和 EPP 调用。每个 EPP 副本仍每 500 ms 从每个模型实例的 `/metrics` 抓取一次指标。所有策略均显式配置 `utilization-detector`，指标过期阈值为 1500 ms，覆盖三个采集周期。仅启用优先级排队时才应用队列深度和 KV Cache 的自定义阈值。EPP 预加载上下文、运行请求数、等待请求数、KV Cache 插件和最高分选择器，通过 `--watch-config-file` 重载固定名称的 `default` 调度配置。
 
 `epp.log_level` 默认为 `4`，可按 `eppRequestID` 查看过滤结果、逐实例评分和最终选择。设为 `2` 可减少日志量。修改日志级别会滚动更新 EPP。
 

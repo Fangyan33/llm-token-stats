@@ -121,7 +121,7 @@ static_resources:
                             local tier = headers:get("x-inference-tier") or "middle"
                             local identity = headers:get("x-llm-d-inference-fairness-id") or "anonymous"
 {{- $s := .Values.routing.session_affinity | default dict }}
-{{- $session := and (eq .Values.routing.strategy "weighted") (hasKey .Values.routing.weights "session_affinity") }}
+{{- $session := include "pool.sessionAffinityEnabled" . }}
 {{- if $session }}
                             -- The trusted ingress owns this dedicated routing key.
                             -- Multiple values, empty, oversized, or malformed keys are ignored.

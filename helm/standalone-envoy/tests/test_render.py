@@ -218,6 +218,11 @@ class ChartTests(unittest.TestCase):
             script = filters[-2]["typed_config"]["default_source_code"]["inline_string"]
             templates = {kind: resource["spec"]["template"] for (kind, _), resource in resources.items()
                          if kind in ("StatefulSet", "Deployment")}
+            containers = templates["Deployment"]["spec"]["containers"]
+            epp = next(container for container in containers if container["name"] == "epp")
+            session = any(p["type"] == "session-affinity-scorer" for p in cfg["plugins"])
+            queue = "flowControl" in cfg
+            self.assertEqual(epp["args"].count("--allow-experimental-plugins"), int(session or queue))
             return cfg, route, script, templates
 
         disabled, _, lua, before = get_settings("routing.strategy=weighted")

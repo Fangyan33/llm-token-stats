@@ -26,8 +26,14 @@ user_id_header: {{ .Values.observer.user_id_header | mustToJson }}
 api_key_header: {{ .Values.observer.api_key_header | mustToJson }}
 {{- end -}}
 
-{{- define "pool.validateSessionAffinity" -}}
+{{- define "pool.sessionAffinityEnabled" -}}
 {{- if and (eq .Values.routing.strategy "weighted") (hasKey .Values.routing.weights "session_affinity") -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "pool.validateSessionAffinity" -}}
+{{- if include "pool.sessionAffinityEnabled" . -}}
   {{- $s := .Values.routing.session_affinity | default dict -}}
   {{- $header := default "x-session-id" $s.header -}}
   {{- $reserved := concat .Values.observer.api_key_header .Values.observer.user_id_header .Values.observer.logical_request_id_headers .Values.observer.extra_request_headers -}}

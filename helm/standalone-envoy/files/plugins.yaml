@@ -2,7 +2,7 @@
 {{- $q := $r.priority_queue -}}
 {{- $s := $r.session_affinity | default dict -}}
 {{- $mix := eq $r.strategy "weighted" -}}
-{{- $session := and $mix (hasKey $r.weights "session_affinity") -}}
+{{- $session := include "pool.sessionAffinityEnabled" . -}}
 {{- $context := or $mix (eq $r.strategy "context_length") -}}
 {{- $running := or $mix (eq $r.strategy "running_requests") -}}
 {{- $kv := or (eq $r.strategy "kv_cache") (and $mix (hasKey $r.weights "kv_cache")) -}}

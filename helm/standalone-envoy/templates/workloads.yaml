@@ -132,7 +132,7 @@ spec:
             - --enable-pprof=false
             - --metrics-endpoint-auth=false
             - --tracing=false
-            {{- if $v.routing.priority_queue.enabled }}
+            {{- if or $v.routing.priority_queue.enabled (include "pool.sessionAffinityEnabled" $) }}
             - --allow-experimental-plugins
             {{- end }}
           ports:
